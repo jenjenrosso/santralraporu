@@ -173,6 +173,7 @@ def process_uploaded_files(
     )
     from processing.scada.ge_windscada import is_ge_windscada_excel
     from processing.scada.gamesa_xminutals import is_gamesa_xminutals_excel
+    from processing.scada.vestas_multisheet import is_vestas_multisheet_excel
     from processing.scada.nordex_csv import is_nordex_scada_csv
 
     processed_any = False
@@ -186,12 +187,14 @@ def process_uploaded_files(
         try:
             label_title = f"'{scada_list[0].name}'" if len(scada_list) == 1 else f"{len(scada_list)} adet SCADA dosyası"
             with target_ui.status(f"⏳ {label_title} işleniyor...", expanded=True) as st_box:
-                from services.ingestion_service import _coalesce_canonical_scada_columns
                 raw_frames = []
                 labels_used = []
                 for idx_f, sf in enumerate(scada_list, start=1):
                     st_box.write(f"1/3 Dosya okunuyor ({idx_f}/{len(scada_list)}): `{sf.name}`...")
-                    if is_nordex_scada_csv(sf) or (not _is_biff_xls(sf) and (is_ge_windscada_excel(sf) or is_gamesa_xminutals_excel(sf))):
+                    if is_nordex_scada_csv(sf) or (
+                        not _is_biff_xls(sf)
+                        and (is_ge_windscada_excel(sf) or is_gamesa_xminutals_excel(sf) or is_vestas_multisheet_excel(sf))
+                    ):
                         scada_sheet = "ALL_SHEETS"
                     else:
                         xls_s = _open_excel_file(sf)
@@ -206,10 +209,16 @@ def process_uploaded_files(
                     raw_frames.append(df_part)
                     labels_used.append(str(resolved_lbl))
 
+                # Wide çerçeveleri yalnızca birleştir; kanonik kolon birleştirme
+                # (coalesce) long veri içindir. Wide'a önceden uygulanırsa
+                # 'WTG01_Active Power', 'WTG02_Active Power' gibi ayrı türbin
+                # kolonları tek kanonik kolona indirilip silinir ve güç/rüzgar/
+                # sıcaklık verisi kaybolur. Doğru sıra: concat -> process_scada_data
+                # (wide->long) -> ingestion içinde kanonik coalesce.
                 df_scada_raw = (
                     raw_frames[0]
                     if len(raw_frames) == 1
-                    else _coalesce_canonical_scada_columns(pd.concat(raw_frames, ignore_index=True))
+                    else pd.concat(raw_frames, ignore_index=True)
                 )
                 temp_candidates = [
                     c for c in df_scada_raw.columns
@@ -230,7 +239,12 @@ def process_uploaded_files(
                 else:
                     st.session_state.pop('upload_temp_warning', None)
                 st_box.write("2/3 SCADA birleştiriliyor ve diske yazılıyor...")
-                st.session_state['df_scada'] = ingest_scada_dataframe(df_scada_raw, active_plant)
+                st.session_state['df_scada'] = ingest_scada_dataframe(
+                    df_scada_raw,
+                    active_plant,
+                    selected_oem=selected_scada_oem,
+                    expected_turbines=expected_scada_turbines,
+                )
                 st.session_state['last_uploaded_scada_key'] = f"{active_plant}_scada_{selected_scada_oem or 'AUTO'}_{len(scada_list)}"
                 parts_loaded.append(f"SCADA ({', '.join(dict.fromkeys(labels_used))})")
                 processed_any = True

@@ -87,11 +87,17 @@ def _coalesce_canonical_scada_columns(df: pd.DataFrame) -> pd.DataFrame:
         (
             "WindSpeed_ms",
             lambda cl: ("windspeed_ms" in cl or "wind speed" in cl or "windspeed" in cl or "wind_speed" in cl or "wind_plot" in cl or "rüzgar hız" in cl or "ruzgar hiz" in cl)
-            and not any(ex in cl for ex in ("dir", "std", "turb", "gust", "iec", "sim", "orig")),
+            and not any(ex in cl for ex in ("dir", "std", "turb", "gust", "iec", "sim", "orig", "estim", "calculated")),
         ),
         (
             "WindDir_deg",
-            lambda cl: ("winddir_deg" in cl or "ambient winddir absolute" in cl or "winddir absolute" in cl)
+            lambda cl: (
+                "winddir_deg" in cl
+                or "ambient winddir absolute" in cl
+                or "winddir absolute" in cl
+                or "wind direction absolute" in cl
+                or "wind dir absolute" in cl
+            )
             and "relative" not in cl and "pitch" not in cl,
         ),
         (
@@ -158,7 +164,13 @@ def validate_scada_turbine_scope(
         )
 
 
-def ingest_scada_dataframe(df_scada_raw: pd.DataFrame, plant_name: str, auto_fill_gaps: bool = True) -> pd.DataFrame:
+def ingest_scada_dataframe(
+    df_scada_raw: pd.DataFrame,
+    plant_name: str,
+    auto_fill_gaps: bool = True,
+    selected_oem: str | None = None,
+    expected_turbines: list[str] | None = None,
+) -> pd.DataFrame:
     """
     Ham SCADA DataFrame'ini işler, varsa mevcut santral SCADA parquet dosyasıyla
     mükerrer kayıtları ayıklayarak birleştirir ve atomik olarak diske kaydeder.
@@ -171,6 +183,16 @@ def ingest_scada_dataframe(df_scada_raw: pd.DataFrame, plant_name: str, auto_fil
     _scada_oku = str(_dp_scada_oku(plant_name))
 
     df_scada_new = process_scada_data(df_scada_raw, version=2)
+
+    # Kapsam kontrolü wide -> long dönüşümden SONRA ve diskteki eski veriyle
+    # birleştirmeden ÖNCE yapılır. Ham wide dosyada 'Turbine' kolonu olmadığı için
+    # erken kontrol sessizce geçiyor; sahte/yanlış türbinler diske ulaşabiliyordu.
+    validate_scada_turbine_scope(
+        df_scada_new,
+        plant_name,
+        selected_oem=selected_oem,
+        expected_turbines=expected_turbines,
+    )
 
     if os.path.exists(_scada_oku):
         try:

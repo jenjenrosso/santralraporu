@@ -79,15 +79,16 @@ def process_scada_data(df, version=2):
         if c == time_col:
             continue
         c_str = str(c).strip()
-        if turb_pattern.search(c_str) or c_str.upper().startswith('WTG') or ('_' in c_str and any(w in c_str.upper() for w in ['WTG', 'ACTIVE POWER', 'WINDSPEED', 'TEMP'])):
+        # Yalnızca açık türbin kodu taşıyan kolonlar eritilir. 'WindSpeed_ms',
+        # 'AmbientTemp_C' gibi kanonik/tekil kolonlar türbin adı DEĞİLDİR;
+        # metrik adına göre geniş yakalama bunları sahte türbine çevirir.
+        if turb_pattern.search(c_str):
             value_vars.append(c)
-
-    if not value_vars:
-        value_vars = [c for c in df.columns if c != time_col and '_' in str(c)]
 
     if not value_vars:
         raise ValueError(
             "SCADA sütunlarında türbin eşleşmesi (WTG01_... veya Turbine sütunu) bulunamadı. "
+            "Kolon adındaki sensör/metrik adları türbin kodu olarak kabul edilmez. "
             f"Lütfen dosyanın SCADA sayfası olduğundan emin olun. (Mevcut sütunlar: {list(df.columns[:6])}...)"
         )
 
@@ -109,10 +110,13 @@ def process_scada_data(df, version=2):
             after = col_str[m.end(1):].lstrip('_ -').strip()
             metric = after if after else before
         else:
-            parts = col_str.split('_', 1)
-            turb_id = parts[0]
-            metric = parts[1] if len(parts) > 1 else 'Unknown'
-            
+            # Savunma: value_vars zaten yalnızca turb_pattern eşleşenleri içerir.
+            # Buraya düşen bir kolon asla '_' üzerinden rastgele parçalanmamalıdır.
+            raise ValueError(
+                f"Wide SCADA kolonunda geçerli türbin kodu yok: {col_str!r}. "
+                "Beklenen örnek: 'WTG01_Active Power' veya 'Active Power_WTG01'."
+            )
+
         metric = re.sub(r'\s*\(\d+\)$', '', metric).strip()
         return turb_id, metric
 
