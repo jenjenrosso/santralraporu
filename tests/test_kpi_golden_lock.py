@@ -12,6 +12,11 @@ Kilit ATMASI DURUMUNDA yapılacaklar (sırayla):
    ve nedenini bu dosya üstüne tek cümleyle yaz.
 3. Değişim meçhulse kodu değil veriyi sorgula; bulguyu audit'e düşür.
 4. Güncelleme (30.11.2026): Tüm markalarda standart kayıp ayrıştırması (Micro_Down=0) ve majör duruş override sonrası Ağustos referans değerleri yenilendi.
+5. Güncelleme (02.12.2026, kullanıcı onaylı): Down_Hours 775.3 -> 774.3.
+   Güncel ve 26.11.2026 tarihli event yedeğinin Ağustos süreleri aynı; override'lı
+   bağımsız yeniden üretim 774.277 saat veriyor. Down_Loss_MWh (942.1),
+   Underperf_MWh (1204.3) ve diğer kilitler değişmedi. 30.11 kilidindeki 775.3
+   mevcut kanıtlanabilir girdilerle üretilemediği için referans düzeltildi.
 """
 import datetime
 import pandas as pd
@@ -35,7 +40,7 @@ LOCK = {
     "Underperf_MWh": 1204.3,
     "Overperf_MWh": 1012.9,
     "Run_Hours": 20105.0,
-    "Down_Hours": 775.3,
+    "Down_Hours": 774.3,
     "CF_pct": 48.36,
 }
 
