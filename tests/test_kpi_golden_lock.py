@@ -17,6 +17,12 @@ Kilit ATMASI DURUMUNDA yapılacaklar (sırayla):
    bağımsız yeniden üretim 774.277 saat veriyor. Down_Loss_MWh (942.1),
    Underperf_MWh (1204.3) ve diğer kilitler değişmedi. 30.11 kilidindeki 775.3
    mevcut kanıtlanabilir girdilerle üretilemediği için referans düzeltildi.
+6. Güncelleme (02.12.2026, kullanıcı onaylı): Yeni yetkili Bandırma V90/V112
+   SCADA ve Event dosyaları yüklendi. Kaynak doğrulamasında ActivePower_kW,
+   WindSpeed_ms ve AmbientTemp_C Ağustos/Ekim/Kasım %100 dolu, sahte türbin yok,
+   Missing_Power_Count=0. Yeni yetkili verinin Ağustos değerleri referans alındı:
+   Prod 31700.5, Down_Loss 947.2, Derate 127.5, Underperf 1196.9,
+   Overperf 1009.4, Down_Hours 779.2. Theo_MWh ve Run_Hours değişmedi.
 """
 import datetime
 import pandas as pd
@@ -30,17 +36,17 @@ RATED_MW = 91.05  # plants.json Bandırma toplamı (20x3.0 + 9x3.45)
 LOCK = {
     "days": 30,
     "turbines": 29,
-    "Prod_MWh": 31701.9,
+    "Prod_MWh": 31700.5,
     "Theo_MWh": 32981.2,
-    "Down_Loss_MWh": 942.1,
+    "Down_Loss_MWh": 947.2,
     "Micro_Down_Loss_MWh": 0.0,
     "Event_Curtail_Loss_MWh": 0.0,
     "Curtail_Derate_Loss_MWh": 0.0,
-    "Derate_Loss_MWh": 127.6,
-    "Underperf_MWh": 1204.3,
-    "Overperf_MWh": 1012.9,
+    "Derate_Loss_MWh": 127.5,
+    "Underperf_MWh": 1196.9,
+    "Overperf_MWh": 1009.4,
     "Run_Hours": 20105.0,
-    "Down_Hours": 774.3,
+    "Down_Hours": 779.2,
     "CF_pct": 48.36,
 }
 
