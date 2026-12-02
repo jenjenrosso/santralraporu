@@ -80,6 +80,53 @@ def resolve_session_flags(session_state: Optional[dict] = None) -> Tuple[bool, b
     return use_density, use_curtailment, use_pure_normal
 
 
+def filter_full_operation_slices(
+    df: pd.DataFrame,
+    run_col: Optional[str],
+    min_run_seconds: float = 599.0,
+    min_coverage: float = 0.80,
+    min_positive_ratio: float = 0.50,
+) -> pd.DataFrame:
+    """Run sayacı güvenilirse yalnızca tam-çalışır dilimleri tutar.
+
+    `HourCounters Average Run Avg.` her OEM'de aynı kalitede değildir:
+    - Gamesa'da sayaç tamamen 0/NaN olabilir (Kıyıköy WTG01–14),
+    - GE'de sayaç çok seyrek olabilir (Saros ~%5 dolu).
+    Bu durumda `run >= 599` zorunlu tutulursa bütün güç eğrisi kaybolur.
+
+    Kural türbin bazındadır:
+    - Sayaç en az `min_coverage` oranında dolu ve satırların en az
+      `min_positive_ratio` kadarında >0 ise güvenilirdir; `run >= min_run_seconds`
+      uygulanır (NaN/0/kısmi dilimler elenir).
+    - Aksi halde sayaç güvenilmezdir ve ek eleme YAPILMAZ. Çağıranın `p > 0`
+      filtresi ve Saf-Normal kuralı geçerliliğini korur.
+
+    Böylece gerçek duruşlar güvenilir sayaçta elenirken, sayaç yokluğu
+    "türbin hiç çalışmamış" gibi yorumlanmaz.
+    """
+    if df is None or df.empty or run_col is None or run_col not in df.columns:
+        return df
+
+    run_num = pd.to_numeric(df[run_col], errors="coerce")
+    full_mask = (run_num >= min_run_seconds).fillna(False)
+
+    def _is_reliable(s: pd.Series) -> bool:
+        if s.empty:
+            return False
+        coverage = float(s.notna().mean())
+        positive = float((s.fillna(0.0) > 0.0).mean())
+        return coverage >= min_coverage and positive >= min_positive_ratio
+
+    if "Turbine" not in df.columns:
+        return df[full_mask].copy() if _is_reliable(run_num) else df
+
+    reliable_by_turbine = df.groupby("Turbine", sort=False)[run_col].apply(
+        lambda s: _is_reliable(pd.to_numeric(s, errors="coerce"))
+    )
+    reliable_rows = df["Turbine"].map(reliable_by_turbine).fillna(False).astype(bool)
+    return df[(~reliable_rows) | full_mask].copy()
+
+
 def apply_pure_normal_filter(
     df: pd.DataFrame,
     enabled: bool = True,

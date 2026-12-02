@@ -11,6 +11,7 @@ import matplotlib
 matplotlib.use('Agg')
 import matplotlib.pyplot as plt
 from theme import render_section_header, render_metric_card
+from services.performance_pipeline import filter_full_operation_slices
 
 def render_tab_power_curve(
     df_scada,
@@ -94,14 +95,14 @@ def render_tab_power_curve(
 
     # TAM ÇALIŞIR ARALIK FİLTRESİ (run-hours): kısmi çalışmış dilimlerin
     # 10-dk ortalama gücü düşük görünüp sapmayı şişirmesini engeller.
-    # Yalnızca tam çalışmış dilimler (run ≥ 599 sn) analize alınır.
+    # Tam-çalışır şartı yalnızca güvenilir sayaçta uygulanır; Gamesa/GE'de
+    # sıfır veya seyrek Run sayacı bütün güç eğrisini boşaltmaz.
     # Kolon yoksa eski davranış korunur (tüm dilimler).
     run_col_pc = next((c for c in df_filtered.columns if any(k in c.lower() for k in ['hourcounters average run', 'run avg', 'run_hours'])), None)
     if run_col_pc:
         n_before_run = len(df_filtered)
-        run_vals_pc = pd.to_numeric(df_filtered[run_col_pc], errors='coerce')
-        df_filtered = df_filtered[run_vals_pc.fillna(0) >= 599.0].copy()
-        st.caption(f"⏱️ Tam-çalışır filtresi aktif (run ≥ 599 sn): {n_before_run - len(df_filtered)} duruş/eksik dilim elendi, {len(df_filtered)} çalışır dilim analizde. Duruş kayıpları Arıza ve Duruş Analizi sayfasında izlenir.")
+        df_filtered = filter_full_operation_slices(df_filtered, run_col_pc, min_run_seconds=599.0)
+        st.caption(f"⏱️ Tam-çalışır filtresi (güvenilir sayaçta, run ≥ 599 sn): {n_before_run - len(df_filtered)} duruş/eksik dilim elendi, {len(df_filtered)} çalışır dilim analizde. Duruş kayıpları Arıza ve Duruş Analizi sayfasında izlenir.")
     else:
         st.caption("ℹ️ Run-hours kolonu bulunamadı; tüm dilimler dahil edildi (duruş dilimleri sonucu etkileyebilir).")
 

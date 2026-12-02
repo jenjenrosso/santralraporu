@@ -18,6 +18,7 @@ import logging
 logger = logging.getLogger(__name__)
 
 from domain.tab_context import PerformanceTabContext
+from services.performance_pipeline import filter_full_operation_slices
 
 
 def render(**kwargs):
@@ -90,11 +91,12 @@ def render(**kwargs):
         if _pn0 != _pn1:
             st.caption(f"🛡️ Saf-normal filtre aktif: {(_pn0 - _pn1):,} arızalı/kısıtlı dilim elendi.")
 
-    # Tam-çalışır filtresi (anomali sekmesiyle aynı kural): run ≥ 599 sn.
+    # Tam-çalışır filtresi yalnızca güvenilir Run sayacında uygulanır;
+    # Gamesa/GE'de sıfır veya seyrek sayaç eğriyi boşaltmaz.
     _run_col_tekil = next((c for c in df_filtered.columns if any(k in str(c).lower() for k in ['hourcounters average run', 'run avg', 'run_hours'])), None)
     if _run_col_tekil:
         _rn0 = len(df_filtered)
-        df_filtered = df_filtered[pd.to_numeric(df_filtered[_run_col_tekil], errors='coerce').fillna(0.0) >= 599.0]
+        df_filtered = filter_full_operation_slices(df_filtered, _run_col_tekil, min_run_seconds=599.0)
         if len(df_filtered) != _rn0:
             st.caption(f"⏱️ Tam-çalışır filtresi aktif (run ≥ 599 sn): {(_rn0 - len(df_filtered)):,} dilim elendi.")
 
@@ -135,7 +137,7 @@ def render(**kwargs):
     df_running = df_emp_calc[df_emp_calc[power_col[0]] > 0.0] if power_col and power_col[0] in df_emp_calc.columns else pd.DataFrame()
     _run_col = next((c for c in df_running.columns if any(k in str(c).lower() for k in ['hourcounters average run', 'run avg', 'run_hours'])), None)
     if _run_col is not None and not df_running.empty:
-        df_running = df_running[pd.to_numeric(df_running[_run_col], errors='coerce').fillna(0.0) >= 599.0]
+        df_running = filter_full_operation_slices(df_running, _run_col, min_run_seconds=599.0)
 
     if df_running.empty:
         emp_curve = pd.DataFrame({'Wind_Bin': [], power_col[0]: []})

@@ -8,6 +8,7 @@ import numpy as np
 import plotly.express as px
 import plotly.graph_objects as go
 from theme import render_section_header, render_metric_card
+from services.performance_pipeline import filter_full_operation_slices
 
 def render_tab_pitch(
     df_scada,
@@ -82,8 +83,7 @@ def render_tab_pitch(
     run_filter_n_out = 0
     if run_col_pitch:
         n_before_run = len(df_pt_filtered)
-        run_vals_pitch = pd.to_numeric(df_pt_filtered[run_col_pitch], errors='coerce')
-        df_pt_filtered = df_pt_filtered[run_vals_pitch.fillna(0) >= 599.0].copy()
+        df_pt_filtered = filter_full_operation_slices(df_pt_filtered, run_col_pitch, min_run_seconds=599.0)
         run_filter_n_out = n_before_run - len(df_pt_filtered)
         st.caption(f"⏱️ Tam-çalışır filtresi aktif (run ≥ 599 sn): {run_filter_n_out} duruş/eksik dilim elendi, {len(df_pt_filtered)} çalışır dilim analizde.")
     else:

@@ -123,7 +123,7 @@ def render_performance_loss_report(
         return
 
     # Tek Merkezli Filtreleme ve Sapma Pipeline'ı (Single Source of Truth)
-    from services.performance_pipeline import build_fleet_performance_snapshot
+    from services.performance_pipeline import build_fleet_performance_snapshot, filter_full_operation_slices
     _snapshot = build_fleet_performance_snapshot(
         df_scada_period=df_filtered,
         active_plant=active_plant,
@@ -149,7 +149,7 @@ def render_performance_loss_report(
     ].copy()
     _run_col_perf = next((c for c in df_filtered.columns if any(k in str(c).lower() for k in ['hourcounters average run', 'run avg', 'run_hours'])), None)
     if _run_col_perf is not None and pure_normal:
-        df_filtered = df_filtered[pd.to_numeric(df_filtered[_run_col_perf], errors='coerce').fillna(0.0) >= 599.0].copy()
+        df_filtered = filter_full_operation_slices(df_filtered, _run_col_perf, min_run_seconds=599.0)
 
     if df_filtered.empty:
         st.warning("Seçilen rüzgar ve çalışma kriterlerinde kayıt bulunamadı.")

@@ -13,6 +13,7 @@ import streamlit as st
 
 from config.plant_registry import get_default_plant_id
 from loaders.column_resolver import resolve_wind_speed_col
+from services.performance_pipeline import filter_full_operation_slices
 from data_processor import normalize_wind_speed_iec
 from domain.operational_limits import resolve_reference_density
 from services.rca_engine import (
@@ -671,7 +672,7 @@ def render(*args, **kwargs):
         if p_col in t_df.columns:
             t_df = t_df[(t_df[p_col] > 0.0) & (t_df[ws_col] >= 3.0)]
         if _run_col_rca:
-            t_df = t_df[pd.to_numeric(t_df[_run_col_rca], errors='coerce').fillna(0.0) >= 599.0]
+            t_df = filter_full_operation_slices(t_df, _run_col_rca, min_run_seconds=599.0)
         if len(t_df) < min_rows:
             continue
         results.append(_analyze_turbine_rca(

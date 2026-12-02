@@ -23,6 +23,7 @@ from plotly.subplots import make_subplots
 import streamlit as st
 
 from data_processor import normalize_wind_speed_iec
+from services.performance_pipeline import filter_full_operation_slices
 from domain.operational_limits import resolve_reference_density
 
 logger = logging.getLogger(__name__)
@@ -86,9 +87,7 @@ def _iec_bin_curve(df, w_col, p_col, temp_col, plant_meta, turbine, use_density)
         None,
     )
     if _run_col is not None and not df_running.empty:
-        df_running = df_running[
-            pd.to_numeric(df_running[_run_col], errors='coerce').fillna(0.0) >= 599.0
-        ]
+        df_running = filter_full_operation_slices(df_running, _run_col, min_run_seconds=599.0)
 
     if df_running.empty:
         return pd.DataFrame(columns=['Wind_Bin', 'Power_kW', 'count'])

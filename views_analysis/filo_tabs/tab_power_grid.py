@@ -69,7 +69,7 @@ def render_power_grid(
 
     # Birleşik çizim şartları (tek merkezli pipeline ile aynı): YAT + saf-normal.
     # run ≥ 599 ve p > 0 aşağıda türbin döngüsünde uygulanır.
-    from services.performance_pipeline import resolve_session_flags, apply_pure_normal_filter
+    from services.performance_pipeline import resolve_session_flags, apply_pure_normal_filter, filter_full_operation_slices
     _s_dens, _s_curt, _s_pure = resolve_session_flags()
     _grid_base = df_scada_filtered
     _tcol_grid = next((c for c in _grid_base.columns if pd.api.types.is_datetime64_any_dtype(_grid_base[c])), None)
@@ -98,9 +98,10 @@ def render_power_grid(
     if _run_col_filo and _run_col_filo not in _need_cols:
         _need_cols.append(_run_col_filo)
     _df_slim = df_scada_filtered[_need_cols]
+    # Gamesa/GE'de sıfır veya seyrek Run sayacı bütün eğriyi yok etmesin;
+    # tam-çalışır şartı yalnızca güvenilir sayacı olan türbinlere uygulanır.
+    _df_slim = filter_full_operation_slices(_df_slim, _run_col_filo, min_run_seconds=599.0)
     _mask_run = (_df_slim[p_col] > 0.0)
-    if _run_col_filo is not None:
-        _mask_run = _mask_run & (pd.to_numeric(_df_slim[_run_col_filo], errors='coerce').fillna(0.0) >= 599.0)
     _turb_groups = {k: v for k, v in _df_slim[_mask_run].groupby('Turbine', sort=False)}
 
     st.caption(
