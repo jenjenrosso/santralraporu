@@ -1,0 +1,17 @@
+{
+  "name": "Borusan EnBW Santral Portalı",
+  "short_name": "SantralMobil",
+  "description": "Borusan EnBW Rüzgar Santralleri Entegre İzleme, Yönetici Özeti ve Depo Yönetim Portalı",
+  "start_url": "/",
+  "display": "standalone",
+  "background_color": "#0F2D59",
+  "theme_color": "#0F2D59",
+  "orientation": "portrait-primary",
+  "icons": [
+    {
+      "src": "assets/borusan_enbw_logo.jpg",
+      "sizes": "192x192",
+      "type": "image/jpeg"
+    }
+  ]
+}

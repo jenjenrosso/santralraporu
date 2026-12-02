@@ -1,0 +1,493 @@
+"""
+Yonetici Ozeti cekirdegi (hesap + render fonksiyonlari).
+Bu modul importta hicbir sey render etmez; akis `main()` icindedir.
+Kullanicilar: views/1_Yonetici_Ozeti.py (canli sayfa),
+views/15_Ruzgar_Senaryosu_Deneysel.py (deneysel sayfa).
+"""
+import streamlit as st
+import pandas as pd
+import numpy as np
+import plotly.express as px
+import plotly.graph_objects as go
+import textwrap
+
+from theme import render_section_header, render_metric_card
+from data_processor import format_duration_hms
+import logging
+logger = logging.getLogger(__name__)
+
+MONTH_NAMES = {
+    '01': 'OCAK', '02': 'ŞUBAT', '03': 'MART', '04': 'NİSAN', '05': 'MAYIS', '06': 'HAZİRAN',
+    '07': 'TEMMUZ', '08': 'AĞUSTOS', '09': 'EYLÜL', '10': 'EKİM', '11': 'KASIM', '12': 'ARALIK'
+}
+
+
+
+from views.yonetici_ozeti.kpi_and_context import _natural_sort_key, _get_turbine_rated_mw
+
+@st.dialog("Türbin Bazlı Performans Tablosu", width="large")
+def show_turbine_cards_popup(df_daily_sub, df_scada, df_event, period_hours, pc_mapping, pc_curves):
+    """Tüm türbinlerin performans kutucuklarını modal içinde vektörel hızla render eder."""
+    st.markdown("<h4 style='margin-top:0px;'>Tüm Türbinlerin Performans Kutucukları</h4>", unsafe_allow_html=True)
+
+    run_col = next((c for c in df_scada.columns if any(k in c.lower() for k in ['hourcounters average run', 'run avg', 'run_hours'])), None) if (df_scada is not None and not df_scada.empty) else None
+
+    if not df_daily_sub.empty:
+        from services.kpi_engine import compute_turbine_kpis
+        _active_p = st.session_state.get('selected_plant', '')
+        t_grp = compute_turbine_kpis(
+            _active_p, df_daily_sub, use_density=True, df_scada=df_scada,
+            pc_mapping=pc_mapping, pc_curves=pc_curves,
+        )
+        sorted_indices = sorted(range(len(t_grp)), key=lambda i: _natural_sort_key(t_grp.loc[i, 'Turbine']))
+        df_popup = t_grp.iloc[sorted_indices].reset_index(drop=True)
+    else:
+        turbines = sorted(df_scada['Turbine'].unique().tolist(), key=_natural_sort_key)
+        t_records = []
+        for t_code in turbines:
+            df_t = df_scada[df_scada['Turbine'] == t_code]
+            if df_t.empty:
+                continue
+            p_c = next((c for c in df_t.columns if any(k in c.lower() for k in ['power', 'güç', 'guc'])), df_t.columns[0])
+            w_c = next((c for c in df_t.columns if any(k in c.lower() for k in ['wind', 'rüzgar', 'hız', 'hiz'])), df_t.columns[1])
+
+            prod_mwh = (df_t[p_c].clip(lower=0).sum() * (10.0 / 60.0)) / 1000.0
+            mean_wind = float(df_t[w_c].mean()) if w_c in df_t.columns else 0.0
+            t_rated_mw = _get_turbine_rated_mw(t_code, pc_mapping, pc_curves)
+
+            downtime_hours = 0.0
+            if not df_event.empty and 'Turbine' in df_event.columns and 'Duration (Min)' in df_event.columns:
+                df_ev_t = df_event[df_event['Turbine'] == t_code]
+                downtime_hours = float(pd.to_numeric(df_ev_t['Duration (Min)'], errors='coerce').fillna(0).sum() / 60.0)
+
+            if run_col and run_col in df_t.columns:
+                t_run_hours = float(df_t[run_col].fillna(0).sum() / 3600.0)
+                avail_pct = max(0.0, min(100.0, (t_run_hours / period_hours) * 100.0)) if period_hours > 0 else 100.0
+            else:
+                avail_pct = max(0.0, min(100.0, (1.0 - (downtime_hours / period_hours)) * 100.0)) if period_hours > 0 else 100.0
+
+            cap_factor = max(0.0, min(100.0, (prod_mwh / (t_rated_mw * period_hours)) * 100.0)) if (t_rated_mw * period_hours) > 0 else 0.0
+
+            t_records.append({
+                "Turbine": t_code,
+                "Availability_Pct": avail_pct,
+                "Downtime_Hours": downtime_hours,
+                "Capacity_Factor_Pct": cap_factor,
+                "Production_MWh": prod_mwh,
+                "Mean_Wind": mean_wind
+            })
+        df_popup = pd.DataFrame(t_records)
+
+    cols_per_row = 4
+    records = df_popup.to_dict('records')
+
+    for i in range(0, len(records), cols_per_row):
+        row_items = records[i:i+cols_per_row]
+        cols = st.columns(cols_per_row)
+
+        for idx, r in enumerate(row_items):
+            with cols[idx]:
+                av_val = r['Availability_Pct']
+                if av_val >= 97.0:
+                    card_bg, card_border, card_top, badge_bg, badge_fg, badge_border, status_icon = "linear-gradient(180deg, #f0fdf4 0%, #ffffff 55px)", "#86efac", "#16a34a", "#dcfce7", "#14532d", "#86efac", "🟢"
+                elif av_val >= 95.0:
+                    card_bg, card_border, card_top, badge_bg, badge_fg, badge_border, status_icon = "linear-gradient(180deg, #fffbeb 0%, #ffffff 55px)", "#fde68a", "#d97706", "#fef3c7", "#78350f", "#fde68a", "🟡"
+                else:
+                    card_bg, card_border, card_top, badge_bg, badge_fg, badge_border, status_icon = "linear-gradient(180deg, #fef2f2 0%, #ffffff 55px)", "#fca5a5", "#dc2626", "#fee2e2", "#991b1b", "#fca5a5", "🔴"
+
+                if r['Downtime_Hours'] >= 50.0:
+                    down_bg, down_border, down_border_left, down_lbl_col, down_val_col = "#fee2e2", "#fca5a5", "#dc2626", "#991b1b", "#b91c1c"
+                else:
+                    down_bg, down_border, down_border_left, down_lbl_col, down_val_col = "#f1f5f9", "#cbd5e1", "#64748b", "#475569", "#1e293b"
+
+                card_html = textwrap.dedent(f"""
+                <div style="background: {card_bg}; border: 1.5px solid {card_border}; border-top: 4.5px solid {card_top}; border-radius: 12px; padding: 14px 15px; margin-bottom: 16px; box-shadow: 0 4px 12px rgba(0,0,0,0.06);">
+                    <div style="display: flex; justify-content: space-between; align-items: center; border-bottom: 1px solid rgba(0,0,0,0.06); padding-bottom: 8px; margin-bottom: 10px;">
+                        <div style="display: flex; align-items: center; gap: 7px;">
+                            <span style="font-size: 14px;">{status_icon}</span>
+                            <span style="font-weight: 900; font-size: 17px; color: #0f172a; letter-spacing: -0.3px;">{r['Turbine']}</span>
+                        </div>
+                        <div style="background: {badge_bg}; border: 1.5px solid {badge_border}; padding: 3px 9px; border-radius: 7px; display: flex; align-items: center; gap: 5px; box-shadow: 0 1px 2px rgba(0,0,0,0.04);">
+                            <span style="font-size: 9.5px; font-weight: 700; color: #475569; text-transform: uppercase;">Emr:</span>
+                            <span style="color: {badge_fg}; font-weight: 900; font-size: 13.5px;">%{av_val:.1f}</span>
+                        </div>
+                    </div>
+                    <div style="display: grid; grid-template-columns: 1fr 1fr; gap: 8px; font-size: 12px;">
+                        <div style="background: #eff6ff; border: 1px solid #bfdbfe; border-left: 3.5px solid #007BC0; padding: 7px 9px; border-radius: 8px;">
+                            <div style="color: #1e40af; font-size: 10px; font-weight: 700; text-transform: uppercase;">Üretim</div>
+                            <div style="font-weight: 900; color: #0284c7; font-size: 14.5px; margin-top: 2px;">{r['Production_MWh']:,.1f} <span style="font-size: 10px; font-weight: 600;">MWh</span></div>
+                        </div>
+                        <div style="background: #fff7ed; border: 1px solid #fed7aa; border-left: 3.5px solid #F47B20; padding: 7px 9px; border-radius: 8px;">
+                            <div style="color: #9a3412; font-size: 10px; font-weight: 700; text-transform: uppercase;">Kapasite Fak.</div>
+                            <div style="font-weight: 900; color: #ea580c; font-size: 14.5px; margin-top: 2px;">%{r['Capacity_Factor_Pct']:.1f}</div>
+                        </div>
+                        <div style="background: {down_bg}; border: 1px solid {down_border}; border-left: 3.5px solid {down_border_left}; padding: 7px 9px; border-radius: 8px;">
+                            <div style="color: {down_lbl_col}; font-size: 10px; font-weight: 700; text-transform: uppercase;">Duruş Süresi</div>
+                            <div style="font-weight: 900; color: {down_val_col}; font-size: 14.5px; margin-top: 2px;">{format_duration_hms(r['Downtime_Hours'])}</div>
+                        </div>
+                        <div style="background: #f0fdfa; border: 1px solid #99f6e4; border-left: 3.5px solid #0d9488; padding: 7px 9px; border-radius: 8px;">
+                            <div style="color: #115e59; font-size: 10px; font-weight: 700; text-transform: uppercase;">Ort. Rüzgar</div>
+                            <div style="font-weight: 900; color: #0f766e; font-size: 14.5px; margin-top: 2px;">{r['Mean_Wind']:.1f} <span style="font-size: 10px; font-weight: 600;">m/s</span></div>
+                        </div>
+                    </div>
+                </div>
+                """).strip()
+                st.markdown(card_html, unsafe_allow_html=True)
+
+
+def render_executive_overview_widgets(metrics, df_daily_sub, df_scada, df_event, period_hours, pc_mapping, pc_curves):
+    """
+    Kullanıcının talep ettiği Seçenek 1 (Total Energy Losses by Categories) pasta grafiği
+    ile Capacity Factor ve Availability yarı-dairesel gösterge kartlarını responsive olarak çizer.
+    """
+    c_btn1, c_btn2 = st.columns([3.8, 1.4])
+    with c_btn1:
+        st.markdown("<div style='padding-top: 6px;'><span style='font-size: 16px; font-weight: 800; color: #0f172a;'>⚡ Santral Performans, Kapasite ve Kayıp Özeti</span></div>", unsafe_allow_html=True)
+    with c_btn2:
+        if st.button("📊 Türbin Bazlı Performans Kartları (Aç)", width="stretch", type="primary"):
+            show_turbine_cards_popup(df_daily_sub, df_scada, df_event, period_hours, pc_mapping, pc_curves)
+
+    st.markdown("<div style='margin-top: 4px; margin-bottom: 12px;'></div>", unsafe_allow_html=True)
+
+    col_loss, col_cf, col_avail = st.columns([1.6, 1.0, 1.0])
+
+    # 1. Total Energy Losses by Categories (Pasta / Donut Grafiği - Seçenek 1)
+    with col_loss:
+        with st.container(border=True):
+            loss_data = []
+            ev_down = float(metrics.get('total_event_down_mwh', metrics.get('total_lost_mwh', 0.0)))
+            if ev_down > 0.05:
+                loss_data.append(('Arıza Duruşları (Unavailability)', ev_down, '#e11d48'))
+
+            under = float(metrics.get('total_underperf_mwh', 0.0))
+            if under > 0.05:
+                loss_data.append(('Performans Kaybı', under, '#eab308'))
+
+            curt = float(metrics.get('total_curtail_mwh', 0.0))
+            c_down = float(metrics.get('curtail_down_mwh', 0.0))
+            c_der = float(metrics.get('curtail_derate_mwh', 0.0))
+            yat_tot = (c_down + c_der) if (c_down + c_der) > 0.05 else curt
+            if yat_tot > 0.05:
+                loss_data.append(('YAT & Şebeke Kısıntısı', yat_tot, '#ea580c'))
+
+            der = float(metrics.get('total_derate_mwh', 0.0))
+            if der > 0.05:
+                loss_data.append(('Dahili Derate', der, '#0f172a'))
+
+            if loss_data:
+                labels = [item[0] for item in loss_data]
+                values = [item[1] for item in loss_data]
+                colors = [item[2] for item in loss_data]
+                tot_l = sum(values)
+
+                fig_pie = go.Figure(go.Pie(
+                    labels=labels,
+                    values=values,
+                    hole=0.35,
+                    marker=dict(colors=colors, line=dict(color='#ffffff', width=2)),
+                    textinfo='value',
+                    texttemplate='%{value:,.0f} MWh',
+                    hovertemplate='<b>%{label}</b><br>Kayıp: %{value:,.1f} MWh<br>Payı: %{percent}<extra></extra>',
+                    textposition='inside',
+                    insidetextorientation='radial'
+                ))
+                fig_pie.update_layout(
+                    title=dict(
+                        text=f"<b>Total Energy Losses by Categories</b> <span style='font-size:11px; color:#64748b; font-weight:normal;'>(Toplam: {tot_l:,.0f} MWh)</span>",
+                        font=dict(size=13.5, color='#1e293b'),
+                        x=0.01,
+                        y=0.97
+                    ),
+                    margin=dict(l=5, r=5, t=35, b=5),
+                    height=240,
+                    showlegend=True,
+                    legend=dict(
+                        orientation="v",
+                        yanchor="middle",
+                        y=0.5,
+                        xanchor="left",
+                        x=1.01,
+                        font=dict(size=10.5, color='#475569')
+                    ),
+                    paper_bgcolor='rgba(0,0,0,0)',
+                    plot_bgcolor='rgba(0,0,0,0)',
+                    font=dict(family='Inter, sans-serif')
+                )
+                st.plotly_chart(fig_pie, width="stretch", config={'displayModeBar': True, 'modeBarButtonsToRemove': ['select2d', 'lasso2d']})
+            else:
+                st.info("Seçili dönemde kayıtlı enerji kaybı bulunmuyor.")
+
+    # 2. Capacity Factor Gauge
+    with col_cf:
+        with st.container(border=True):
+            cf_val = float(metrics.get('capacity_factor_pct', 0.0))
+            cf_color = '#16a34a' if cf_val >= 40.0 else ('#d97706' if cf_val >= 25.0 else '#dc2626')
+
+            fig_cf = go.Figure(go.Indicator(
+                mode='gauge+number',
+                value=cf_val,
+                number={'suffix': '%', 'font': {'size': 26, 'color': cf_color, 'family': 'Inter, sans-serif'}},
+                title={'text': "<b>Capacity Factor</b> <span style='font-size:12px; color:#0284c7;' title='Dönemsel üretim / kurulu güç'>ℹ️</span>", 'font': {'size': 13.5, 'color': '#1e293b'}},
+                gauge={
+                    'axis': {'range': [0, 100], 'visible': False},
+                    'bar': {'color': cf_color, 'thickness': 0.65},
+                    'bgcolor': '#f1f5f9',
+                    'borderwidth': 0,
+                    'steps': [
+                        {'range': [0, 25], 'color': '#fee2e2'},
+                        {'range': [25, 40], 'color': '#fef3c7'},
+                        {'range': [40, 100], 'color': '#dcfce7'}
+                    ]
+                }
+            ))
+            fig_cf.update_layout(
+                margin=dict(l=15, r=15, t=35, b=10),
+                height=240,
+                paper_bgcolor='rgba(0,0,0,0)',
+                plot_bgcolor='rgba(0,0,0,0)',
+                font=dict(family='Inter, sans-serif')
+            )
+            st.plotly_chart(fig_cf, width="stretch", config={'displayModeBar': False})
+
+    # 3. Availability Gauge
+    with col_avail:
+        with st.container(border=True):
+            avail_val = float(metrics.get('availability_pct', 0.0))
+            avail_src = metrics.get('availability_source', 'scada_counter')
+            avail_color = '#16a34a' if avail_val >= 96.0 else ('#d97706' if avail_val >= 92.0 else '#dc2626')
+            if avail_src == 'event_log':
+                avail_title = "<b>Availability *</b> <span style='font-size:12px; color:#0284c7;' title='Run Hours sayacı yok — Event Log duruşlarından hesaplandı'>ℹ️</span>"
+            elif avail_src == 'hybrid_scada_event':
+                avail_title = "<b>Availability *</b> <span style='font-size:12px; color:#0284c7;' title='Karma OEM: Sayaçlı türbinlerde SCADA Run Hours, diğerlerinde Event Log kullanıldı'>ℹ️</span>"
+            elif avail_src == 'active_power_fallback':
+                avail_title = "<b>Availability *</b> <span style='font-size:12px; color:#0284c7;' title='Sayaç ve Event Log yok — üretim saati oranı'>ℹ️</span>"
+            else:
+                avail_title = "<b>Availability</b> <span style='font-size:12px; color:#0284c7;' title='Zaman bazlı emre amadelik'>ℹ️</span>"
+
+            fig_av = go.Figure(go.Indicator(
+                mode='gauge+number',
+                value=avail_val,
+                number={'suffix': '%', 'font': {'size': 26, 'color': avail_color, 'family': 'Inter, sans-serif'}},
+                title={'text': avail_title, 'font': {'size': 13.5, 'color': '#1e293b'}},
+                gauge={
+                    'axis': {'range': [0, 100], 'visible': False},
+                    'bar': {'color': avail_color, 'thickness': 0.65},
+                    'bgcolor': '#f1f5f9',
+                    'borderwidth': 0,
+                    'steps': [
+                        {'range': [0, 92], 'color': '#fee2e2'},
+                        {'range': [92, 96], 'color': '#fef3c7'},
+                        {'range': [96, 100], 'color': '#dcfce7'}
+                    ]
+                }
+            ))
+            fig_av.update_layout(
+                margin=dict(l=15, r=15, t=35, b=10),
+                height=240 if avail_src == 'scada_counter' else 212,
+                paper_bgcolor='rgba(0,0,0,0)',
+                plot_bgcolor='rgba(0,0,0,0)',
+                font=dict(family='Inter, sans-serif')
+            )
+            st.plotly_chart(fig_av, width="stretch", config={'displayModeBar': False})
+            if avail_src == 'event_log':
+                st.caption("* Run Hours sayacı olmadığından Event Loglardan hesaplanmıştır.")
+            elif avail_src == 'hybrid_scada_event':
+                st.caption("* Karma OEM: Sayaçlı türbinlerde SCADA, diğerlerinde Event Log kullanılmıştır.")
+            elif avail_src == 'active_power_fallback':
+                st.caption("* Sayaç ve Event Log olmadığından üretim saatinden tahmin edilmiştir.")
+
+    st.markdown("<div style='margin-bottom: 14px;'></div>", unsafe_allow_html=True)
+
+
+def render_kpi_cards(metrics):
+    """Temel KPI gösterge kartlarını responsive ve net hiyerarşik düzende çizer."""
+    render_section_header("📈 Temel Performans Göstergeleri (KPI)")
+
+    curt_mwh = metrics.get('total_curtail_mwh', 0.0)
+    c_down = metrics.get('curtail_down_mwh', 0.0)
+    c_der = metrics.get('curtail_derate_mwh', 0.0)
+    der_mwh = metrics.get('total_derate_mwh', 0.0)
+    ev_down = metrics.get('total_event_down_mwh', metrics['total_lost_mwh'])
+    micro_down = metrics.get('total_micro_down_mwh', 0.0)
+    maj_mwh = float(metrics.get('total_major_down_mwh', 0.0))
+    maj_cnt = int(metrics.get('total_major_down_count', 0))
+    maj_hrs = float(metrics.get('total_major_down_hours', 0.0))
+    routine_down_mwh = max(0.0, float(metrics['total_lost_mwh']) - maj_mwh)
+    tot_loss_mwh = float(metrics.get('total_all_loss_mwh', metrics['total_lost_mwh'] + curt_mwh + der_mwh + metrics['total_underperf_mwh']))
+    net_loss_mwh = float(metrics.get('total_net_loss_mwh', max(0.0, tot_loss_mwh - metrics['total_overperf_mwh'])))
+
+    val_poss = metrics['total_possible_mwh'] if metrics.get('total_possible_mwh', 0.0) > 0 else (
+        metrics['total_production_mwh'] + metrics['total_lost_mwh'] +
+        curt_mwh + der_mwh + metrics['total_underperf_mwh']
+    )
+    loss_pct = (tot_loss_mwh / val_poss * 100.0) if val_poss > 0 else 0.0
+
+    # Fizik bekçisi: hesap "çalıştı ama saçma üretti" ise kartları basmadan önce uyar.
+    # Değerler değiştirilmez; yalnızca mühendislik uyarısı gösterilir (no-fudging).
+    for _issue in (metrics.get('sanity_issues') or []):
+        if _issue.get('severity') == 'critical':
+            st.error(_issue.get('message', ''))
+        else:
+            st.warning(_issue.get('message', ''))
+
+    # 1. Satır: Potansiyel, Net Üretim, Toplam Kayıp, Majör Hasar, Türbin Arızası ve YAT (6 kart)
+    cols_row1 = st.columns(6)
+    with cols_row1[0]:
+        render_metric_card("Possible Power", f"{val_poss:,.1f}", "MWh", "purple", subtitle="Kayıpsız teorik brüt potansiyel")
+    with cols_row1[1]:
+        net_val = metrics['total_production_mwh']
+        render_metric_card("Toplam Üretim (Net)", f"{net_val:,.1f}", "MWh", "blue", subtitle="Şebekeye verilen fiili üretim")
+    with cols_row1[2]:
+        render_metric_card(
+            "Toplam Kayıp",
+            f"{tot_loss_mwh:,.1f}",
+            "MWh",
+            "red" if tot_loss_mwh > 0 else "green",
+            subtitle=f"Potansiyelin %{loss_pct:.1f}'i · Net: {net_loss_mwh:,.0f} MWh"
+        )
+    with cols_row1[3]:
+        sub_maj = f"{maj_cnt} adet · {maj_hrs:,.0f} sa · Majör Komponent" if maj_mwh > 0 else "Dönemde majör hasar kaydı yok"
+        render_metric_card(
+            "Majör Hasar Kaybı",
+            f"{maj_mwh:,.1f}",
+            "MWh",
+            "red" if maj_mwh > 0 else "green",
+            subtitle=sub_maj
+        )
+    with cols_row1[4]:
+        sub_down = "Majör hariç türbin arıza duruşları · Dilim (SCADA)"
+        render_metric_card(
+            "Arıza Duruş Kaybı",
+            f"{routine_down_mwh:,.1f}",
+            "MWh",
+            "red" if routine_down_mwh > 0 else "green",
+            subtitle=sub_down
+        )
+    with cols_row1[5]:
+        sub_text = f"Duruş (RCS): {c_down/1000.0:.2f} GWh · Kısıntı: {c_der/1000.0:.2f} GWh" if curt_mwh > 0 else "Talimat/Şebeke kısıntısı yok"
+        sub_text += " · Dilim (SCADA)"
+        render_metric_card(
+            "YAT / Curtailment Kaybı",
+            f"{curt_mwh:,.1f}",
+            "MWh",
+            "orange",
+            subtitle=sub_text
+        )
+
+    # 2. Satır: Derate, Performans, Overperf, Toplam Duruş, Availability, Kapasite Faktörü (6 kart)
+    cols_row2 = st.columns(6)
+    with cols_row2[0]:
+        sub_der = f"{der_mwh/1000.0:.2f} GWh (Talimat harici)" if der_mwh > 0 else "Dahili kısıntı yok"
+        sub_der += " · Dilim (SCADA)"
+        render_metric_card(
+            "Derate (Kısıntı) Kaybı",
+            f"{der_mwh:,.1f}",
+            "MWh",
+            "orange",
+            subtitle=sub_der
+        )
+    with cols_row2[1]:
+        render_metric_card(
+            "Performans Kaybı",
+            f"{metrics['total_underperf_mwh']:,.1f}",
+            "MWh",
+            "orange" if metrics['total_underperf_mwh'] > 0 else "green",
+            subtitle="Temiz çalışma güç eğrisi sapması · Dilim (SCADA)"
+        )
+    with cols_row2[2]:
+        render_metric_card("Overperformance Gain", f"{metrics['total_overperf_mwh']:,.1f}", "MWh", "green", subtitle="Referans eğri üzeri üretim kazancı")
+    with cols_row2[3]:
+        render_metric_card("Toplam Duruş", f"{metrics['total_downtime_hours']:,.0f} Saat", "", "orange", subtitle="Günlük özet (olay süreleri günlere bölünür)")
+    with cols_row2[4]:
+        avail_src = metrics.get('availability_source', 'scada_counter')
+        if avail_src == 'event_log':
+            render_metric_card("Utility Availability *", f"% {metrics['availability_pct']:.2f}", "", "green", subtitle="* Event Loglardan hesaplanmıştır")
+        elif avail_src == 'hybrid_scada_event':
+            render_metric_card("Utility Availability *", f"% {metrics['availability_pct']:.2f}", "", "green", subtitle="* Karma OEM (SCADA + Event Log)")
+        elif avail_src == 'active_power_fallback':
+            render_metric_card("Utility Availability *", f"% {metrics['availability_pct']:.2f}", "", "orange", subtitle="* Sayaç/Event yok — üretim saati oranı")
+        else:
+            render_metric_card("Utility Availability", f"% {metrics['availability_pct']:.2f}", "", "green", subtitle="SCADA çalışma zamanı oranı")
+    with cols_row2[5]:
+        cf_pct = metrics.get('capacity_factor_pct')
+        farm_mw = metrics.get('farm_rated_mw', 0.0)
+        if cf_pct is None:
+            p_hrs = metrics.get('period_hours_single', 24.0)
+            t_cnt = metrics.get('turbine_count', 1)
+            est_mw = farm_mw if farm_mw > 0 else (t_cnt * 3.45)
+            tot_cap = est_mw * p_hrs
+            cf_pct = (metrics.get('total_production_mwh', 0.0) / tot_cap * 100.0) if tot_cap > 0 else 0.0
+        sub_cf = f"Kurulu Güç: {farm_mw:.1f} MW" if farm_mw > 0 else "Kapasite kullanım oranı"
+        render_metric_card("Kapasite Faktörü", f"% {cf_pct:.2f}", "", "teal", subtitle=sub_cf)
+
+
+def render_methodology_guide(active_plant, date_str, metrics):
+    """Metodoloji ve matematiksel hesaplama ilkeleri dokümantasyonunu çizer."""
+    with st.expander("📚 Metodoloji & Matematiksel Hesaplama Detayları (Borusan EnBW Standartları)", expanded=False):
+        st.markdown(r"""
+### 1. ⚙️ Enerji & Duruş Bütünlüğü Prensibi (Energy Balance)
+$$E_{\text{potansiyel}} = E_{\text{fiili}} + E_{\text{arıza/duruş}} + E_{\text{YAT/kısıntı}} + E_{\text{dahili derate}} + E_{\text{saf performans}}$$
+
+---
+
+### 2. 📐 Detaylı Metrik Formülleri
+* **Fiili Üretim:** $E_{\text{fiili}} = \sum P_{\text{aktif}}(t) \times \left(\frac{10}{60 \times 1000}\right) \quad [\text{MWh}]$
+* **IEC 61400-12 Hava Yoğunluğu Düzeltmesi:** $v_{\text{norm}} = v_{\text{scada}} \times \left(\frac{\rho}{1.225}\right)^{1/3}$
+* **Possible Power (Calculated):** $E_{\text{olasi}} = \sum \text{PowerCurve}(v_{\text{norm}}(t)) \times \left(\frac{10}{60 \times 1000}\right)$
+* **Arıza / Duruş Kaybı:** Şebeke/talimat duruşları hariç, gerçek türbin arıza ve bakım anlarındaki üretim kaybı.
+* **YAT / Curtailment Kaybı:** TEİAŞ/YAT talimat aralıklarındaki RCS durdurmaları ve aktif güç kısıntıları.
+* **Derate (Kısıntı) Kaybı:** Talimat harici dahili/operasyonel sıcaklık, kablo ve türbin koruma kısıntıları.
+* **Saf Underperformance Loss:** $E_{\text{saf}} = \sum_{t \in \text{Temiz Çalışma}} \max\left(0, P_{\text{Teorik}} - P_{\text{Fiili}}\right) \times \left(\frac{10}{60 \times 1000}\right)$
+* **Utility Availability (SCADA Run Oranı):** $A = \left(\frac{\sum \text{SCADA Run Saati}}{\text{Dönem Saati} \times N_{\text{türbin}}}\right) \times 100 \quad [\%]$
+""")
+
+        curt_disp = metrics.get('total_curtail_mwh', 0.0)
+        c_down_disp = metrics.get('curtail_down_mwh', 0.0)
+        c_der_disp = metrics.get('curtail_derate_mwh', 0.0)
+        der_disp = metrics.get('total_derate_mwh', 0.0)
+        ev_down_disp = metrics.get('total_event_down_mwh', metrics['total_lost_mwh'])
+        micro_down_disp = metrics.get('total_micro_down_mwh', 0.0)
+
+        st.markdown(f"""
+---
+### 3. 🎯 {active_plant} Saha Sayısal Doğrulama Özeti ({date_str})
+* **Toplam Fiili Üretim:** `{metrics['total_production_mwh']:,.1f} MWh`
+* **Arıza Duruş Kaybı (Net Arızalar):** `{metrics['total_lost_mwh']:,.1f} MWh` *({metrics['total_downtime_hours']:,.0f} saatlik duruş)*
+* **YAT / Curtailment Kaybı:** `{curt_disp:,.1f} MWh` *({curt_disp/1000.0:.2f} GWh — Duruş: {c_down_disp/1000.0:.2f} GWh, Kısıntı: {c_der_disp/1000.0:.2f} GWh)*
+* **Derate (Kısıntı) Kaybı (Talimat Harici):** `{der_disp:,.1f} MWh` *({der_disp/1000.0:.2f} GWh)*
+* **Saf Performans Kaybı (Underperformance):** `{metrics['total_underperf_mwh']:,.1f} MWh`
+* **Possible Power (Calculated):** `{metrics['total_possible_mwh']:,.1f} MWh`
+* **Utility Availability:** `%{metrics['availability_pct']:.2f}`
+""")
+
+
+def render_major_downtimes_section(active_plant, start_date, end_date):
+    """Yönetici Özeti ekranında ağır event.parquet yüklemeden doğrudan
+    major_downtimes.db üzerinden seçili dönemdeki majör komponent duruşlarını gösterir."""
+    try:
+        from services.major_downtime_service import get_major_downtimes_summary_for_period
+        df_maj = get_major_downtimes_summary_for_period(active_plant, start_date, end_date)
+    except Exception as exc:
+        logger.debug("Majör duruş özet bölümü atlandı: %s", exc)
+        return
+
+    if df_maj.empty:
+        return
+
+    st.markdown(
+        "<div style='background: #fef2f2; border-left: 4px solid #dc2626; padding: 12px 16px; "
+        "border-radius: 8px; margin: 14px 0 10px 0;'>"
+        "<strong style='color: #991b1b; font-size: 14px;'>🛑 Majör Komponent Duruşları (Event Log Override Aktif)</strong>"
+        "<div style='color: #7f1d1d; font-size: 12px; margin-top: 2px;'>"
+        "Aşağıdaki arızalar İşletme Modülü Majör Duruş Listesi'nden doğrudan çekilmiştir ve "
+        "ilgili tarih aralıklarındaki ham türbin event loglarını ezmektedir."
+        "</div></div>",
+        unsafe_allow_html=True,
+    )
+    c1, c2, c3 = st.columns(3)
+    c1.metric("Dönemdeki Majör Duruş", f"{len(df_maj)} adet")
+    c2.metric("Majör Duruş Süresi (Dönem İçi)", f"{df_maj['Dönem İçi Duruş (Saat)'].sum():,.1f} sa")
+    c3.metric("Majör Kayıp Üretim (Dönem İçi)", f"{df_maj['Dönem İçi Kayıp (MWh)'].sum():,.1f} MWh")
+    st.dataframe(df_maj, width="stretch", hide_index=True)
+
+

@@ -1,0 +1,177 @@
+"""Unit tests for 2-tier Major Downtime <-> Curtailment reconciliation and Turkish matching."""
+import datetime
+import pandas as pd
+import pytest
+
+from services.curtailment_service import calculate_curtailment_loss_exact
+from services.curtailment_major_reconciler import (
+    reconcile_curtailment_with_major_downtimes,
+    _merge_intervals_ns,
+)
+
+
+def test_calculate_curtailment_loss_exact_turkish_types():
+    # Enerji Ticaret Curtailment (used to fail due to Python .upper() 'İ' mismatch)
+    loss, label = calculate_curtailment_loss_exact(
+        "Enerji Ticaret Curtailment",
+        possible_mwh=69.14,
+        kgup_mwh=64.1,
+        talimat_mw=64.1,
+        osos_mwh=60.01,
+        sure_saat=1.0,
+    )
+    assert loss == pytest.approx(5.04, abs=0.01)
+
+    # Trafo / Şebeke Kısıtı (used to fail due to missing 'kisit')
+    loss_k, _ = calculate_curtailment_loss_exact(
+        "Trafo / Şebeke Kısıtı",
+        possible_mwh=50.0,
+        kgup_mwh=50.0,
+        talimat_mw=20.0,
+        osos_mwh=19.5,
+        sure_saat=0.5,
+    )
+    assert loss_k == pytest.approx(15.0, abs=0.01)
+
+    # YAT TALİMATI
+    loss_y, _ = calculate_curtailment_loss_exact(
+        "YAT TALİMATI",
+        possible_mwh=138.0,
+        kgup_mwh=98.9,
+        talimat_mw=78.0,
+        osos_mwh=19.99,
+        sure_saat=1.0,
+    )
+    assert loss_y == pytest.approx(117.1, abs=0.01)
+
+    # YAL TALİMATI -> 0
+    loss_yal, lbl_yal = calculate_curtailment_loss_exact(
+        "YAL TALİMATI", 100.0, 80.0, 20.0, 80.0, 1.0
+    )
+    assert loss_yal == 0.0
+    assert "YAL" in lbl_yal
+
+
+def test_mw_ratio_deduction_saros_4_turbines():
+    """Saros (27 x 5.5 MW = 148.5 MW): 4 major turbines -> 4/27 of gross possible deducted."""
+    df_c = pd.DataFrame([{
+        "sheet_name": "Saros",
+        "start_dt": pd.Timestamp("2026-11-28 10:00:00"),
+        "end_dt": pd.Timestamp("2026-11-28 11:00:00"),
+        "talimat_turu": "YAT TALİMATI",
+        "talimat_suresi_saat": 1.0,
+        "possible_power_mwh": 100.0,
+        "kgup_mwh": 100.0,
+        "yat_talimati_mwh": 60.0,
+        "osos_uretim_mwh": 40.0,
+        "saatlik_kayip_mwh": 60.0,
+    }])
+    df_m = pd.DataFrame([
+        {
+            "plant_id": "9 - Saros WPP",
+            "turbine": t,
+            "event_type": "Tam Duruş",
+            "power_limit_kw": None,
+            "start_ts": "2026-11-20 00:00:00",
+            "end_ts": None,
+            "is_ongoing": 1,
+            "status": "Aktif",
+            "component": "Gearbox",
+        }
+        for t in ("WTG06", "WTG10", "WTG12", "WTG13")
+    ])
+
+    rec = reconcile_curtailment_with_major_downtimes(
+        df_c, df_major=df_m, now_dt=datetime.datetime(2026, 11, 29, 15, 0), use_scada=False
+    ).iloc[0]
+
+    expected_deduct = 100.0 * (4 * 5.5 / 148.5)
+    assert rec["major_aktif_turbin_sayisi"] == 4
+    assert rec["major_hesap_yontemi"] == "MW Oranı"
+    assert rec["major_cakisma_dusum_mwh"] == pytest.approx(expected_deduct, abs=0.15)
+    assert rec["net_talimat_kayip_mwh"] == pytest.approx(60.0 - expected_deduct, abs=0.15)
+    assert rec["emre_amade_possible_mw"] == pytest.approx(100.0 - expected_deduct, abs=0.15)
+
+
+def test_partial_overlap_and_duplicate_major_merge():
+    """30-min overlap inside 1-hour slot + duplicate major record on same turbine -> no double deduction."""
+    df_c = pd.DataFrame([{
+        "sheet_name": "Saros",
+        "start_dt": pd.Timestamp("2026-11-28 10:00:00"),
+        "end_dt": pd.Timestamp("2026-11-28 11:00:00"),
+        "talimat_turu": "YAT TALİMATI",
+        "talimat_suresi_saat": 1.0,
+        "possible_power_mwh": 148.5,
+        "kgup_mwh": 148.5,
+        "yat_talimati_mwh": 100.0,
+        "osos_uretim_mwh": 48.5,
+        "saatlik_kayip_mwh": 100.0,
+    }])
+    # Two overlapping major rows for the SAME turbine WTG06 covering 10:30-11:00
+    df_m = pd.DataFrame([
+        {
+            "plant_id": "9 - Saros WPP",
+            "turbine": "WTG06",
+            "event_type": "Tam Duruş",
+            "power_limit_kw": None,
+            "start_ts": "2026-11-28 10:30:00",
+            "end_ts": "2026-11-28 11:00:00",
+            "is_ongoing": 0,
+            "status": "Tamamlandı",
+        },
+        {
+            "plant_id": "9 - Saros WPP",
+            "turbine": "WTG06",
+            "event_type": "Tam Duruş",
+            "power_limit_kw": None,
+            "start_ts": "2026-11-28 10:40:00",
+            "end_ts": "2026-11-28 11:30:00",
+            "is_ongoing": 0,
+            "status": "Tamamlandı",
+        },
+    ])
+
+    rec = reconcile_curtailment_with_major_downtimes(
+        df_c, df_major=df_m, now_dt=datetime.datetime(2026, 11, 29, 15, 0), use_scada=False
+    ).iloc[0]
+
+    # 1 turbine (5.5 MW) at full 148.5 MW for 0.5 h = 2.75 MWh
+    assert rec["major_aktif_turbin_sayisi"] == 1
+    assert rec["major_cakisma_dusum_mwh"] == pytest.approx(2.75, abs=0.05)
+    assert rec["net_talimat_kayip_mwh"] == pytest.approx(97.25, abs=0.05)
+
+
+def test_net_loss_never_negative():
+    """When major potential exceeds small gross curtailment loss, deduction caps at gross loss."""
+    df_c = pd.DataFrame([{
+        "sheet_name": "Saros",
+        "start_dt": pd.Timestamp("2026-11-28 10:00:00"),
+        "end_dt": pd.Timestamp("2026-11-28 11:00:00"),
+        "talimat_turu": "YAT TALİMATI",
+        "talimat_suresi_saat": 1.0,
+        "possible_power_mwh": 100.0,
+        "kgup_mwh": 98.0,
+        "yat_talimati_mwh": 3.0,
+        "osos_uretim_mwh": 95.0,
+        "saatlik_kayip_mwh": 5.0,
+    }])
+    df_m = pd.DataFrame([
+        {
+            "plant_id": "9 - Saros WPP",
+            "turbine": t,
+            "event_type": "Tam Duruş",
+            "power_limit_kw": None,
+            "start_ts": "2026-11-20 00:00:00",
+            "end_ts": None,
+            "is_ongoing": 1,
+            "status": "Aktif",
+        }
+        for t in ("WTG06", "WTG10", "WTG12", "WTG13")
+    ])
+
+    rec = reconcile_curtailment_with_major_downtimes(
+        df_c, df_major=df_m, now_dt=datetime.datetime(2026, 11, 29, 15, 0), use_scada=False
+    ).iloc[0]
+
+    assert rec["major_cakisma_dusum_mwh"] == pytest.approx(5.0, abs=0.01)
+    assert rec["net_talimat_kayip_mwh"] == pytest.approx(0.0, abs=0.01)

@@ -1,0 +1,41 @@
+# Borusan EnBW Enerji - Rüzgar Santrali İşletme Platformu
+# Core Framework & UI
+streamlit>=1.35.0
+pandas>=2.2.0
+numpy>=1.26.0
+scipy>=1.11.0
+plotly>=5.20.0
+openpyxl>=3.1.2
+
+# Big Data & Analytics Engine
+duckdb>=1.0.0
+pyarrow>=16.0.0
+
+# Configuration & Data Validation
+pydantic>=2.7.0
+pydantic-settings>=2.2.0
+
+# Security & Utilities
+werkzeug>=3.0.0
+requests>=2.31.0
+truststore>=0.9.0
+matplotlib>=3.8.0
+
+# Testing & Quality Assurance
+pytest>=8.0.0
+pytest-cov>=5.0.0
+
+# Windows Integration (Outlook & OS RAM Trim)
+pywin32>=306; sys_platform == 'win32'
+
+# Document Intelligence (Evrak OCR - Kademe 1 yerel; bulut/API gerektirmez)
+pdfplumber>=0.10.0
+pypdf>=4.0.0
+pymupdf>=1.24.0
+Pillow>=10.0.0
+opencv-python-headless>=4.8.0
+rapidocr_onnxruntime>=1.2.0
+onnxruntime>=1.17.0
+
+
+xlrd>=2.0.1

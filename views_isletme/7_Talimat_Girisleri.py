@@ -1,0 +1,662 @@
+"""
+Santral İşletme & Operasyon — Kısıntı ve Derate Talimat Yönetimi
+Borusan EnBW Enerji — Rüzgar & Hibrit Santrali İşletme Platformu
+
+Bu sayfa:
+1. Teknisyenler için santral seçimini kilitler; teknisyenler yalnızca kendi santrallerini görür ve işlem yapar.
+2. Form ve tablo sütunlarını birebir kullanıcının istediği sırada düzenler:
+   Tarih | Talimat Tipi | Başlangıç Saati | Bitiş Saati | Talimat Süresi | Possible Power | KGÜP | OSOS Üretim | SAATLİK KAYIP | Açıklama
+3. KGÜP her şartta zorunludur; yalnızca Açıklama opsiyoneldir, diğer tüm hücreler zorunludur.
+4. Talimat Kaybı Hesabı: D - I serbest sapmadır ve talimat kaybı sayılmaz.
+   Resmi YAT ve TEİAŞ Derate kısıntıları doğru algoritmalarla hesaplanır.
+5. Parquet veritabanı ile eşzamanlı çift yönlü senkronizasyon sağlar.
+"""
+import datetime
+import io
+import logging
+from typing import Optional
+import numpy as np
+import pandas as pd
+import streamlit as st
+from utils.role_manager import has_all_plants_access
+
+from theme import inject_corporate_css, render_page_header, render_section_header, render_metric_card
+from services.curtailment_service import load_reconciled_curtailment_dataframe, add_curtailment_entry, delete_curtailment_entry, duplicate_curtailment_entry, calculate_curtailment_loss_exact, _norm_talimat_turu, VALID_TALIMAT_TURLERI
+from services.curtailment_major_reconciler import preview_single_interval_major_overlap
+
+logger = logging.getLogger(__name__)
+
+inject_corporate_css()
+
+# ------------------------------------------------------------- Santral Listesi
+SANTRAL_LISTESI = [
+    "Balabanlı", "Bandırma", "Fuat", "Harmanlık", "Kartaldağı",
+    "Koru", "Kıyıköy", "Mut", "Pelit", "Saros", "YAHES", "Aksu HES"
+]
+
+# ------------------------------------------------------------- Kullanıcı ve Santral Yetki İzolasyonu
+logged_user = st.session_state.get('user', {})
+user_role = logged_user.get('role', '')
+user_plant_raw = logged_user.get('plant', 'Tümü')
+
+
+def normalize_plant_name(raw: str) -> Optional[str]:
+    """Kullanıcının profilindeki '2 - Bandirma WPP' gibi dizgileri temiz santral adına eşler."""
+    if not raw or str(raw).strip().lower() in ("tümü", "tumu", "all", "none", "nan"):
+        return None
+    r_clean = str(raw).lower().replace("ı", "i").replace("ğ", "g").replace("ü", "u").replace("ş", "s").replace("ö", "o").replace("ç", "c")
+    for s in SANTRAL_LISTESI:
+        s_clean = s.lower().replace("ı", "i").replace("ğ", "g").replace("ü", "u").replace("ş", "s").replace("ö", "o").replace("ç", "c")
+        if s_clean in r_clean or r_clean in s_clean:
+            return s
+    return None
+
+
+def format_sure_insan(sure_saat: float) -> str:
+    """Ondalıklı saati (örn: 0.9667 sa) '58 dk' veya '1:55 sa' şeklinde anlaşılır formata dönüştürür."""
+    if pd.isna(sure_saat) or float(sure_saat) <= 0.0:
+        return "0 dk"
+    toplam_dakika = int(round(float(sure_saat) * 60.0))
+    saat = toplam_dakika // 60
+    dakika = toplam_dakika % 60
+    if saat == 0:
+        return f"{dakika} dk"
+    elif dakika == 0:
+        return f"{saat}:00 sa"
+    else:
+        return f"{saat}:{dakika:02d} sa"
+
+
+assigned_plant = normalize_plant_name(user_plant_raw)
+# Teknisyen veya sorumlu sahası belirli olan personel için santral seçimi kilitlidir;
+# tüm yöneticiler (ALL_PLANTS_ROLES) tüm sahalar arasında geçiş yapabilir:
+is_technician = (not has_all_plants_access(user_role, user_plant_raw) and assigned_plant is not None)
+
+h_left, h_right = st.columns([7.2, 2.8])
+with h_left:
+    render_page_header(
+        "Kısıntı & Derate Talimat Yönetimi",
+        "Saha operasyonel talimat girişleri, santral bazlı yetkilendirme ve EPİAŞ / Raporlama senkronizasyonu",
+        "⚡",
+        border=False,
+    )
+with h_right:
+    if is_technician:
+        secili_santral = assigned_plant
+        st.session_state["_val_santral"] = assigned_plant
+        st.markdown(f"""
+        <div style='background: #f0f9ff; border: 1.5px solid #0284c7; border-radius: 8px; padding: 8px 12px; margin-top: 6px; display: flex; align-items: center; justify-content: space-between; gap: 8px;'>
+            <div style='display: flex; align-items: center; gap: 8px;'>
+                <span style='font-size: 18px;'>🏭</span>
+                <div>
+                    <div style='font-size: 10px; font-weight: 700; color: #0284c7; text-transform: uppercase; letter-spacing: 0.4px;'>Yetkili Saha</div>
+                    <div style='font-size: 14px; font-weight: 800; color: #0f172a;'>{assigned_plant}</div>
+                </div>
+            </div>
+            <span style='background: #0284c7; color: white; padding: 3px 8px; border-radius: 5px; font-size: 10.5px; font-weight: 600;'>🔒 Kilitli</span>
+        </div>
+        """, unsafe_allow_html=True)
+    else:
+        cur_sel = st.session_state.get("_val_santral", "Saros")
+        def_s_idx = SANTRAL_LISTESI.index(cur_sel) if cur_sel in SANTRAL_LISTESI else 0
+        secili_santral = st.selectbox("🏭 İşlem Yapılacak Santral", SANTRAL_LISTESI, index=def_s_idx, key="adm_santral_picker")
+        st.session_state["_val_santral"] = secili_santral
+
+st.markdown(
+    "<div style='height:3px; background: linear-gradient(90deg, #F47B20, #007BC0); "
+    "border-radius:2px; margin: 2px 0 12px 0;'></div>",
+    unsafe_allow_html=True,
+)
+
+# ------------------------------------------------------------- Form State Sürüm Yönetimi (StreamlitAPIException Koruması)
+if "_form_ver" not in st.session_state:
+    st.session_state["_form_ver"] = 0
+
+ver = st.session_state["_form_ver"]
+
+bugun = datetime.date.today()
+simdi_time = datetime.datetime.now().time().replace(minute=0, second=0, microsecond=0)
+varsayilan_bitis_time = (datetime.datetime.combine(bugun, simdi_time) + datetime.timedelta(hours=1)).time().replace(minute=0, second=0, microsecond=0)
+
+if "_val_tarih" not in st.session_state:
+    st.session_state["_val_tarih"] = bugun
+if "_val_tur" not in st.session_state:
+    st.session_state["_val_tur"] = "YAT TALİMATI"
+if "_val_b_saat" not in st.session_state:
+    st.session_state["_val_b_saat"] = simdi_time
+if "_val_e_saat" not in st.session_state:
+    st.session_state["_val_e_saat"] = varsayilan_bitis_time
+if "_val_possible" not in st.session_state:
+    st.session_state["_val_possible"] = 0.0
+if "_val_kgup" not in st.session_state:
+    st.session_state["_val_kgup"] = 0.0
+if "_val_osos" not in st.session_state:
+    st.session_state["_val_osos"] = 0.0
+if "_val_kayip" not in st.session_state:
+    st.session_state["_val_kayip"] = 0.0
+if "_val_sinir" not in st.session_state:
+    st.session_state["_val_sinir"] = 0.0
+if "_val_aciklama" not in st.session_state:
+    st.session_state["_val_aciklama"] = ""
+
+# ------------------------------------------------------------- Mevcut Veriyi Oku ve Yetkiye Göre Filtrele
+df_all = load_reconciled_curtailment_dataframe()
+
+if is_technician:
+    df_scope = df_all[df_all["sheet_name"] == secili_santral].copy() if not df_all.empty else df_all
+else:
+    df_scope = df_all[df_all["sheet_name"] == secili_santral].copy() if not df_all.empty else df_all
+
+# Canlı Özet KPI Metrikleri (Brüt / Majör Düşüm / Net)
+toplam_kayit = len(df_scope)
+toplam_brut_mwh = float(df_scope["saatlik_kayip_mwh"].fillna(0).sum()) if "saatlik_kayip_mwh" in df_scope.columns else 0.0
+toplam_dusum_mwh = float(df_scope["major_cakisma_dusum_mwh"].fillna(0).sum()) if "major_cakisma_dusum_mwh" in df_scope.columns else 0.0
+toplam_net_mwh = float(df_scope["net_talimat_kayip_mwh"].fillna(0).sum()) if "net_talimat_kayip_mwh" in df_scope.columns else toplam_brut_mwh
+toplam_sure_saat = float(df_scope["talimat_suresi_saat"].fillna(0).sum()) if "talimat_suresi_saat" in df_scope.columns else 0.0
+
+k1, k2, k3, k4 = st.columns(4)
+with k1:
+    render_metric_card("Kayıtlı Talimat", f"{toplam_kayit:,}", f"adet • {toplam_sure_saat:,.0f} sa", "blue")
+with k2:
+    render_metric_card("Net Talimat Kaybı", f"{toplam_net_mwh:,.1f}", f"MWh (Brüt: {toplam_brut_mwh:,.1f})", "red" if toplam_net_mwh > 0 else "green")
+with k3:
+    render_metric_card("Majör Çakışma Düşümü", f"-{toplam_dusum_mwh:,.1f}", "MWh (Mükerrer Önlenen)", "orange" if toplam_dusum_mwh > 0 else "green")
+with k4:
+    render_metric_card("Aktif Santral", f"{secili_santral}", "Saha", "purple")
+
+st.markdown("<div style='margin-bottom: 12px;'></div>", unsafe_allow_html=True)
+
+# ==============================================================================
+# HIZLI KOPYALAMA ÇUBUĞU (TEK TIKLA ERTESİ SAATE ÇOĞALTMA)
+# ==============================================================================
+col_bar1, col_bar2 = st.columns([3.2, 4.8])
+with col_bar1:
+    if st.button("📋 Son Talimatı Ertesi Saate Kopyala (+1 Saat)", type="secondary", width="stretch", key="btn_quick_clone_top", help=f"{secili_santral} santraline ait son talimatı 1 saat ileriye öteler ve kaydeder."):
+        if df_scope.empty:
+            st.error(f"{secili_santral} santraline ait kopyalanacak mevcut talimat bulunamadı.")
+        else:
+            last_scope_idx = int(df_scope.index[-1])
+            with st.spinner("Son talimat ertesi saate kopyalanıyor..."):
+                ok_dup, msg_dup = duplicate_curtailment_entry(last_scope_idx)
+            if ok_dup:
+                st.success(f"✅ {msg_dup}")
+                st.rerun()
+            else:
+                st.error(f"❌ {msg_dup}")
+
+with col_bar2:
+    if not df_scope.empty:
+        son_kayit = df_scope.iloc[-1]
+        st.markdown(
+            f"<div style='padding-top: 6px; font-size: 12.5px; color: #475569;'>"
+            f"⚡ Son İşlem: <strong>{son_kayit.get('sheet_name')}</strong> | "
+            f"{son_kayit.get('start_dt'):%d.%m %H:%M} → {son_kayit.get('end_dt'):%H:%M} | "
+            f"Tür: <strong>{son_kayit.get('talimat_turu')}</strong> | "
+            f"Kayıp: <strong>{son_kayit.get('saatlik_kayip_mwh', 0.0):.1f} MWh</strong>"
+            f"</div>",
+            unsafe_allow_html=True
+        )
+
+# ==============================================================================
+# ➕ YENİ TALİMAT EKLEME PANELİ — TÜM HÜCRELER TEK SATIRDA (SINGLE ROW ENTRY)
+# Sütunlar: Tarih | Talimat Tipi | Başlangıç Saati | Bitiş Saati | Talimat Süresi | Possible Power | KGÜP | OSOS Üretim | SAATLİK KAYIP | Açıklama
+# ==============================================================================
+with st.expander("➕ Yeni Talimat Ekle", expanded=True):
+    yeni_sinir = float(st.session_state.get("_val_sinir", 0.0))
+
+    st.markdown("""
+    <style>
+    /* Tek satır form etiketlerinin dikey hizasını sabitle ve satır kırılmasını önle */
+    div[data-testid="column"] label p {
+        white-space: nowrap !important;
+        font-size: 12.5px !important;
+        font-weight: 600 !important;
+        line-height: 22px !important;
+        margin: 0 !important;
+    }
+    div[data-testid="column"] label {
+        min-height: 24px !important;
+        max-height: 24px !important;
+        margin-bottom: 4px !important;
+        display: flex !important;
+        align-items: center !important;
+    }
+    </style>
+    <div style='margin-top: 6px;'></div>
+    """, unsafe_allow_html=True)
+
+    # --------------------------------------------------------------------------
+    # FERAH 3 SATIRLI FORM (Teknisyen Veri Girişi Ergonomisi)
+    # Satır 1 (Zaman & Tür): Tarih | Talimat Tipi | Başlangıç | Bitiş | Süre
+    # Satır 2 (Enerji): Possible Power | KGÜP | Talimat Miktarı | OSOS | Kayıp
+    # Satır 3 (Kayıt): Açıklama | Kaydet
+    # --------------------------------------------------------------------------
+    c_tar, c_tur, c_bsaat, c_esaat, c_sure = st.columns([1.1, 1.8, 0.95, 0.95, 0.9])
+
+    with c_tar:
+        yeni_tarih = st.date_input(
+            "Tarih *",
+            value=st.session_state.get("_val_tarih", bugun),
+            format="DD.MM.YYYY",
+            key=f"k_tarih_{ver}"
+        )
+
+    with c_tur:
+        cur_tur = st.session_state.get("_val_tur", "YAT TALİMATI")
+        def_t_idx = VALID_TALIMAT_TURLERI.index(cur_tur) if cur_tur in VALID_TALIMAT_TURLERI else 0
+        yeni_tur = st.selectbox(
+            "Talimat Tipi *",
+            VALID_TALIMAT_TURLERI,
+            index=def_t_idx,
+            key=f"k_tur_{ver}"
+        )
+
+    with c_bsaat:
+        yeni_b_saat = st.time_input(
+            "Başlangıç *",
+            value=st.session_state.get("_val_b_saat", simdi_time),
+            step=60,
+            key=f"k_bsaat_{ver}"
+        )
+
+    with c_esaat:
+        yeni_e_saat = st.time_input(
+            "Bitiş *",
+            value=st.session_state.get("_val_e_saat", varsayilan_bitis_time),
+            step=60,
+            key=f"k_esaat_{ver}"
+        )
+
+    with c_sure:
+        # Otomatik ve Anlık Süre Hesabı (Reaktif Gösterge - İnsan Dostu Format)
+        dt_start_temp = datetime.datetime.combine(yeni_tarih, yeni_b_saat)
+        dt_end_temp = datetime.datetime.combine(yeni_tarih, yeni_e_saat)
+        if dt_end_temp <= dt_start_temp:
+            # Gece yarısını aşan durum kontrolü
+            dt_end_temp += datetime.timedelta(days=1)
+        hesaplanan_sure = max(0.0, (dt_end_temp - dt_start_temp).total_seconds() / 3600.0)
+        sure_asim = hesaplanan_sure > (1.0 + 1e-6)
+        insan_sure_label = format_sure_insan(hesaplanan_sure)
+
+        _sure_bg = "#fef2f2" if sure_asim else "#f1f5f9"
+        _sure_border = "#ef4444" if sure_asim else "#cbd5e1"
+        _sure_color = "#dc2626" if sure_asim else "#0284c7"
+        st.markdown("<label style='font-size:12.5px; font-weight:600; color:#1e293b; line-height:22px; height:24px; margin-bottom:4px; display:flex; align-items:center; white-space:nowrap;'>Talimat Süresi (Maks. 1 sa)</label>", unsafe_allow_html=True)
+        st.markdown(f"""
+        <div style='background: {_sure_bg}; border: 1.5px solid {_sure_border}; border-radius: 8px; height: 38px; display: flex; align-items: center; justify-content: center; font-size: 13.5px; font-weight: 700; color: {_sure_color};' title='{hesaplanan_sure:.4f} saat'>
+            {insan_sure_label}{' ⚠️' if sure_asim else ''}
+        </div>
+        """, unsafe_allow_html=True)
+
+    c_pos, c_kgup, c_talimat, c_osos, c_kay = st.columns([1.0, 1.0, 1.15, 1.0, 1.1])
+
+    with c_pos:
+        yeni_possible = st.number_input(
+            "Possible Power (Brüt MW) *",
+            min_value=0.0,
+            value=float(st.session_state.get("_val_possible", 0.0)),
+            step=0.5,
+            format="%.2f",
+            key=f"k_pos_{ver}",
+            help="Tam santralin (brüt) rüzgar potansiyeli. Sahada aktif majör duruş varsa sistem çakışmayı otomatik düşerek Net Kaybı ayrıca hesaplar."
+        )
+
+    with c_kgup:
+        yeni_kgup = st.number_input(
+            "KGÜP (MWh) *",
+            min_value=0.0,
+            value=float(st.session_state.get("_val_kgup", 0.0)),
+            step=0.5,
+            format="%.2f",
+            key=f"k_kgup_{ver}",
+            help="Gün Öncesi Üretim Planı (MWh). Her şartta zorunludur."
+        )
+
+    # Talimat türüne göre dinamik etiket ve yardım metni (Türkçe ASCII güvenli)
+    t_norm = _norm_talimat_turu(yeni_tur)
+    if "yat" in t_norm:
+        talimat_label = "YAT Miktarı (MW) *"
+        talimat_help = "TEİAŞ Yük Atma (YAT) talimatı düşüş miktarı (MW)."
+    elif any(k in t_norm for k in ("enerji ticaret", "curtailment", "derate", "kisinti", "kisit")):
+        talimat_label = "Kısıntı Sınırı (MW) *"
+        talimat_help = "Santralin çalışmasına izin verilen maksimum tavan güç sınırı (MW). Tam duruş ise 0 giriniz."
+    elif "yal" in t_norm:
+        talimat_label = "YAL Miktarı (MW) *"
+        talimat_help = "TEİAŞ Yük Alma (YAL) talimatı artış miktarı (MW)."
+    else:
+        talimat_label = "Talimat Miktarı (MW) *"
+        talimat_help = "Talimat / Kısıntı miktarı (MW)."
+
+    with c_talimat:
+        yeni_talimat_miktari = st.number_input(
+            talimat_label,
+            min_value=0.0,
+            value=float(st.session_state.get("_val_sinir", 0.0)),
+            step=0.5,
+            format="%.2f",
+            key=f"k_talimat_{ver}",
+            help=talimat_help
+        )
+
+    with c_osos:
+        yeni_osos = st.number_input(
+            "OSOS Üretim (MWh) *",
+            min_value=0.0,
+            value=float(st.session_state.get("_val_osos", 0.0)),
+            step=0.5,
+            format="%.2f",
+            key=f"k_osos_{ver}",
+            help="Fiili sayaç üretimi (MWh). Zorunlu."
+        )
+
+    with c_kay:
+        # Algoritma ile hesaplanan kayıp
+        oto_kayip, oto_kayip_label = calculate_curtailment_loss_exact(
+            talimat_turu=yeni_tur,
+            possible_mwh=yeni_possible,
+            kgup_mwh=yeni_kgup,
+            talimat_mw=yeni_talimat_miktari,
+            osos_mwh=yeni_osos,
+            sure_saat=hesaplanan_sure
+        )
+
+        # Girdi değişimi takibi (Kullanıcı girdileri değiştirdiğinde kayıp hücresi reaktif olarak güncellenir)
+        fp_key = f"_inputs_fp_{ver}"
+        cur_fp = f"{yeni_tur}_{yeni_possible:.2f}_{yeni_kgup:.2f}_{yeni_talimat_miktari:.2f}_{yeni_osos:.2f}_{hesaplanan_sure:.4f}"
+        if st.session_state.get(fp_key) != cur_fp:
+            st.session_state[fp_key] = cur_fp
+            st.session_state[f"k_kayip_{ver}"] = float(oto_kayip)
+        elif f"k_kayip_{ver}" not in st.session_state:
+            st.session_state[f"k_kayip_{ver}"] = float(oto_kayip)
+
+        yeni_kayip = st.number_input(
+            "SAATLİK KAYIP (MWh) *",
+            min_value=0.0,
+            step=0.5,
+            format="%.2f",
+            key=f"k_kayip_{ver}",
+            help=f"Resmi talimat kaybı (MWh). Formül sonucu: {oto_kayip_label} (Zorunlu)."
+        )
+
+    c_acik, c_btn = st.columns([4.5, 1.1])
+
+    with c_acik:
+        raw_acik_val = str(st.session_state.get("_val_aciklama", ""))
+        if raw_acik_val.lower() in ("nan", "none"):
+            raw_acik_val = ""
+        yeni_aciklama = st.text_input(
+            "Açıklama (Opsiyonel)",
+            value=raw_acik_val,
+            placeholder="Opsiyonel saha / TEİAŞ talimat notu...",
+            key=f"k_acik_{ver}",
+            help="Yalnızca açıklama alanı opsiyoneldir."
+        )
+
+    with c_btn:
+        st.markdown("<div style='height: 28px;'></div>", unsafe_allow_html=True)
+        btn_ekle = st.button("💾 Kaydet", type="primary", width="stretch", disabled=sure_asim, key=f"btn_kaydet_direkt_{ver}")
+
+    if sure_asim:
+        st.error(f"⛔ Talimat süresi en fazla **1 saat (60 dk)** olabilir (seçili süre: **{insan_sure_label}**). 1 saati aşan talimatları saatlik dilimler halinde giriniz.")
+
+    # Canlı Majör Duruş Çakışma Kontrolü (Operatöre Anlık Şeffaflık)
+    _ov_prev = preview_single_interval_major_overlap(
+        santral_adi=secili_santral,
+        start_dt=dt_start_temp,
+        end_dt=dt_end_temp,
+        talimat_turu=yeni_tur,
+        possible_mw=yeni_possible,
+        kgup_mw=yeni_kgup,
+        talimat_mw=yeni_talimat_miktari,
+        osos_mw=yeni_osos,
+        sure_saat=hesaplanan_sure,
+        brut_kayip_mwh=yeni_kayip,
+    )
+    if _ov_prev["aktif_turbin_sayisi"] > 0:
+        st.warning(
+            f"⚠️ **Aktif Majör Duruş Çakışması ({_ov_prev['aktif_turbin_sayisi']} türbin: {_ov_prev['aktif_turbinler']})** — "
+            f"Yöntem: **{_ov_prev['yontem']}** | "
+            f"Emre Amade Possible: **{_ov_prev['emre_amade_possible_mw']:.2f} MW** | "
+            f"Brüt Kayıp: **{yeni_kayip:.2f} MWh** − Majör Düşüm: **{_ov_prev['major_cakisma_dusum_mwh']:.2f} MWh** "
+            f"→ **Net Talimat Kaybı: {_ov_prev['net_talimat_kayip_mwh']:.2f} MWh** "
+            f"*(Ham brüt giriş korunur, mükerrerlik raporlamada otomatik düşülür.)*"
+        )
+    else:
+        st.caption(f"📐 **Canlı Formül Hesabı (Brüt):** {oto_kayip_label} → **{oto_kayip:.2f} MWh** | Seçili aralıkta çakışan aktif majör duruş yok.")
+
+    # Aksiyon: Kaydet ve Tabloya Ekle
+    if btn_ekle:
+        # 1. Doğrulama Kuralları Kontrolü
+        val_errors = []
+        if not yeni_tarih:
+            val_errors.append("Tarih seçimi zorunludur.")
+        if not yeni_tur:
+            val_errors.append("Talimat Tipi seçimi zorunludur.")
+        if yeni_b_saat == yeni_e_saat:
+            val_errors.append("Başlangıç saati ile Bitiş saati aynı olamaz.")
+        if hesaplanan_sure <= 0:
+            val_errors.append("Talimat süresi 0'dan büyük olmalıdır.")
+        if hesaplanan_sure > (1.0 + 1e-6):
+            val_errors.append("Talimat süresi en fazla 1 saat (60 dk) olabilir. Lütfen saatlik dilimler halinde giriniz.")
+        if yeni_kgup <= 0:
+            val_errors.append("KGÜP (Gün Öncesi Üretim Planı) boş bırakılamaz ve 0'dan büyük olmalıdır.")
+        if yeni_possible <= 0:
+            val_errors.append("Possible Power (Teorik Potansiyel) boş bırakılamaz ve 0'dan büyük olmalıdır.")
+        if yeni_talimat_miktari < 0:
+            val_errors.append("Talimat miktarı negatif olamaz.")
+        if yeni_osos < 0:
+            val_errors.append("OSOS Üretim değeri negatif olamaz.")
+        if yeni_kayip < 0:
+            val_errors.append("Saatlik Kayıp değeri negatif olamaz.")
+
+        if val_errors:
+            for err in val_errors:
+                st.error(f"❌ {err}")
+        else:
+            s_dt_save = datetime.datetime.combine(yeni_tarih, yeni_b_saat)
+            e_dt_save = datetime.datetime.combine(yeni_tarih, yeni_e_saat)
+            if e_dt_save <= s_dt_save:
+                e_dt_save += datetime.timedelta(days=1)
+
+            kullanici_adi = st.session_state.get("username", "Saha Operatörü")
+            with st.spinner(f"Talimat {secili_santral} santraline işleniyor..."):
+                ok, msg = add_curtailment_entry(
+                    santral_adi=secili_santral,
+                    start_dt=s_dt_save,
+                    end_dt=e_dt_save,
+                    talimat_turu=yeni_tur,
+                    kayip_mwh=yeni_kayip,
+                    kgup_mwh=yeni_kgup,
+                    talimat_mwh=yeni_talimat_miktari,
+                    possible_power_mwh=yeni_possible,
+                    osos_uretim_mwh=yeni_osos,
+                    aciklama=yeni_aciklama,
+                    ekleyen_kullanici=kullanici_adi
+                )
+            if ok:
+                st.success(f"✅ {msg}")
+                # Formu bir sonraki saat için hazırla
+                st.session_state["_val_b_saat"] = yeni_e_saat
+                st.session_state["_val_e_saat"] = (e_dt_save + datetime.timedelta(hours=1)).time()
+                st.session_state["_val_sinir"] = yeni_talimat_miktari
+                st.session_state["_val_aciklama"] = ""
+                st.session_state["_form_ver"] += 1
+                st.rerun()
+            else:
+                st.error(f"❌ {msg}")
+
+st.markdown("<div style='margin-bottom: 10px;'></div>", unsafe_allow_html=True)
+
+# ==============================================================================
+# 📋 SİSTEMDE KAYITLI TALİMATLAR TABLOSU
+# Sıralama: Tarih | Talimat Tipi | Başlangıç Saati | Bitiş Saati | Talimat Süresi | Possible Power | KGÜP | OSOS Üretim | SAATLİK KAYIP | Açıklama
+# ==============================================================================
+render_section_header(f"📑 {secili_santral} — Sistemde Kayıtlı Talimatlar")
+
+if df_scope.empty:
+    st.info(f"{secili_santral} santraline ait henüz bir talimat kaydı bulunmuyor. Yukarıdaki satırdan yeni talimat ekleyebilirsiniz.")
+else:
+    # Filtre Alanı
+    f_col1, f_col2 = st.columns([4.0, 4.0])
+    with f_col1:
+        mevcut_turler = ["Tümü"] + sorted([t for t in df_scope["talimat_turu"].dropna().unique().tolist() if str(t).strip()])
+        sec_tur = st.selectbox("Talimat Türü Filtresi", mevcut_turler, index=0, key="table_filt_tur")
+    with f_col2:
+        sadece_fiili = st.checkbox("Sadece Fiili Kısıntıları Göster (Talimat Yok hariç)", value=False, key="table_filt_fiili")
+
+    df_f = df_scope.copy()
+    if sec_tur != "Tümü" and "talimat_turu" in df_f.columns:
+        df_f = df_f[df_f["talimat_turu"] == sec_tur]
+    if sadece_fiili and "talimat_turu" in df_f.columns:
+        df_f = df_f[df_f["talimat_turu"].astype(str).str.lower() != "talimat yok"]
+
+    st.caption(f"{secili_santral} için toplam **{len(df_f):,}** kayıt listeleniyor.")
+
+    # Vektörel Tablo Hazırlığı (Satır bazlı .apply(axis=1) olmadan)
+    def _fmt_num_col(series: pd.Series) -> list[str]:
+        vals = pd.to_numeric(series, errors="coerce").to_numpy(dtype=float)
+        return [f"{v:.2f}" if np.isfinite(v) else "-" for v in vals]
+
+    # Talimat Miktarı: ilk dolu sütunu vektörel al (yat -> enerji_ticaret -> yal)
+    _tal_cols = [c for c in ("yat_talimati_mwh", "enerji_ticaret_curtailment_mwh", "yal_talimati_mwh") if c in df_f.columns]
+    if _tal_cols:
+        _tal_first = df_f[_tal_cols].apply(pd.to_numeric, errors="coerce").bfill(axis=1).iloc[:, 0]
+        _tal_formatted = _fmt_num_col(_tal_first)
+    else:
+        _tal_formatted = ["-"] * len(df_f)
+
+    # SAATLİK KAYIP Hücre Formatı (Vektörel)
+    _tur_upper = df_f["talimat_turu"].fillna("").astype(str).str.upper().to_numpy()
+    _kayip_num = pd.to_numeric(df_f["saatlik_kayip_mwh"], errors="coerce").to_numpy(dtype=float)
+    _kayip_formatted = [
+        "YAL Talimatı Uygulanmıştır"
+        if "YAL" in t_u
+        else ("Üretim Kaybı Yoktur" if (not np.isfinite(kv) or kv <= 0.0) else f"{kv:.2f}")
+        for t_u, kv in zip(_tur_upper, _kayip_num)
+    ]
+
+    _start_dt_s = pd.to_datetime(df_f["start_dt"], errors="coerce")
+    _end_dt_s = pd.to_datetime(df_f["end_dt"], errors="coerce")
+    _sure_vals = pd.to_numeric(df_f["talimat_suresi_saat"], errors="coerce").to_numpy(dtype=float)
+    _sure_formatted = [format_sure_insan(v) if np.isfinite(v) else "-" for v in _sure_vals]
+
+    table_data = {"_Orig_Index": df_f.index.to_numpy()}
+    if not is_technician:
+        table_data["Santral"] = df_f["sheet_name"].to_numpy()
+
+    table_data["Tarih"] = _start_dt_s.dt.strftime("%d.%m.%Y").to_numpy()
+    table_data["Talimat Tipi"] = df_f["talimat_turu"].to_numpy()
+    table_data["Başlangıç Saati"] = _start_dt_s.dt.strftime("%H:%M").to_numpy()
+    table_data["Bitiş Saati"] = _end_dt_s.dt.strftime("%H:%M").to_numpy()
+    table_data["Talimat Süresi"] = _sure_formatted
+    table_data["Possible Power"] = _fmt_num_col(df_f["possible_power_mwh"])
+    table_data["KGÜP"] = _fmt_num_col(df_f["kgup_mwh"])
+    table_data["Talimat Miktarı"] = _tal_formatted
+    table_data["OSOS Üretim"] = _fmt_num_col(df_f["osos_uretim_mwh"])
+    table_data["SAATLİK KAYIP"] = _kayip_formatted
+    if "major_cakisma_dusum_mwh" in df_f.columns and "net_talimat_kayip_mwh" in df_f.columns:
+        _dusum_vals = pd.to_numeric(df_f["major_cakisma_dusum_mwh"], errors="coerce").fillna(0.0).to_numpy(dtype=float)
+        _net_vals = pd.to_numeric(df_f["net_talimat_kayip_mwh"], errors="coerce").fillna(0.0).to_numpy(dtype=float)
+        table_data["Majör Düşüm (MWh)"] = [f"-{v:.2f}" if v > 0 else "-" for v in _dusum_vals]
+        table_data["Net Kayıp (MWh)"] = [
+            "YAL Talimatı Uygulanmıştır"
+            if "YAL" in t_u
+            else ("Üretim Kaybı Yoktur" if (not np.isfinite(nv) or nv <= 0.0) else f"{nv:.2f}")
+            for t_u, nv in zip(_tur_upper, _net_vals)
+        ]
+        _m_turbs = df_f["major_aktif_turbinler"].fillna("").astype(str).to_numpy()
+        _m_yontem = df_f["major_hesap_yontemi"].fillna("").astype(str).to_numpy()
+        table_data["Majör Çakışma"] = [
+            f"{tb} ({yn})" if tb else "-"
+            for tb, yn in zip(_m_turbs, _m_yontem)
+        ]
+    table_data["Açıklama"] = df_f["uyari"].fillna("").astype(str).replace({"None": "", "none": "", "nan": "", "NaN": ""}).to_numpy()
+    table_data["_sort_dt"] = _start_dt_s.to_numpy()
+
+    df_table = pd.DataFrame(table_data)
+
+    # En yeni kayıt en üstte (kronolojik sıralama)
+    df_table = df_table.sort_values(by="_sort_dt", ascending=False).drop(columns=["_sort_dt"]).reset_index(drop=True)
+    df_export = df_table.drop(columns=["_Orig_Index"])
+
+    st.dataframe(
+        df_export,
+        width="stretch",
+        height=450
+    )
+
+    # Dışa Aktarma Butonları (Lazy Excel — sayfa açılışında openpyxl çalışmaz!)
+    c_down_csv, c_down_xl, c_space = st.columns([2.0, 2.2, 3.8])
+    with c_down_csv:
+        csv_bytes = df_export.to_csv(index=False).encode('utf-8-sig')
+        st.download_button(
+            label="📥 Tabloyu CSV İndir",
+            data=csv_bytes,
+            file_name=f"talimatlar_{secili_santral}_{datetime.date.today()}.csv",
+            mime="text/csv",
+            width="stretch"
+        )
+    with c_down_xl:
+        _xl_sig = (secili_santral, sec_tur, bool(sadece_fiili), int(len(df_export)), str(df_export["Tarih"].iloc[0]) if not df_export.empty else "")
+        _xl_ready = st.session_state.get("_talimat_xl_cache")
+        if _xl_ready is not None and _xl_ready[0] == _xl_sig:
+            st.download_button(
+                label="📥 Excel Dosyasını İndir (.xlsx)",
+                data=_xl_ready[1],
+                file_name=f"talimatlar_{secili_santral}_{datetime.date.today()}.xlsx",
+                mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                width="stretch",
+                key="btn_dl_talimat_xl_ready",
+            )
+        else:
+            if st.button("📊 Excel Dosyasını Hazırla (.xlsx)", width="stretch", key="btn_prep_talimat_xl"):
+                xl_buf = io.BytesIO()
+                with pd.ExcelWriter(xl_buf, engine='openpyxl') as writer:
+                    df_export.to_excel(writer, index=False, sheet_name=secili_santral[:31])
+                st.session_state["_talimat_xl_cache"] = (_xl_sig, xl_buf.getvalue())
+                st.rerun()
+
+    # Satır Seçerek Kopyalama ve Silme Panelleri
+    st.markdown("<div style='margin-top: 15px;'></div>", unsafe_allow_html=True)
+    c_pan_dup, c_pan_del = st.columns(2)
+
+    with c_pan_dup:
+        with st.expander(f"📋 {secili_santral} İçin Seçili Talimatı Sonraki Saate Kopyala (+1 Saat)"):
+            secim_ops = []
+            for i, r in df_table.head(30).iterrows():
+                secim_ops.append((int(r["_Orig_Index"]), f"{r['Tarih']} {r['Başlangıç Saati']}-{r['Bitiş Saati']} | {r['Talimat Tipi']} | Kayıp: {r['SAATLİK KAYIP']}"))
+            
+            if secim_ops:
+                secili_tup = st.selectbox(
+                    "Kopyalanacak Talimatı Seçin:",
+                    secim_ops,
+                    format_func=lambda x: x[1],
+                    key="sel_clone_row_scoped"
+                )
+                if st.button("🚀 Bu Talimatı Sonraki Saate Kopyala", type="secondary", width="stretch", key="btn_clone_selected_scoped"):
+                    secili_orig_idx = secili_tup[0]
+                    with st.spinner("Seçili talimat ertesi saate kopyalanıyor..."):
+                        ok_c, msg_c = duplicate_curtailment_entry(secili_orig_idx)
+                    if ok_c:
+                        st.success(f"✅ {msg_c}")
+                        st.rerun()
+                    else:
+                        st.error(f"❌ {msg_c}")
+
+    with c_pan_del:
+        with st.expander("🗑️ Hatalı Kaydı Sil"):
+            if not df_scope.empty:
+                silme_ops = []
+                for idx_orig in df_scope.index[-20:]:
+                    r_sil_candidate = df_scope.loc[idx_orig]
+                    silme_ops.append((int(idx_orig), f"No: {idx_orig} | {r_sil_candidate['start_dt']:%d.%m %H:%M} | {r_sil_candidate['talimat_turu']}"))
+                
+                sec_del = st.selectbox("Silinecek Talimatı Seçin:", silme_ops, format_func=lambda x: x[1], key="sel_del_row")
+                if st.button("🚨 Seçili Kaydı Kalıcı Olarak Sil", type="primary", key="btn_sil_direkt_scoped"):
+                    del_orig_idx = sec_del[0]
+                    ok_d, msg_d = delete_curtailment_entry(del_orig_idx)
+                    if ok_d:
+                        st.success(f"✅ {msg_d}")
+                        st.rerun()
+                    else:
+                        st.error(f"❌ {msg_d}")

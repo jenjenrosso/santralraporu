@@ -1,0 +1,12 @@
+# Termal kamera entegrasyonu icin OPSIYONEL ek paketler.
+# Temel uygulama bu paketlere ihtiyac duymaz; saha erisim yolu netlesip
+# connector yazildiginda kurulur.
+#
+#   pip install -r requirements-thermal.txt
+#
+# Modbus RTU/TCP ile PLC veya termal olcum karti okumasi (Yol B - Modbus)
+pymodbus>=3.6.0
+# OPC UA ile PLC / historian okumasi (Yol B - OPC UA)
+asyncua>=1.1.0
+# MQTT tabanli termal alarm akislari (Yol B - MQTT)
+paho-mqtt>=2.0.0

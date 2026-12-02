@@ -1,0 +1,1044 @@
+# -*- coding: utf-8 -*-
+"""Günlük Özet (daily_summary) ve Saf-Normal Maske Üreticisi."""
+import re
+import os
+import logging
+import numpy as np
+import pandas as pd
+from infrastructure.cache import safe_cache_data
+from loaders.column_resolver import resolve_wind_speed_col
+from loaders.metadata_loader import load_power_curve_master, load_turbine_metadata, load_curtailment_intervals, filter_curtailment_scada, resolve_turbine_meta
+from loaders.metadata_loader import log_unknown_turbines
+from calculators.atmospheric import normalize_wind_speed_iec
+from domain.operational_limits import resolve_reference_density
+
+logger = logging.getLogger(__name__)
+
+
+
+
+# =========================================================================
+# GÜNLÜK ÖZET ÖNBELLEKLEME (AGGREGATION PRE-CACHING)
+# =========================================================================
+
+def _compute_event_coverage_masks(ts_vals, turb_vals, df_event):
+    """
+    Her 10 dakikalık SCADA dilimi [ts, ts+10dk) için Event Log ile >=60 sn kesişim
+    maskelerini (event_covered, event_is_grid) vektörel olarak hesaplar.
+    """
+    n = len(ts_vals)
+    event_covered = np.zeros(n, dtype=bool)
+    event_is_grid = np.zeros(n, dtype=bool)
+    if df_event is None or getattr(df_event, "empty", True) or "Turbine" not in df_event.columns:
+        return event_covered, event_is_grid
+
+    ev_copy = df_event.copy()
+    tf_col = next((c for c in ev_copy.columns if 'time from' in c.lower() or 'start' in c.lower()), 'Time from')
+    tt_col = next((c for c in ev_copy.columns if 'time to' in c.lower() or 'bitiş' in c.lower() or 'end' in c.lower()), 'Time to')
+    ev_copy[tf_col] = pd.to_datetime(ev_copy[tf_col], errors='coerce')
+    ev_copy[tt_col] = pd.to_datetime(ev_copy[tt_col], errors='coerce')
+    ev_copy = ev_copy.dropna(subset=[tf_col, tt_col])
+    if ev_copy.empty:
+        return event_covered, event_is_grid
+
+    block_ends = ts_vals + np.timedelta64(10, 'm')
+    for turb, grp in ev_copy.groupby('Turbine'):
+        mask = (turb_vals == turb)
+        if not mask.any():
+            continue
+        t_ts = ts_vals[mask]
+        t_ends = block_ends[mask]
+        ev_s_arr = grp[tf_col].values
+        ev_e_arr = grp[tt_col].values
+        from domain.enums import EXTERNAL_GRID_CATEGORIES
+        is_grid_arr = (
+            grp['Category'].astype(str).isin(EXTERNAL_GRID_CATEGORIES).to_numpy()
+            if 'Category' in grp.columns else np.zeros(len(grp), dtype=bool)
+        )
+
+        cov = np.zeros(len(t_ts), dtype=bool)
+        grid_cov = np.zeros(len(t_ts), dtype=bool)
+        for _s in range(0, len(grp), 256):
+            _sl = slice(_s, min(_s + 256, len(grp)))
+            ov_s = np.maximum(t_ts[:, None], ev_s_arr[None, _sl])
+            ov_e = np.minimum(t_ends[:, None], ev_e_arr[None, _sl])
+            ov_sec = (ov_e - ov_s).astype('timedelta64[s]').astype(float)
+            hits = ov_sec >= 60.0
+            cov |= hits.any(axis=1)
+            grid_cov |= (hits & is_grid_arr[None, _sl]).any(axis=1)
+            del ov_s, ov_e, ov_sec, hits
+
+        event_covered[mask] = cov
+        event_is_grid[mask] = grid_cov
+
+    return event_covered, event_is_grid
+
+
+def compute_pure_normal_mask(
+    df_scada,
+    plant_name,
+    mapping=None,
+    curves=None,
+    turbine_meta=None,
+    time_col=None,
+    p_col=None,
+    w_col=None,
+    temp_col=None,
+    poss_col=None,
+    df_event=None,
+):
+    """
+    10-dk SCADA satırları için Saf-Normal (Is_Pure_Normal) boolean maskesi.
+    Mantık build_daily_summary ile birebir aynıdır (yan etkisiz salt okuma):
+    alarm/run/kısıntı içermeyen dilimler True. Çağıran, maskeyi NaN slotlara
+    yazar; mevcut True/False değerlere dokunulmaz.
+    """
+    import numpy as _np
+    import pandas as _pd
+    if df_scada is None or getattr(df_scada, "empty", True):
+        return _np.array([], dtype=bool)
+    df_s = df_scada
+    n = len(df_s)
+    if time_col is None or time_col not in df_s.columns:
+        time_col = next((c for c in df_s.columns if _pd.api.types.is_datetime64_any_dtype(df_s[c])), None)
+    if p_col is None or p_col not in df_s.columns:
+        _pwr_ex = ['possible', 'reactive', 'reaktif', 'limit', 'derate', 'state', 'time', 'setpoint', 'curtail']
+        p_col = next((c for c in df_s.columns if any(k in c.lower() for k in ['activepower_kw', 'activepower', 'active power', 'aktif güç', 'active_power', 'total active power', 'grid production power', 'power avg']) and not any(ex in c.lower() for ex in _pwr_ex)), None)
+        if not p_col:
+            p_col = next((c for c in df_s.columns if any(k in c.lower() for k in ['power', 'güç']) and not any(ex in c.lower() for ex in _pwr_ex)), None)
+    if w_col is None or w_col not in df_s.columns:
+        w_col = resolve_wind_speed_col(df_s.columns)
+    if temp_col is None or temp_col not in df_s.columns:
+        temp_col = next((c for c in df_s.columns if any(k in c.lower() for k in ['ambienttemp', 'ambient temp', 'dış ortam', 'sicaklik', 'temperature']) and not any(ex in c.lower() for ex in ['phase', 'bearing', 'gear', 'gen'])), None)
+    if poss_col is None or poss_col not in df_s.columns:
+        poss_col = next((c for c in df_s.columns if 'possible' in c.lower() and 'calculated' not in c.lower() and ('power' in c.lower() or 'güç' in c.lower())), None)
+    if mapping is None or curves is None:
+        try:
+            try:
+                from config.data_paths import oku_ortak as _dp_ortak
+                m_all, c_all = load_power_curve_master(str(_dp_ortak('PowerCurveMaster.xlsx')))
+            except Exception:
+                m_all, c_all = load_power_curve_master('data/PowerCurveMaster.xlsx')
+            if mapping is None:
+                mapping = m_all.get(plant_name, {})
+            if curves is None:
+                curves = c_all
+        except Exception:
+            mapping = mapping or {}
+            curves = curves or {}
+    if turbine_meta is None:
+        try:
+            turbine_meta = load_turbine_metadata().get(plant_name, {})
+        except Exception:
+            turbine_meta = {}
+    elif isinstance(turbine_meta, dict) and plant_name in turbine_meta:
+        turbine_meta = turbine_meta[plant_name]
+
+    theo_kw = _np.zeros(n)
+    if mapping and curves and w_col and w_col in df_s.columns and 'Turbine' in df_s.columns:
+        try:
+            for turb, pc in mapping.items():
+                if pc in curves and turb in df_s['Turbine'].values:
+                    c = curves[pc]
+                    t_mask = (df_s['Turbine'] == turb).values
+                    c_w = c.iloc[:, 0].values
+                    c_p = c.iloc[:, 1].values
+                    s_idx = _np.argsort(c_w)
+                    w_raw = _np.nan_to_num(_pd.to_numeric(df_s.loc[t_mask, w_col].values, errors='coerce'), nan=0.0)
+                    theo_kw[t_mask] = _np.interp(w_raw, c_w[s_idx], c_p[s_idx], left=0.0, right=0.0)
+        except Exception as ex_theo:
+            logger.debug("saf-normal Theo hesabı atlandı: %s", ex_theo)
+
+    p_act = df_s[p_col].values if p_col in df_s.columns else _np.zeros(n)
+    run_mask = p_act > 0.0
+    limit_col = next((c for c in df_s.columns if any(k in c.lower() for k in ['activepowerlimit', 'active power limit', 'power limit', 'power_limit'])), None)
+    run_hours_col = next((c for c in df_s.columns if any(k in c.lower() for k in ['hourcounters average run', 'run avg', 'run_hours'])), None)
+    alarm_col = next((c for c in df_s.columns if any(k in c.lower() for k in ['hourcounters average alarmactive', 'alarmactive', 'alarm_hours'])), None)
+    derate_state_col = next((c for c in df_s.columns if any(k in c.lower() for k in ['internalderatestate', 'deratestate', 'derate_state'])), None)
+    derate_time_col = next((c for c in df_s.columns if any(k in c.lower() for k in ['internalderatetime', 'deratetime', 'derate_time'])), None)
+    run_sec = df_s[run_hours_col].fillna(_pd.Series(_np.where(run_mask, 600.0, 0.0), index=df_s.index)).values if run_hours_col else _np.where(run_mask, 600.0, 0.0)
+    alarm_sec = df_s[alarm_col].fillna(0.0).values if alarm_col else _np.zeros(n)
+    def _rated_for_mask(t):
+        try:
+            entry = (turbine_meta or {}).get(t)
+            if not entry and isinstance(turbine_meta, dict):
+                for k, v in turbine_meta.items():
+                    if isinstance(v, dict) and (v.get('designation') == t or v.get('turbine') == t or str(k) == str(t)):
+                        entry = v
+                        break
+            v = float((entry or {}).get('capacity_kw', 0) or 0)
+            return v if v > 0 else 3000.0
+        except (TypeError, ValueError):
+            return 3000.0
+    if limit_col:
+        _def_lim_m = _np.array([_rated_for_mask(t) for t in df_s['Turbine'].values], dtype=float) if 'Turbine' in df_s.columns else _np.full(n, 3000.0)
+        p_lim = _pd.to_numeric(df_s[limit_col], errors='coerce').fillna(_pd.Series(_def_lim_m, index=df_s.index)).values
+    else:
+        p_lim = _np.full(n, _np.inf)
+    d_state = df_s[derate_state_col].fillna(0.0).values if derate_state_col else _np.zeros(n)
+    d_time = df_s[derate_time_col].fillna(0.0).values if derate_time_col else _np.zeros(n)
+    oem_poss = df_s[poss_col].values if (poss_col and poss_col in df_s.columns) else theo_kw
+
+    intervals = load_curtailment_intervals(plant_name)
+    in_curt = _np.zeros(n, dtype=bool)
+    merged_s = _np.array([])
+    merged_e = _np.array([])
+    if intervals:
+        try:
+            s_list = [s.to_datetime64() for s, e in intervals]
+            e_list = [e.to_datetime64() for s, e in intervals]
+            order = _np.argsort(s_list)
+            s_sorted = _np.array(s_list)[order]
+            e_sorted = _np.array(e_list)[order]
+            ms = [s_sorted[0]]
+            me = [e_sorted[0]]
+            for s_val, e_val in zip(s_sorted[1:], e_sorted[1:]):
+                if s_val <= me[-1]:
+                    if e_val > me[-1]:
+                        me[-1] = e_val
+                else:
+                    ms.append(s_val)
+                    me.append(e_val)
+            merged_s = _np.array(ms)
+            merged_e = _np.array(me)
+            ts_vals = _pd.to_datetime(df_s[time_col]).values if time_col else None
+            if ts_vals is not None:
+                pos = _np.searchsorted(merged_s, ts_vals, side='right') - 1
+                in_curt = (pos >= 0) & (ts_vals < merged_e[_np.clip(pos, 0, len(merged_e) - 1)])
+        except (TypeError, ValueError, IndexError, KeyError) as e:
+            logger.warning("Curtailment aralığı birleştirme atlandı (%s aralık): %s", len(intervals), e)
+
+    is_down_or_micro = (alarm_sec > 0.0) | (run_sec < 595.0) | (~run_mask)
+    ext_curtail = (~is_down_or_micro) & (p_lim < (oem_poss - 20.0)) & (p_lim > 50.0)
+    int_derate = (~is_down_or_micro) & (d_time > 10.0) & (~_np.isin(d_state, [0.0, 18.0]))
+    yat_no_tag_curtail = ((~is_down_or_micro) & in_curt) if (not limit_col and not derate_state_col) else _np.zeros(n, dtype=bool)
+    is_curtailed = ext_curtail | int_derate | yat_no_tag_curtail
+    pure_mask = _np.asarray((~is_down_or_micro) & (~is_curtailed), dtype=bool)
+
+    # Vestas harici türbinlerde (Run Hours sayacı olmayanlar) Event Log ile >=60 sn
+    # kesişen 10 dk dilimler kısmi duruş olsa dahi Is_Pure_Normal=False işaretlenir.
+    if isinstance(turbine_meta, dict) and turbine_meta and time_col and 'Turbine' in df_s.columns:
+        is_vestas = _np.array([
+            str((resolve_turbine_meta(turbine_meta, t) or {}).get('oem') or (resolve_turbine_meta(turbine_meta, t) or {}).get('manufacturer') or '').strip().lower() == 'vestas'
+            for t in df_s['Turbine'].values
+        ], dtype=bool)
+        if (~is_vestas).any():
+            ev_df = df_event
+            if ev_df is None and plant_name:
+                try:
+                    from config.data_paths import oku_event
+                    ep = str(oku_event(plant_name))
+                    if os.path.exists(ep):
+                        ev_df = _pd.read_parquet(ep)
+                except Exception:
+                    ev_df = None
+            if ev_df is not None and not getattr(ev_df, 'empty', True):
+                ev_cov, _ = _compute_event_coverage_masks(
+                    _pd.to_datetime(df_s[time_col]).values,
+                    df_s['Turbine'].values,
+                    ev_df,
+                )
+                pure_mask = pure_mask & (~((~is_vestas) & ev_cov))
+    return pure_mask
+
+
+def build_daily_summary(
+    plant_name,
+    df_scada,
+    df_event=None,
+    mapping=None,
+    curves=None,
+    turbine_meta=None,
+    time_col=None,
+    p_col=None,
+    w_col=None,
+    temp_col=None
+):
+    """
+    10 dakikalık SCADA ve Event Log verilerini gün ve türbin bazında
+    önceden hesaplayıp atomik özet DataFrame'e dönüştürür.
+    Tüm duruş ve güç kayıpları gün sınırlarına (00:00:00 - 23:59:59) göre kırpılır.
+    """
+    if df_scada is None or df_scada.empty:
+        return pd.DataFrame()
+
+    df_s = df_scada.copy()
+
+    # Sütun tespiti
+    if time_col is None or time_col not in df_s.columns:
+        time_col = next((c for c in df_s.columns if pd.api.types.is_datetime64_any_dtype(df_s[c])), None)
+        if not time_col:
+            time_col = df_s.columns[0]
+            df_s[time_col] = pd.to_datetime(df_s[time_col], errors='coerce')
+    else:
+        if not pd.api.types.is_datetime64_any_dtype(df_s[time_col]):
+            df_s[time_col] = pd.to_datetime(df_s[time_col], errors='coerce')
+
+    # F2 guard: yinelenen (Zaman, Türbin) satırı groupby.sum'da iki kez sayılır.
+    if 'Turbine' in df_s.columns:
+        _dup = int(df_s.duplicated(subset=[time_col, 'Turbine']).sum())
+        if _dup:
+            logger.warning("Yinelenen %d SCADA satırı düşürüldü (çift sayıma karşı).", _dup)
+            df_s = df_s.drop_duplicates(subset=[time_col, 'Turbine'], keep='last')
+
+    df_s['Date'] = df_s[time_col].dt.date
+
+    if p_col is None or p_col not in df_s.columns:
+        _pwr_ex = ['possible', 'reactive', 'reaktif', 'limit', 'derate', 'state', 'time', 'setpoint', 'curtail']
+        p_col = next((c for c in df_s.columns if any(k in c.lower() for k in ['activepower_kw', 'activepower', 'active power', 'aktif güç', 'active_power', 'total active power', 'grid production power', 'power avg']) and not any(ex in c.lower() for ex in _pwr_ex)), None)
+        if not p_col:
+            p_col = next((c for c in df_s.columns if any(k in c.lower() for k in ['power', 'güç']) and not any(ex in c.lower() for ex in _pwr_ex)), None)
+
+    if w_col is None or w_col not in df_s.columns:
+        w_col = resolve_wind_speed_col(df_s.columns)
+
+    if temp_col is None or temp_col not in df_s.columns:
+        temp_col = next((c for c in df_s.columns if any(k in c.lower() for k in ['ambienttemp', 'ambient temp', 'dış ortam', 'sicaklik', 'temperature']) and not any(ex in c.lower() for ex in ['phase', 'bearing', 'gear', 'gen'])), None)
+
+    poss_col = next((c for c in df_s.columns if 'possible' in c.lower() and 'calculated' not in c.lower() and ('power' in c.lower() or 'güç' in c.lower())), None)
+
+    # Power Curve ve Metadata yükleme (verilmemişse)
+    if mapping is None or curves is None:
+        try:
+            try:
+                from config.data_paths import oku_ortak as _dp_ortak
+                m_all, c_all = load_power_curve_master(str(_dp_ortak('PowerCurveMaster.xlsx')))
+            except Exception:
+                m_all, c_all = load_power_curve_master('data/PowerCurveMaster.xlsx')
+            if mapping is None:
+                mapping = m_all.get(plant_name, {})
+            if curves is None:
+                curves = c_all
+        except Exception:
+            mapping = {}
+            curves = {}
+
+    if turbine_meta is None:
+        try:
+            turbine_meta = load_turbine_metadata().get(plant_name, {})
+        except Exception:
+            turbine_meta = {}
+    elif isinstance(turbine_meta, dict) and plant_name in turbine_meta:
+        turbine_meta = turbine_meta[plant_name]
+
+    if 'Turbine' in df_s.columns:
+        log_unknown_turbines(df_s['Turbine'], turbine_meta, f"ozet:{plant_name}")
+
+    # Teorik güç ve IEC yoğunluk düzeltmeli güç hesapları
+    df_s['Theo_kW'] = 0.0
+    df_s['Theo_kW_IEC'] = 0.0
+
+    if mapping and curves and w_col and w_col in df_s.columns:
+        for turb, pc in mapping.items():
+            if pc in curves and turb in df_s['Turbine'].values:
+                c = curves[pc]
+                t_mask = df_s['Turbine'] == turb
+                c_w = c.iloc[:, 0].values
+                c_p = c.iloc[:, 1].values
+                s_idx = np.argsort(c_w)
+
+                w_raw = df_s.loc[t_mask, w_col].values
+                # Eksik rüzgar (örn. doldurulmuş iletişim-kesinti satırları) teoriyi zehirlemesin.
+                w_raw = np.nan_to_num(pd.to_numeric(w_raw, errors='coerce'), nan=0.0)
+                df_s.loc[t_mask, 'Theo_kW'] = np.interp(w_raw, c_w[s_idx], c_p[s_idx], left=0.0, right=0.0)
+
+                if temp_col and temp_col in df_s.columns:
+                    t_entry = resolve_turbine_meta(turbine_meta, turb)
+                    h_alt = float(t_entry.get('total_hub_altitude_m', 550.0))
+                    rho_ref = resolve_reference_density(t_entry)
+                    t_vals = np.nan_to_num(pd.to_numeric(df_s.loc[t_mask, temp_col].values, errors='coerce'), nan=15.0)
+                    w_iec = normalize_wind_speed_iec(w_raw, t_vals, hub_altitude_m=h_alt, rho_ref=rho_ref)
+                    df_s.loc[t_mask, 'Theo_kW_IEC'] = np.interp(w_iec, c_w[s_idx], c_p[s_idx], left=0.0, right=0.0)
+                else:
+                    df_s.loc[t_mask, 'Theo_kW_IEC'] = df_s.loc[t_mask, 'Theo_kW']
+
+    if p_col in df_s.columns:
+        p_raw = pd.to_numeric(df_s[p_col], errors='coerce').to_numpy(dtype=float)
+        p_is_nan = np.isnan(p_raw)
+        p_act = np.nan_to_num(p_raw, nan=0.0)
+    else:
+        p_is_nan = np.zeros(len(df_s), dtype=bool)
+        p_act = np.zeros(len(df_s), dtype=float)
+    gap_filled_arr = (
+        df_s['Gap_Filled'].fillna(False).astype(bool).to_numpy()
+        if 'Gap_Filled' in df_s.columns else np.zeros(len(df_s), dtype=bool)
+    )
+    run_mask = p_act > 0.0
+
+    # 5 Yeni SCADA Etiketi Tespiti (IEC 61400-12 & IEC 61400-26)
+    limit_col = next((c for c in df_s.columns if any(k in c.lower() for k in ['activepowerlimit', 'active power limit', 'power limit', 'power_limit'])), None)
+    run_hours_col = next((c for c in df_s.columns if any(k in c.lower() for k in ['hourcounters average run', 'run avg', 'run_hours'])), None)
+    alarm_col = next((c for c in df_s.columns if any(k in c.lower() for k in ['hourcounters average alarmactive', 'alarmactive', 'alarm_hours'])), None)
+    derate_state_col = next((c for c in df_s.columns if any(k in c.lower() for k in ['internalderatestate', 'deratestate', 'derate_state'])), None)
+    derate_time_col = next((c for c in df_s.columns if any(k in c.lower() for k in ['internalderatetime', 'deratetime', 'derate_time'])), None)
+
+    run_sec = df_s[run_hours_col].fillna(pd.Series(np.where(run_mask, 600.0, 0.0), index=df_s.index)).values if run_hours_col else np.where(run_mask, 600.0, 0.0)
+    df_s['Run_Hours'] = run_sec / 3600.0
+    alarm_sec = df_s[alarm_col].fillna(0.0).values if alarm_col else np.zeros(len(df_s))
+    # Alarm aktif süresi: 10 dklık dilimdeki alarm saniyesi saate çevrilir (dilim başına max 600 sn).
+    df_s['Alarm_Hours'] = np.clip(alarm_sec, 0.0, 600.0) / 3600.0
+    # F4: türbin nominal güç tavanı — sensör sıçraması kayıp/overperf şişirmesin.
+    # Meta yoksa tavan uygulanmaz (eski davranış). Üretim toplamları ham kalır.
+    def _rated_for(t):
+        try:
+            entry = (turbine_meta or {}).get(t)
+            if not entry and isinstance(turbine_meta, dict):
+                for k, v in turbine_meta.items():
+                    if isinstance(v, dict) and (v.get('designation') == t or v.get('turbine') == t or str(k) == str(t)):
+                        entry = v
+                        break
+            v = float((entry or {}).get('capacity_kw', 0) or 0)
+            return v if v > 0 else np.inf
+        except (TypeError, ValueError):
+            return np.inf
+    rated_arr = np.array([_rated_for(t) for t in df_s['Turbine'].values], dtype=float)
+    p_act_capped = np.minimum(np.maximum(0.0, p_act), rated_arr)
+    if limit_col:
+        _def_lim = np.where(np.isfinite(rated_arr), rated_arr, 3000.0)
+        p_lim = pd.to_numeric(df_s[limit_col], errors='coerce').fillna(pd.Series(_def_lim, index=df_s.index)).values
+    else:
+        p_lim = np.full(len(df_s), np.inf)
+    d_state = df_s[derate_state_col].fillna(0.0).values if derate_state_col else np.zeros(len(df_s))
+    d_time = df_s[derate_time_col].fillna(0.0).values if derate_time_col else np.zeros(len(df_s))
+
+    oem_poss = df_s[poss_col].values if (poss_col and poss_col in df_s.columns) else df_s['Theo_kW'].values
+
+    # Kısıntı (YAT / Curtailment) Zaman Aralıklarının Tespiti
+    intervals = load_curtailment_intervals(plant_name)
+    in_curt = np.zeros(len(df_s), dtype=bool)
+    merged_s = np.array([])
+    merged_e = np.array([])
+    if intervals:
+        try:
+            s_list = [s.to_datetime64() for s, e in intervals]
+            e_list = [e.to_datetime64() for s, e in intervals]
+            order = np.argsort(s_list)
+            s_sorted = np.array(s_list)[order]
+            e_sorted = np.array(e_list)[order]
+            ms = [s_sorted[0]]
+            me = [e_sorted[0]]
+            for s_val, e_val in zip(s_sorted[1:], e_sorted[1:]):
+                if s_val <= me[-1]:
+                    if e_val > me[-1]:
+                        me[-1] = e_val
+                else:
+                    ms.append(s_val)
+                    me.append(e_val)
+            merged_s = np.array(ms)
+            merged_e = np.array(me)
+            ts_vals = pd.to_datetime(df_s[time_col]).values
+            pos = np.searchsorted(merged_s, ts_vals, side='right') - 1
+            in_curt = (pos >= 0) & (ts_vals < merged_e[np.clip(pos, 0, len(merged_e) - 1)])
+        except (TypeError, ValueError, IndexError, KeyError) as e:
+            # Kısıntı aralıkları çözümlenemezse in_curt False kalır (kısıntı
+            # normal üretime yazılır); sessiz geçmek yerine iz bırak.
+            logger.warning("Curtailment aralığı birleştirme atlandı (%s aralık): %s", len(intervals), e)
+
+    # 1. Base arrays and conditions
+    is_down_or_micro = (alarm_sec > 0.0) | (run_sec < 595.0) | (~run_mask)
+    
+    # 2. YAT / Curtailment (Derate)
+    ext_curtail = (~is_down_or_micro) & (p_lim < (oem_poss - 20.0)) & (p_lim > 50.0)
+    int_derate = (~is_down_or_micro) & (d_time > 10.0) & (~np.isin(d_state, [0.0, 18.0]))
+    yat_no_tag_curtail = ((~is_down_or_micro) & in_curt) if (not limit_col and not derate_state_col) else np.zeros(len(df_s), dtype=bool)
+    is_curtailed = ext_curtail | int_derate | yat_no_tag_curtail
+    
+    # 3. Pure Normal
+    is_pure_normal = (~is_down_or_micro) & (~is_curtailed)
+    df_s['Is_Pure_Normal'] = is_pure_normal
+
+    # --- YENİ MİMARİ: TEK KAYNAK SCADA (Mutually Exclusive Buckets) ---
+    # Kayıplar tüm satırlar için (p_act <= 0 dahil) SCADA'dan hesaplanır:
+    tot_loss_kw = np.maximum(0.0, df_s['Theo_kW'].values - p_act_capped)
+    tot_loss_kw_iec = np.maximum(0.0, df_s['Theo_kW_IEC'].values - p_act_capped)
+    
+    curtail_kw = np.minimum(tot_loss_kw, np.maximum(0.0, df_s['Theo_kW'].values - p_lim))
+    curtail_kw_iec = np.minimum(tot_loss_kw_iec, np.maximum(0.0, df_s['Theo_kW_IEC'].values - p_lim))
+
+    # Event Log Coverage (etiketleme + Vestas harici kısmi duruş ayrımı)
+    if df_event is not None and not df_event.empty and 'Turbine' in df_event.columns:
+        event_covered, event_is_grid = _compute_event_coverage_masks(
+            pd.to_datetime(df_s['PCTimeStamp']).values,
+            df_s['Turbine'].values,
+            df_event,
+        )
+    else:
+        event_covered = np.zeros(len(df_s), dtype=bool)
+        event_is_grid = np.zeros(len(df_s), dtype=bool)
+
+    # BUCKET ATAMALARI (Tüm markalarda standart kayıp ayrıştırması)
+    # Run Hours / Alarm Hours yalnızca Availability ve Is_Pure_Normal (güç eğrisi temizliği)
+    # için kullanılır; kayıp kovalarında tüm üreticiler (Vestas, GE, Gamesa vb.) aynı
+    # duruş kuralıyla ((~run_mask) | event_covered) hesaplanır, b_micro=0 tutulur.
+    def _is_vestas_turbine(t):
+        if not isinstance(turbine_meta, dict) or not turbine_meta:
+            return True
+        entry = resolve_turbine_meta(turbine_meta, t)
+        if not isinstance(entry, dict):
+            return False
+        oem_val = str(entry.get('oem') or entry.get('manufacturer') or '').strip().lower()
+        return oem_val == 'vestas'
+
+    vestas_map = {t: _is_vestas_turbine(t) for t in pd.unique(df_s['Turbine'].values)}
+    allow_micro = df_s['Turbine'].map(vestas_map).fillna(False).to_numpy(dtype=bool)
+    # Vestas harici türbinlerde Event Log ile >=60 sn kesişen dilimler kısmi duruş olsa bile
+    # Is_Pure_Normal=False yapılır.
+    non_vestas_ev = (~allow_micro) & event_covered
+    if non_vestas_ev.any():
+        is_down_or_micro = is_down_or_micro | non_vestas_ev
+        is_curtailed = is_curtailed & (~non_vestas_ev)
+        is_pure_normal = (~is_down_or_micro) & (~is_curtailed)
+        df_s['Is_Pure_Normal'] = is_pure_normal
+
+    is_down_loss = (~run_mask) | event_covered
+    ext_curtail_loss = (~is_down_loss) & (p_lim < (oem_poss - 20.0)) & (p_lim > 50.0)
+    int_derate_loss = (~is_down_loss) & (d_time > 10.0) & (~np.isin(d_state, [0.0, 18.0]))
+    yat_no_tag_loss = ((~is_down_loss) & in_curt) if (not limit_col and not derate_state_col) else np.zeros(len(df_s), dtype=bool)
+    is_curt_loss = ext_curtail_loss | int_derate_loss | yat_no_tag_loss
+    is_pure_loss = (~is_down_loss) & (~is_curt_loss)
+
+    # Eksik Aktif Güç telemetrisi koruması:
+    # Aktif gücü ham NaN olan, Gap_Filled=True ile doldurulmamış ve Event Log / YAT
+    # kapsamında da bulunmayan dilimler "0 kW duruş" sayılmaz; teorik güç ve tüm
+    # kayıp kovaları sıfırlanarak enerji bilançosu (Possible Power = Üretim + Kayıp - Overperf)
+    # sahte kayıplardan korunur.
+    missing_power_mask = p_is_nan & (~gap_filled_arr) & (~event_covered) & (~event_is_grid) & (~in_curt)
+    if missing_power_mask.any():
+        df_s.loc[missing_power_mask, 'Theo_kW'] = 0.0
+        df_s.loc[missing_power_mask, 'Theo_kW_IEC'] = 0.0
+        df_s.loc[missing_power_mask, 'Is_Pure_Normal'] = False
+        tot_loss_kw = np.where(missing_power_mask, 0.0, tot_loss_kw)
+        tot_loss_kw_iec = np.where(missing_power_mask, 0.0, tot_loss_kw_iec)
+        curtail_kw = np.where(missing_power_mask, 0.0, curtail_kw)
+        curtail_kw_iec = np.where(missing_power_mask, 0.0, curtail_kw_iec)
+    df_s['Missing_Power_Flag'] = missing_power_mask.astype(np.int32)
+
+    b_curt_down = is_down_loss & (event_is_grid | in_curt)
+    b_down = is_down_loss & event_covered & (~b_curt_down)
+    b_micro = np.zeros(len(df_s), dtype=bool)
+    b_curt_der = is_curt_loss & in_curt & (~missing_power_mask)
+    b_der = is_curt_loss & (~in_curt) & (~missing_power_mask)
+    b_under = (is_pure_loss | (is_down_loss & (~b_curt_down) & (~b_down))) & (~missing_power_mask)
+
+    # Kayıpları kolonlara yaz (Kusursuz Matematiksel Kapanma)
+    df_s['Event_Down_Loss_kW'] = np.where(b_down, tot_loss_kw, 0.0)
+    df_s['Event_Down_Loss_kW_IEC'] = np.where(b_down, tot_loss_kw_iec, 0.0)
+    
+    df_s['Micro_Down_Loss_kW'] = np.where(b_micro, tot_loss_kw, 0.0)
+    df_s['Micro_Down_Loss_kW_IEC'] = np.where(b_micro, tot_loss_kw_iec, 0.0)
+    
+    df_s['Event_Curtail_Loss_kW'] = np.where(b_curt_down, tot_loss_kw, 0.0)
+    df_s['Event_Curtail_Loss_kW_IEC'] = np.where(b_curt_down, tot_loss_kw_iec, 0.0)
+    
+    curt_der_loss = np.where(b_curt_der, np.where(curtail_kw > 0, curtail_kw, tot_loss_kw), 0.0)
+    curt_der_loss_iec = np.where(b_curt_der, np.where(curtail_kw_iec > 0, curtail_kw_iec, tot_loss_kw_iec), 0.0)
+    
+    der_loss = np.where(b_der, np.where(curtail_kw > 0, curtail_kw, tot_loss_kw), 0.0)
+    der_loss_iec = np.where(b_der, np.where(curtail_kw_iec > 0, curtail_kw_iec, tot_loss_kw_iec), 0.0)
+    
+    # Kısıntı esnasında hedefe ulaşamama kaynaklı kalan performans kaybı:
+    der_under_loss = np.where(b_curt_der, tot_loss_kw - curt_der_loss, np.where(b_der, tot_loss_kw - der_loss, 0.0))
+    der_under_loss_iec = np.where(b_curt_der, tot_loss_kw_iec - curt_der_loss_iec, np.where(b_der, tot_loss_kw_iec - der_loss_iec, 0.0))
+    
+    df_s['Curtail_Derate_Loss_kW'] = curt_der_loss
+    df_s['Curtail_Derate_Loss_kW_IEC'] = curt_der_loss_iec
+    
+    df_s['Derate_Loss_kW'] = der_loss
+    df_s['Derate_Loss_kW_IEC'] = der_loss_iec
+    
+    df_s['Pure_Underperf_kW'] = np.where(b_under, tot_loss_kw, 0.0) + der_under_loss
+    df_s['Pure_Underperf_kW_IEC'] = np.where(b_under, tot_loss_kw_iec, 0.0) + der_under_loss_iec
+    
+    df_s['Loss_kW'] = df_s['Pure_Underperf_kW']
+    df_s['Loss_kW_IEC'] = df_s['Pure_Underperf_kW_IEC']
+    
+    # Brüt bazlı Aşırı Üretim ve İç Tüketim tanımları
+    p_clip = p_act_capped
+    df_s['Overperf_kW'] = np.maximum(0.0, p_clip - df_s['Theo_kW'].values)
+    df_s['Overperf_kW_IEC'] = np.maximum(0.0, p_clip - df_s['Theo_kW_IEC'].values)
+    df_s['Internal_Cons_kW'] = np.maximum(0.0, -p_act)
+    
+    df_s['Theo_Run_kW'] = np.where(run_mask & b_under, df_s['Theo_kW'].values, 0.0)
+    df_s['Theo_Run_kW_IEC'] = np.where(run_mask & b_under, df_s['Theo_kW_IEC'].values, 0.0)
+    
+    df_s['OEM_Poss_kW'] = df_s[poss_col].values if (poss_col and poss_col in df_s.columns) else 0.0
+
+    def _mwh_nansum(col_arr):
+        arr = np.asarray(pd.to_numeric(col_arr, errors='coerce'), dtype=float)
+        return (float(np.nansum(arr)) * (10.0 / 60.0)) / 1000.0
+
+    # Güç ve rüzgar sütunlarını groupby öncesi güvenli sayısal tipe çevir (string*float TypeError koruması)
+    if p_col and p_col in df_s.columns:
+        df_s[p_col] = pd.to_numeric(df_s[p_col], errors='coerce').astype('float64')
+    else:
+        p_col = '_Zero_Power_Fallback'
+        df_s[p_col] = 0.0
+    if w_col and w_col in df_s.columns:
+        df_s[w_col] = pd.to_numeric(df_s[w_col], errors='coerce').astype('float64')
+
+    agg_dict = {
+        'Prod_MWh': (p_col, lambda x: _mwh_nansum(x.values)),
+        'Prod_Clip_MWh': (p_col, lambda x: _mwh_nansum(np.clip(x.values, 0, None))),
+        'Internal_Cons_MWh': (p_col, lambda x: _mwh_nansum(np.maximum(0.0, -x.values))),
+        'Scada_Count': (p_col, 'count'),
+        'Scada_Zero_Count': (p_col, lambda x: int(((~np.isnan(x.values)) & (x.values <= 0)).sum())),
+        'Missing_Power_Count': ('Missing_Power_Flag', 'sum'),
+        'Theo_MWh': ('Theo_kW', lambda x: _mwh_nansum(x.values)),
+        'Theo_MWh_IEC': ('Theo_kW_IEC', lambda x: _mwh_nansum(x.values)),
+        'Underperf_MWh': ('Pure_Underperf_kW', lambda x: _mwh_nansum(x.values)),
+        'Underperf_MWh_IEC': ('Pure_Underperf_kW_IEC', lambda x: _mwh_nansum(x.values)),
+        'Curtail_Derate_Loss_MWh': ('Curtail_Derate_Loss_kW', lambda x: _mwh_nansum(x.values)),
+        'Curtail_Derate_Loss_MWh_IEC': ('Curtail_Derate_Loss_kW_IEC', lambda x: _mwh_nansum(x.values)),
+        'Event_Curtail_Loss_MWh': ('Event_Curtail_Loss_kW', lambda x: _mwh_nansum(x.values)),
+        'Event_Curtail_Loss_MWh_IEC': ('Event_Curtail_Loss_kW_IEC', lambda x: _mwh_nansum(x.values)),
+        'Derate_Loss_MWh': ('Derate_Loss_kW', lambda x: _mwh_nansum(x.values)),
+        'Derate_Loss_MWh_IEC': ('Derate_Loss_kW_IEC', lambda x: _mwh_nansum(x.values)),
+        'Micro_Down_Loss_MWh': ('Micro_Down_Loss_kW', lambda x: _mwh_nansum(x.values)),
+        'Micro_Down_Loss_MWh_IEC': ('Micro_Down_Loss_kW_IEC', lambda x: _mwh_nansum(x.values)),
+        'Event_Down_Loss_MWh': ('Event_Down_Loss_kW', lambda x: _mwh_nansum(x.values)),
+        'Event_Down_Loss_MWh_IEC': ('Event_Down_Loss_kW_IEC', lambda x: _mwh_nansum(x.values)),
+        'Overperf_MWh': ('Overperf_kW', lambda x: _mwh_nansum(x.values)),
+        'Overperf_MWh_IEC': ('Overperf_kW_IEC', lambda x: _mwh_nansum(x.values)),
+        'Underperf_Exp_MWh': ('Theo_Run_kW', lambda x: _mwh_nansum(x.values)),
+        'Underperf_Exp_MWh_IEC': ('Theo_Run_kW_IEC', lambda x: _mwh_nansum(x.values)),
+        'OEM_Poss_MWh': ('OEM_Poss_kW', lambda x: _mwh_nansum(x.values)),
+        'Run_Hours': ('Run_Hours', 'sum'),
+        'Alarm_Hours': ('Alarm_Hours', 'sum')
+    }
+    if w_col and w_col in df_s.columns:
+        agg_dict['Wind_Mean'] = (w_col, 'mean')
+
+    daily_full = df_s.groupby(['Date', 'Turbine']).agg(**agg_dict).reset_index()
+    if 'Wind_Mean' not in daily_full.columns:
+        daily_full['Wind_Mean'] = 0.0
+    if run_hours_col and isinstance(turbine_meta, dict) and turbine_meta:
+        daily_full['Has_Run_Counter'] = [bool(_is_vestas_turbine(t)) for t in daily_full['Turbine'].values]
+    else:
+        daily_full['Has_Run_Counter'] = bool(run_hours_col)
+
+    # Tam gün×türbin ızgarası: SCADA satırı hiç gelmemiş günlerde (tam gün iletişim
+    # kesintisi) satır oluşmazdı; o günün olay saatleri havada kalırdı. Izgara
+    # tamamlanır (üretim/kayıp 0, rüzgar ortalaması NaN ki günlük ortalamayı bozmasın).
+    _all_dates = sorted(daily_full['Date'].dropna().unique().tolist())
+    _all_turbs = sorted(df_s['Turbine'].dropna().unique().tolist())
+    # Izgara tamamlama turbin-aralik sinirlidir (_complete_day_turbine_grid):
+    # verisi olmayan doneme sahte sifir uretim yazilmaz.
+    if _all_dates and _all_turbs:
+        daily_full = _complete_day_turbine_grid(daily_full)
+
+    def _split_event_hours_by_day(ev_df, tf_c, tt_c):
+        split_map = {}
+        if ev_df is None or ev_df.empty:
+            return split_map
+        for turb, s, e in zip(ev_df['Turbine'], ev_df[tf_c], ev_df[tt_c]):
+            if pd.isna(turb):
+                continue
+            day = s.normalize()
+            while day < e:
+                nxt = day + pd.Timedelta(days=1)
+                ov_h = (min(nxt, e) - max(day, s)).total_seconds() / 3600.0
+                if ov_h > 0:
+                    key = (day.date(), turb)
+                    split_map[key] = split_map.get(key, 0.0) + ov_h
+                day = nxt
+        return split_map
+
+    if df_event is not None and not df_event.empty and 'Turbine' in df_event.columns:
+        ev_tmp = df_event.copy()
+        tf = next((c for c in ev_tmp.columns if 'time from' in c.lower() or 'start' in c.lower()), 'Time from')
+        tt = 'Time to' if 'Time to' in ev_tmp.columns else tf
+        if tf in ev_tmp.columns and tt in ev_tmp.columns:
+            ev_tmp[tf] = pd.to_datetime(ev_tmp[tf], errors='coerce')
+            ev_tmp[tt] = pd.to_datetime(ev_tmp[tt], errors='coerce')
+            ev_tmp = ev_tmp.dropna(subset=[tf, tt])
+            ev_tmp = ev_tmp[ev_tmp[tt] > ev_tmp[tf]]
+            # Harici şebeke / TEİAŞ / YAT duruşları türbin emreamadeliğinden düşülmez
+            if 'Category' in ev_tmp.columns:
+                from domain.enums import EXTERNAL_GRID_CATEGORIES
+                is_ext_grid = ev_tmp['Category'].astype(str).isin(EXTERNAL_GRID_CATEGORIES)
+                ev_fault = ev_tmp[~is_ext_grid]
+                ev_grid = ev_tmp[is_ext_grid]
+            else:
+                ev_fault = ev_tmp
+                ev_grid = ev_tmp.iloc[0:0]
+            # Olay süresi günlere bölünerek dağıtılır: aya/güne sarkan olayın her takvim
+            # gününe düşen payı o güne yazılır (kırpma değil, gerçek çakışma süresi).
+            fault_map = _split_event_hours_by_day(ev_fault, tf, tt)
+            grid_map = _split_event_hours_by_day(ev_grid, tf, tt)
+            daily_full['Down_Hours'] = [
+                round(float(fault_map.get((d, t), 0.0)), 3) for d, t in zip(daily_full['Date'], daily_full['Turbine'])
+            ]
+            daily_full['External_Grid_Hours'] = [
+                round(float(grid_map.get((d, t), 0.0)), 3) for d, t in zip(daily_full['Date'], daily_full['Turbine'])
+            ]
+        else:
+            daily_full['Down_Hours'] = daily_full['Scada_Zero_Count'] * (10.0 / 60.0)
+            daily_full['External_Grid_Hours'] = 0.0
+    else:
+        daily_full['Down_Hours'] = daily_full['Scada_Zero_Count'] * (10.0 / 60.0)
+        daily_full['External_Grid_Hours'] = 0.0
+
+    # Alias'ları eski düzene uydurma (Geriye dönük uyumluluk)
+    daily_full['Down_Loss_MWh'] = daily_full['Event_Down_Loss_MWh'] + daily_full['Micro_Down_Loss_MWh']
+    daily_full['Down_Loss_MWh_IEC'] = daily_full['Event_Down_Loss_MWh_IEC'] + daily_full['Micro_Down_Loss_MWh_IEC']
+    daily_full['Down_Loss_MWh_Standart'] = daily_full['Down_Loss_MWh']
+    
+    daily_full['Curtail_Event_Loss_MWh'] = daily_full['Event_Curtail_Loss_MWh']
+    daily_full['Curtail_Event_Loss_MWh_IEC'] = daily_full['Event_Curtail_Loss_MWh_IEC']
+    
+    daily_full['Curtail_Micro_Down_MWh'] = 0.0  # Artık hepsi Event_Curtail içinde
+    daily_full['Curtail_Micro_Down_MWh_IEC'] = 0.0
+    
+    daily_full['Curtail_Down_Loss_MWh'] = daily_full['Event_Curtail_Loss_MWh']
+    daily_full['Curtail_Down_Loss_MWh_IEC'] = daily_full['Event_Curtail_Loss_MWh_IEC']
+    
+    daily_full['Curtail_Loss_MWh'] = daily_full['Curtail_Down_Loss_MWh'] + daily_full['Curtail_Derate_Loss_MWh']
+    daily_full['Curtail_Loss_MWh_IEC'] = daily_full['Curtail_Down_Loss_MWh_IEC'] + daily_full['Curtail_Derate_Loss_MWh_IEC']
+
+    # Fault_Count hesaplama (Sadece Event Log varsa)
+    fault_counts = []
+    if df_event is not None and not df_event.empty and 'Turbine' in df_event.columns:
+        ev_copy = df_event.copy()
+        tf_col = next((c for c in ev_copy.columns if 'time from' in c.lower() or 'start' in c.lower()), 'Time from')
+        ev_copy[tf_col] = pd.to_datetime(ev_copy[tf_col], errors='coerce')
+        ev_copy = ev_copy.dropna(subset=[tf_col])
+        if 'Category' in ev_copy.columns:
+            from domain.enums import EXTERNAL_GRID_CATEGORIES
+            ev_copy = ev_copy[~ev_copy['Category'].astype(str).isin(EXTERNAL_GRID_CATEGORIES)]
+        ev_copy['Date'] = ev_copy[tf_col].dt.date
+        fault_counts = ev_copy.groupby(['Date', 'Turbine']).size().reset_index(name='Fault_Count')
+        daily_full = pd.merge(daily_full, fault_counts, on=['Date', 'Turbine'], how='left')
+    
+    daily_full['Fault_Count'] = daily_full.get('Fault_Count', pd.Series(0)).fillna(0).astype(int)
+    daily_full['Lost_MWh'] = 0.0
+
+    num_cols = ['Prod_MWh', 'Prod_Clip_MWh', 'Scada_Count', 'Scada_Zero_Count', 'Missing_Power_Count',
+                'Theo_MWh', 'Theo_MWh_IEC', 'Underperf_MWh', 'Underperf_MWh_IEC',
+                'Curtail_Loss_MWh', 'Curtail_Loss_MWh_IEC', 'Curtail_Down_Loss_MWh', 'Curtail_Down_Loss_MWh_IEC',
+                'Curtail_Derate_Loss_MWh', 'Curtail_Derate_Loss_MWh_IEC',
+                'Derate_Loss_MWh', 'Derate_Loss_MWh_IEC', 'Micro_Down_Loss_MWh', 'Micro_Down_Loss_MWh_IEC',
+                'Event_Down_Loss_MWh', 'Event_Down_Loss_MWh_IEC',
+                'Underperf_Exp_MWh', 'Underperf_Exp_MWh_IEC', 'OEM_Poss_MWh',
+                'Down_Hours', 'External_Grid_Hours', 'Down_Loss_MWh', 'Lost_MWh', 'Internal_Cons_MWh', 'Run_Hours', 'Alarm_Hours']
+    for nc in num_cols:
+        if nc in daily_full.columns:
+            daily_full[nc] = daily_full[nc].fillna(0.0)
+
+    return daily_full
+
+
+def _source_fingerprint(objects) -> str:
+    """Bagimli fonksiyonlarin kaynak kodu parmak izi.
+
+    Ana fonksiyon degismese bile cagirdigi yardimci modul degisirse
+    (orn. ruzgar kolonu cozumleyicisi) onbellek bayatlamalidir.
+    """
+    import hashlib
+    import inspect
+    h = hashlib.sha1()
+    for obj in objects:
+        try:
+            h.update(inspect.getsource(obj).encode("utf-8"))
+        except Exception:
+            h.update(str(obj).encode("utf-8"))
+    return h.hexdigest()[:12]
+
+
+def scada_schema_signature(scada_path: str) -> str:
+    """SCADA kolon listesinin parmak izi.
+
+    wideclean gibi kolon kaldirma/yeniden adlandirma islemleri, veri dosyasinin
+    mtime'i disinda HESAP SEMANTIGINI de degistirir; bu imza onu yakalar.
+    """
+    import hashlib
+    try:
+        import pyarrow.parquet as pq
+        names = list(pq.ParquetFile(scada_path).schema.names)
+    except Exception:
+        return "unknown"
+    return hashlib.sha1("|".join(names).encode("utf-8")).hexdigest()[:12]
+
+
+# Okuma sirasinda karsilastirilan damgalar. pc_map/curves/meta hash'leri bilincli
+# olarak YOK: onlar cagri argumanlarina bagli ve zaten dep_mtime ile korunuyor;
+# karsilastirmaya katilirlarsa onbellek her cagrida gereksiz yeniden uretilir.
+PROVENANCE_COMPARE_KEYS = ("code_hash", "deps_hash", "schema_hash")
+
+
+def provenance_mismatch(cached_prov, current_prov) -> list:
+    """Iki damga arasindaki farklari dondurur. Bos liste = onbellek gecerli."""
+    if not cached_prov:
+        return ["provenance_yok"]
+    reasons = []
+    for key in PROVENANCE_COMPARE_KEYS:
+        old = cached_prov.get(key)
+        new = (current_prov or {}).get(key)
+        if old is None or new is None:
+            reasons.append(key + "_eksik")
+        elif old != new:
+            reasons.append(key)
+    return reasons
+
+
+@safe_cache_data(show_spinner=False, ttl=3600, max_entries=15)
+def daily_build_provenance(plant_name, mapping=None, curves=None, turbine_meta=None):
+    """
+    Günlük özetin HANGİ girdilerle kurulduğunun parmak izi: eğri eşleşmesi,
+    meta ve builder kodunun hash'i. Dosya değişince veya kod değişince damga değişir.
+    """
+    import hashlib
+    import json
+    import inspect
+    try:
+        plant_map = (mapping or {}).get(plant_name, mapping or {})
+        map_str = json.dumps(plant_map, sort_keys=True, default=str)
+    except Exception:
+        map_str = str(len(mapping or {}))
+    try:
+        curve_sig = []
+        for k in sorted((curves or {}).keys()):
+            dfc = curves[k]
+            curve_sig.append(f"{k}:{dfc.shape}:{float(pd.util.hash_pandas_object(dfc).sum())}")
+        curve_str = "|".join(curve_sig)
+    except Exception:
+        curve_str = str(len(curves or {}))
+    try:
+        meta_str = json.dumps((turbine_meta or {}).get(plant_name, turbine_meta or {}),
+                              sort_keys=True, default=str)
+    except Exception:
+        meta_str = str(len(turbine_meta or {}))
+    try:
+        code_str = inspect.getsource(build_daily_summary)
+    except Exception:
+        code_str = "unknown"
+    h = lambda s: hashlib.sha1(str(s).encode('utf-8')).hexdigest()[:12]
+    import datetime as _dt
+    try:
+        from config.data_paths import oku_scada as _dp_scada_prov
+        _schema_hash = scada_schema_signature(str(_dp_scada_prov(plant_name)))
+    except Exception:
+        _schema_hash = "unknown"
+    return {
+        'plant': str(plant_name),
+        'built_at': _dt.datetime.now().strftime('%d.%m.%Y %H:%M:%S'),
+        'pc_map_hash': h(map_str),
+        'curves_hash': h(curve_str),
+        'meta_hash': h(meta_str),
+        'code_hash': h(code_str),
+        # Yardimci modullerin kodu + girdi semasi: sessiz bayatliga karsi koruma.
+        'deps_hash': _source_fingerprint([
+            resolve_wind_speed_col,
+            compute_pure_normal_mask,
+            _compute_event_coverage_masks,
+            _complete_day_turbine_grid,
+        ]),
+        'schema_hash': _schema_hash,
+    }
+
+
+def _complete_day_turbine_grid(daily_full):
+    """Gun x turbin izgarasini filodaki tum kurulu turbinler x tum gozlenen gunler icin tamamlar.
+
+    Ay basinda/sonunda enerjisiz veya haberlesmesiz kalan kurulu bir turbinin
+    SCADA satiri olmasa bile (orn. tam ay durus), o gunler uretim/kayip=0 ve
+    ruzgar ortalamasi=NaN olacak sekilde acilir ki event.parquet'teki durus
+    saatleri (Down_Hours) sessizce dusmesin.
+    """
+    if daily_full is None or daily_full.empty:
+        return daily_full
+    _all_dates = sorted(daily_full['Date'].dropna().unique().tolist())
+    _all_turbines = sorted(daily_full['Turbine'].dropna().unique().tolist())
+    if not _all_dates or not _all_turbines:
+        return daily_full
+    _full_idx = pd.MultiIndex.from_product([_all_dates, _all_turbines], names=['Date', 'Turbine'])
+    out = daily_full.set_index(['Date', 'Turbine']).reindex(_full_idx).reset_index()
+    for _nc in out.columns:
+        if _nc in ('Date', 'Turbine', 'Wind_Mean'):
+            continue
+        out[_nc] = out[_nc].fillna(0.0)
+    return out
+
+
+def get_or_load_daily_summary(plant_name, _df_scada=None, _df_event=None, _pc_mapping=None, _pc_curves=None, _turbine_meta=None, use_curtailment=False, range_key=None):
+    """
+    Günlük özet tablosunu 'data/daily_summary_{plant_name}.parquet' dosyasından yükler.
+    Kısıntı (curtailment) filtresi aktifse 'data/daily_summary_{plant_name}_curtailed.parquet' dosyasından yükler.
+    range_key verilirse (örn. '20260101-20260331') aralığa özel dosya kullanılır;
+    böylece özel aralıklar da ilk hesap sonrası diskten gelir (sekme-tepesi azalır).
+    Dosya yoksa veya kaynak SCADA/Event/eğri/meta dosyaları güncellenmişse yeniden üretip kaydeder.
+    Her üretimde yanına sürüm damgası (provenance JSON) yazar.
+    """
+    import os
+    from config.data_paths import oku_daily, oku_scada, oku_event, oku_provenance, oku_ortak
+    safe_name = "".join([c if c.isalnum() or c in (' ', '-', '_') else '_' for c in str(plant_name)]).strip()
+    suffix = "_curtailed" if use_curtailment else ""
+    if range_key:
+        suffix = "%s_rng%s" % (suffix, re.sub(r"[^0-9A-Za-z-]", "", str(range_key)))
+    cache_path = str(oku_daily(plant_name, suffix))
+    scada_path = str(oku_scada(plant_name))
+    event_path = str(oku_event(plant_name))
+    prov_path = str(oku_provenance(plant_name, suffix))
+    # Eğri/meta kaynakları da bayatlık kontrolüne girer (önceden yalnızca SCADA/Event bakılıyordu).
+    dep_paths = [scada_path, event_path,
+                 str(oku_ortak("power_curves.parquet")),
+                 str(oku_ortak("pc_mapping.parquet")),
+                 str(oku_ortak("PowerCurveMaster.xlsx")),
+                 str(oku_ortak("turbine_metadata.json")),
+                 str(oku_ortak("curtailment.parquet")),
+                 str(oku_ortak("major_downtimes.db"))]
+
+    is_valid = False
+    if os.path.exists(cache_path):
+        cache_mtime = os.path.getmtime(cache_path)
+        dep_mtime = max([os.path.getmtime(p) for p in dep_paths if os.path.exists(p)] or [0])
+        if cache_mtime >= dep_mtime:
+            is_valid = True
+
+    if is_valid:
+        # mtime tek basina yeterli degil: hesaplama kodu veya SCADA semasi
+        # degismisse onbellek bayattir (yanlis ruzgar kolonu vakasi).
+        try:
+            import json as _json
+            _cached_prov = None
+            if os.path.exists(prov_path):
+                with open(prov_path, 'r', encoding='utf-8') as _pf:
+                    _cached_prov = _json.load(_pf)
+            _current_prov = daily_build_provenance(plant_name, _pc_mapping, _pc_curves, _turbine_meta)
+            _reasons = provenance_mismatch(_cached_prov, _current_prov)
+            # Override'sız/hatalı üretilmiş cache geçerli sayılmaz.
+            if (_cached_prov or {}).get("major_override") == "hata":
+                _reasons.append("major_override_hata")
+            if _reasons:
+                is_valid = False
+                logger.info(
+                    "Gunluk ozet bayat, yeniden uretilecek (%s): %s",
+                    plant_name, ", ".join(_reasons),
+                )
+        except Exception as _ex_prov:
+            logger.debug("Provenance dogrulamasi atlandi (%s): %s", plant_name, _ex_prov)
+
+    if is_valid:
+        try:
+            df_daily = pd.read_parquet(cache_path)
+            if not df_daily.empty:
+                return df_daily
+        except Exception as ex_c:
+            logger.debug(f"Günlük özet parquet okunamadı, yeniden üretilecek: {ex_c}")
+
+    # Yeniden üret
+    if _df_scada is None or _df_scada.empty:
+        if os.path.exists(scada_path):
+            _df_scada = pd.read_parquet(scada_path)
+        else:
+            return pd.DataFrame()
+
+    if _df_event is None:
+        if os.path.exists(event_path):
+            _df_event = pd.read_parquet(event_path)
+
+    # Majör duruş override'ı HER çağrı yolunda uygulanır. Önceden yalnızca
+    # _df_event=None (diskten okuma) yolunda uygulanıyordu; _df_event veren
+    # çağrılar override'sız özet üretiyor ve aynı santral/dönem için farklı
+    # Down_Loss/Underperf/Down_Hours elde ediliyordu (WTG01, 5/9/10 Ağustos).
+    _major_override_status = "event_yok"
+    if _df_event is not None and not _df_event.empty:
+        if _df_event.attrs.get("major_overrides_applied"):
+            _major_override_status = "zaten_uygulanmis"
+        else:
+            try:
+                from services.major_downtime_service import apply_major_downtime_overrides
+                _df_event = apply_major_downtime_overrides(_df_event, plant_name)
+                _df_event.attrs["major_overrides_applied"] = True
+                _major_override_status = "uygulandi"
+            except Exception as _ex_maj:
+                # DEBUG'a sessizce düşmek yok: override'sız özet farklı KPI verir.
+                # Bu durum görünür olmalı ve bozuk sonuç cache'e yazılmamalı.
+                _major_override_status = "hata"
+                logger.warning(
+                    "Majör duruş override uygulanamadı (%s): %s — günlük özet cache'e yazılmayacak.",
+                    plant_name, _ex_maj,
+                )
+
+    df_scada_input = _df_scada
+    if use_curtailment and df_scada_input is not None and not df_scada_input.empty:
+        df_scada_input = filter_curtailment_scada(df_scada_input, plant_name=plant_name)
+
+    df_daily = build_daily_summary(
+        plant_name,
+        df_scada_input,
+        df_event=_df_event,
+        mapping=_pc_mapping,
+        curves=_pc_curves,
+        turbine_meta=_turbine_meta
+    )
+
+    # Önbellek zehirlenmesi koruması: filtreli (daraltılmış) girdiden global dosya
+    # yazılmaz; bellek içi sonuç döndürülür. Sadece tam aralıklı kurulum dosyaya yazılır.
+    # Aralık-özel dosyada (range_key) dar girdi beklenir ve yazım güvenlidir.
+    # Majör override uygulanamadıysa da yazılmaz: override'sız özet farklı KPI üretir,
+    # cache'e yazılırsa sonraki tüm çağrılar bozuk sayıyı miras alır.
+    _write_ok = (_major_override_status != "hata")
+    if not df_daily.empty and not range_key:
+        try:
+            _tcols = [c for c in df_scada_input.columns if pd.api.types.is_datetime64_any_dtype(df_scada_input[c])]
+            if _tcols and os.path.exists(scada_path):
+                _tc = _tcols[0]
+                try:
+                    _disk = pd.read_parquet(scada_path, columns=[_tc])
+                except Exception:
+                    _disk = None
+                if _disk is not None and _tc in _disk.columns:
+                    _dts = pd.to_datetime(_disk[_tc], errors='coerce').dropna()
+                    _its = pd.to_datetime(df_scada_input[_tc], errors='coerce').dropna()
+                    if not _dts.empty and not _its.empty:
+                        if (_its.min() - _dts.min()).days > 1 or (_dts.max() - _its.max()).days > 1:
+                            _write_ok = False
+                            logger.debug("Daraltılmış girdiden günlük özet dosyası yazılmadı (yalnızca bellek).")
+        except Exception as e_daily_guard:
+            logger.debug("Günlük özet koruma bloğu atlandı: %s", e_daily_guard)
+    if not df_daily.empty and _write_ok:
+        try:
+            if 'Has_Run_Counter' in df_daily.columns:
+                df_daily['Has_Run_Counter'] = df_daily['Has_Run_Counter'].fillna(False).astype(bool)
+            os.makedirs(os.path.dirname(os.path.abspath(cache_path)) or ".", exist_ok=True)
+            df_daily.to_parquet(cache_path, index=False)
+            import json as _json
+            _prov = daily_build_provenance(plant_name, _pc_mapping, _pc_curves, _turbine_meta)
+            # Override bayrağı: bu özetin majör duruş ezmeyle üretilip üretilmediği.
+            # Okuma tarafında 'hata' görülürse cache bayat sayılır.
+            _prov["major_override"] = _major_override_status
+            _prov_tmp = prov_path + ".tmp"
+            with open(_prov_tmp, 'w', encoding='utf-8') as _pf:
+                _json.dump(_prov, _pf, ensure_ascii=False, indent=2)
+            os.replace(_prov_tmp, prov_path)
+        except Exception as ex_w:
+            logger.debug(f"Günlük özet cache yazılamadı: {ex_w}")
+        try:
+            # Aralık dosyaları birikmesin: santral başına en yeni 5 aralık dosyası tutulur.
+            import glob as _glob
+            try:
+                from config.data_paths import santral_dir as _sdir
+                _pdir = str(_sdir(plant_name))
+            except Exception:
+                _pdir = os.path.dirname(os.path.abspath(cache_path)) or "."
+            _rng_files = sorted(_glob.glob(os.path.join(_pdir, "daily_summary*_rng*.parquet")),
+                                key=lambda p: os.path.getmtime(p), reverse=True)
+            for _eski in _rng_files[5:]:
+                try:
+                    os.remove(_eski)
+                    _prov_esk = _eski.replace(".parquet", "_provenance.json")
+                    if os.path.exists(_prov_esk):
+                        os.remove(_prov_esk)
+                except Exception:
+                    pass
+        except Exception:
+            pass
+        try:
+            # Ağır kurulum sonrası parçalanmış heap'i OS'e iade et.
+            from utils.state_manager import release_os_memory
+            release_os_memory()
+        except Exception as e_mem_release:
+            logger.debug("Bellek iadesi atlandı: %s", e_mem_release)
+
+    return df_daily
+

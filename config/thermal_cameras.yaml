@@ -1,0 +1,31 @@
+# Termal kamera cihaz kayitlari.
+#
+# Kaynak: kurulum_kiti/TERMAL_KAMERA_ENVANTER.xlsx (saha ekibi doldurur)
+# Bu dosya, envanterdeki her kamerayi TEK SATIR olarak temsil eder.
+# Sifre/token BU DOSYAYA yazilmaz; .env (THERMAL_CAM_USER / THERMAL_CAM_PASS /
+# THERMAL_CAM_TOKENS) uzerinden cozumlenir.
+#
+# Satir ornegi:
+#
+# thermal:
+#   enabled: false
+#   poll_interval_seconds: 600
+#   cameras:
+#     - plant_id: "2 - Bandirma WPP"
+#       camera_id: "TRM-01"
+#       vendor: hikvision        # hikvision | dahua | hanwha | flir
+#       host: "10.10.1.51"
+#       port: 80
+#       scheme: http             # http | https
+#       channel: 1               # kamera kanal no (Hikvision thermal channel)
+#       target: "Bakis (Bakuş)"  # olcum noktasi etiketi
+#       user_env: THERMAL_CAM_USER
+#       password_env: THERMAL_CAM_PASS
+#       enabled: true
+#
+# Not: thermal_cameras.yaml dosyasi olmasa da modul calisir (bos kayit doner).
+
+thermal:
+  enabled: false
+  poll_interval_seconds: 600
+  cameras: []

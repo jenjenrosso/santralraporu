@@ -1,0 +1,56 @@
+# Beyaz-etiket (white-label) sirket konfigurasyonu.
+# Yeni firmaya gecerken SADECE bu dosyayi kopyalayip duzenleyin, koda dokunmayin.
+#
+# Ornek yeni firma:
+#   company:
+#     name: "X Enerji Uretim A.S."
+#     short_name: "X Enerji"
+#     app_title: "X Enerji Santral Raporlama ve Analiz Platformu"
+#     domain: "xenerji.com.tr"
+#     sender_email: "scada.bildirim@xenerji.com.tr"
+#     support_email: "destek@xenerji.com.tr"
+#     logo_path: "assets/x_logo.png"
+#     footer_text: "© 2026 X Enerji — Tum Haklari Saklidir"
+#   branding:
+#     primary: "#0A7A3D"
+#     secondary: "#F5A623"
+#     dark_navy: "#0B2A1D"
+#
+# Ortam degiskeni ile farkli dosya gosterebilirsiniz: COMPANY_CONFIG_PATH=/yol/sirket.yaml
+# E-postalar ve sifreler icin .env her zaman bu dosyayi ezer (gizli bilgiler .env'de kalir).
+
+company:
+  name: "Borusan EnBW Enerji"
+  short_name: "Borusan EnBW"
+  app_title: "Borusan EnBW Santral Raporlama ve Analiz Platformu"
+  domain: "borusanenbw.com.tr"
+  sender_email: "scada.alerts@borusanenbw.com.tr"
+  support_email: "scada.alerts@borusanenbw.com.tr"
+  logo_path: "assets/borusan_enbw_logo.jpg"
+  footer_text: "© 2026 Borusan EnBW Enerji — Tüm Hakları Saklıdır"
+
+branding:
+  primary: "#007BC0"
+  secondary: "#F47B20"
+  dark_navy: "#0F2D59"
+  bg_card: "#0d2240"
+  text_muted: "#94a3b8"
+  success: "#10b981"
+  warning: "#f59e0b"
+  danger: "#ef4444"
+
+modules:
+  turbine: true
+  operations: true
+  analysis: true
+  inventory: true
+  forecast: true
+  oem_loss: true
+  # Termal kamera modulu: saha envanteri (kurulum_kiti/TERMAL_KAMERA_ENVANTER.xlsx)
+  # tamamlanip connector yazilana kadar false.
+  thermal: false
+
+defaults:
+  # Tum "2 - Bandirma WPP" hardcode fallback'leri zamanla buraya baglanacak.
+  plant: "2 - Bandirma WPP"
+  language: "tr"

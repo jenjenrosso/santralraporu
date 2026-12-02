@@ -1,0 +1,581 @@
+"""
+Navigation Sidebar Plant Data Loader & Engineering/Date Filters
+Borusan EnBW Enerji — Rüzgar Santrali İşletme Platformu
+
+Santral seçici, SCADA/Event Parquet yükleme orkestrasyonu, merkezi tarih filtresi
+ve mühendislik normalizasyon anahtarlarını yönetir.
+"""
+
+import datetime
+import logging
+import pandas as pd
+import streamlit as st
+
+from utils.state_manager import clear_all_caches, enforce_memory_budget, release_os_memory
+from services.plant_data_service import (
+    get_power_curve_metadata,
+    load_scada_for_plant,
+    load_event_for_plant,
+    apply_density_mode,
+)
+
+try:
+    from config.plant_registry import get_default_plant_id as _default_plant_id
+except Exception:  # pragma: no cover
+    def _default_plant_id() -> str:
+        return "2 - Bandirma WPP"
+
+logger = logging.getLogger("Sidebar")
+
+HEADER_PLANT_KEY = "header_active_plant"
+HEADER_PLANT_PENDING = "_hdr_plant_pending"
+
+
+def render_plant_selector_and_load_data(key_suffix: str, load_data: bool = True, load_scada: bool = True, load_event: bool = True) -> str:
+    """
+    Renders the plant dropdown or display, detects plant changes,
+    and delegates SCADA + Event Parquet data loading to PlantDataService.
+    Returns the active plant name.
+    """
+    if not load_data:
+        load_scada = False
+        load_event = False
+
+    mapping_dict_all = st.session_state.get('pc_mapping_all')
+    curves_dict = st.session_state.get('pc_curves')
+    site_list = st.session_state.get('pc_site_list')
+    if not (mapping_dict_all and curves_dict and site_list):
+        mapping_dict_all, curves_dict, site_list = get_power_curve_metadata()
+        if mapping_dict_all:
+            st.session_state['pc_mapping_all'] = mapping_dict_all
+            st.session_state['pc_curves'] = curves_dict
+        if site_list:
+            st.session_state['pc_site_list'] = site_list
+
+    from utils.role_manager import has_all_plants_access as _has_all_plants
+    user_plant = st.session_state.user.get('plant', 'Tümü')
+    user_role = st.session_state.user.get('role', '')
+    if _has_all_plants(user_role, user_plant) or user_plant not in site_list:
+        _dp = _default_plant_id()
+        active_plant = st.session_state.get('selected_plant') or _dp
+        if active_plant not in site_list:
+            active_plant = site_list[0] if site_list else _dp
+    else:
+        active_plant = user_plant
+        st.markdown(f"📍 Sorumlu Saha: **{active_plant}**")
+
+    st.session_state['selected_plant'] = active_plant
+    if mapping_dict_all and active_plant in mapping_dict_all:
+        st.session_state['pc_mapping'] = mapping_dict_all[active_plant]
+
+    _LIGHT_PAGES = {
+        "📈 Performans & Üretim Özeti", "Performans & Üretim Özeti", "Yönetici Özeti",
+        "🌪️ Rüzgar Senaryosu (Deneysel)", "Rüzgar Senaryosu (Deneysel)", "Bütçe & Rüzgar Senaryosu Analizi (Deneysel)",
+        "⚡ Türbin Mikro-Üretim Tahmini", "Türbin Mikro-Üretim Tahmini",
+        "❄️ Buzlanma & İSG Emniyeti [Deneysel Model]", "Buzlanma & İSG Emniyeti [Deneysel Model]",
+        "🎯 Tahmin vs. Gerçekleşen Doğrulama", "Tahmin vs. Gerçekleşen Doğrulama",
+        "🌐 NVIDIA FourCastNet (AI Global Tahmin)",
+        "🗺️ ERA5 İklim & Rüzgar Sapma Haritası", "NVIDIA FourCastNet (AI Global Tahmin)"
+    }
+    _menu_key = {"turb": "sidebar_menu_radio", "op": "op_menu_radio",
+                 "an": "an_menu_radio", "fc": "fc_menu_radio"}.get(key_suffix, "")
+    _is_light = bool(_menu_key) and st.session_state.get(_menu_key) in _LIGHT_PAGES
+    if _is_light:
+        if st.session_state.get('_loaded_plant') != active_plant:
+            for _k in ('df_scada', 'df_event', 'df_scada_recent'):
+                st.session_state.pop(_k, None)
+            try:
+                from utils.state_manager import enforce_memory_budget_bytes as _emb
+                _emb()
+            except Exception:
+                pass
+        try:
+            from services.plant_data_service import describe_plant as _desc_p
+            _dl = st.session_state.get('_plant_desc')
+            if not _dl or _dl.get('plant') != active_plant:
+                _dl = _desc_p(active_plant)
+                _dl['plant'] = active_plant
+                st.session_state['_plant_desc'] = _dl
+        except Exception:
+            pass
+        return active_plant
+
+    want_window = (key_suffix == "an")
+    prev_mode = st.session_state.get('_loaded_mode')
+    mode = 'window' if want_window else 'ytd'
+    mode_changed = (prev_mode is not None and prev_mode != mode)
+
+    plant_changed = (st.session_state.get('_loaded_plant') != active_plant)
+    if not load_data or (not load_scada and not load_event):
+        if plant_changed:
+            for _k in ('df_scada', 'df_event', 'df_scada_recent'):
+                st.session_state.pop(_k, None)
+            try:
+                clear_all_caches()
+                release_os_memory()
+            except Exception:
+                pass
+        return active_plant
+
+    scada_missing = load_scada and ('df_scada' not in st.session_state or st.session_state.get('df_scada') is None or getattr(st.session_state.get('df_scada'), 'empty', False))
+    event_missing = load_event and ('df_event' not in st.session_state or st.session_state.get('df_event') is None or getattr(st.session_state.get('df_event'), 'empty', False))
+
+    eff_start = None
+    eff_end = None
+    range_gap = False
+    try:
+        from services.plant_data_service import default_start_for_plant as _ytd_start
+        from services.plant_data_service import describe_plant as _desc_plant
+        _ytd = _ytd_start(active_plant)
+        if want_window:
+            _g = st.session_state.get('global_date_picker')
+
+            def _iso(x):
+                try:
+                    return x.isoformat()[:10] if hasattr(x, 'isoformat') else str(x)[:10]
+                except Exception:
+                    return None
+
+            def _default_30d():
+                _desc0 = st.session_state.get('_plant_desc')
+                if not _desc0 or _desc0.get('plant') != active_plant:
+                    _desc0 = _desc_plant(active_plant)
+                    _desc0['plant'] = active_plant
+                    st.session_state['_plant_desc'] = _desc0
+                import datetime as _dt
+                _mx = _desc0.get('max_date') or _dt.date.today()
+                if hasattr(_mx, 'isoformat'):
+                    _mx = _mx.isoformat()[:10]
+                _e = str(_mx)
+                _s = (_dt.date.fromisoformat(_e) - _dt.timedelta(days=29)).isoformat()
+                return _s, _e
+
+            loaded_start = st.session_state.get('_loaded_range_start')
+            loaded_end = st.session_state.get('_loaded_range_end')
+            if mode_changed:
+                eff_start, eff_end = _default_30d()
+                range_gap = True
+            elif isinstance(_g, (tuple, list)) and len(_g) >= 2 and _g[0] and _g[1]:
+                eff_start, eff_end = _iso(_g[0]), _iso(_g[1])
+                range_gap = bool(
+                    not loaded_start or not loaded_end
+                    or (eff_start and loaded_start and eff_start < loaded_start)
+                    or (eff_end and loaded_end and eff_end > loaded_end))
+            elif loaded_start and loaded_end:
+                eff_start, eff_end = loaded_start, loaded_end
+                range_gap = False
+            else:
+                eff_start, eff_end = _default_30d()
+                range_gap = True
+        else:
+            _g = st.session_state.get('global_date_picker')
+            need_start = None
+            if isinstance(_g, (tuple, list)) and len(_g) >= 1 and _g[0]:
+                _g0 = _g[0]
+                need_start = _g0.isoformat()[:10] if hasattr(_g0, 'isoformat') else str(_g0)[:10]
+            eff_start = need_start if (need_start and (_ytd is None or need_start < _ytd)) else None
+            loaded_start = st.session_state.get('_loaded_range_start')
+            range_gap = bool(eff_start and loaded_start and eff_start < loaded_start)
+    except Exception:
+        eff_start, eff_end, range_gap = None, None, False
+
+    if plant_changed or scada_missing or event_missing or range_gap or mode_changed:
+        if plant_changed or mode_changed or range_gap:
+            st.session_state.pop('df_daily_summary', None)
+            st.session_state.pop('_daily_summary_plant', None)
+            st.session_state.pop('_cache_perf_grid_summary', None)
+        if plant_changed or mode_changed:
+            st.session_state.pop('df_scada', None)
+            st.session_state.pop('df_event', None)
+            st.session_state.pop('df_scada_recent', None)
+            st.session_state.pop('global_date_picker_an_initialized', None)
+            st.session_state.pop('_loaded_range_start', None)
+            st.session_state.pop('_loaded_range_end', None)
+            if plant_changed:
+                st.session_state.pop('_plant_desc', None)
+                st.session_state.pop('global_date_picker', None)
+                st.session_state.pop('global_start_date', None)
+                st.session_state.pop('global_end_date', None)
+                st.session_state.pop('_date_filter_plant', None)
+                for _wk in [k for k in list(st.session_state.keys()) if str(k).startswith('global_date_picker_widget_')]:
+                    st.session_state.pop(_wk, None)
+            clear_all_caches()
+            enforce_memory_budget()
+
+        st.session_state['_loaded_plant'] = active_plant
+        st.session_state['_loaded_mode'] = mode
+
+        if load_scada:
+            df_scada, df_recent = load_scada_for_plant(active_plant, start_date=eff_start, end_date=eff_end)
+            if df_scada is not None:
+                st.session_state['df_scada'] = df_scada
+                if df_recent is not None:
+                    st.session_state['df_scada_recent'] = df_recent
+                else:
+                    st.session_state.pop('df_scada_recent', None)
+            else:
+                st.session_state.pop('df_scada', None)
+                st.session_state.pop('df_scada_recent', None)
+
+        if load_event:
+            df_event = load_event_for_plant(active_plant)
+            if df_event is not None:
+                st.session_state['df_event'] = df_event
+            else:
+                st.session_state.pop('df_event', None)
+
+        try:
+            st.session_state['_loaded_range_start'] = eff_start or _ytd_start(active_plant)
+            if eff_end:
+                st.session_state['_loaded_range_end'] = eff_end
+            else:
+                st.session_state.pop('_loaded_range_end', None)
+        except Exception:
+            pass
+
+    return active_plant
+
+
+def render_page_header_with_plant(title, subtitle="", icon=""):
+    """Sayfa başlığı (sol) + ortak santral seçici (sağ, ◀ select ▶)."""
+    from theme import render_page_header
+    h1, h2 = st.columns([7, 3])
+    with h1:
+        render_page_header(title, subtitle, icon, border=False)
+    with h2:
+        render_header_plant_selector()
+    st.markdown("<div style='height:3px; background: linear-gradient(90deg, #F47B20, #007BC0); "
+                "border-radius:2px; margin: 2px 0 12px 0;'></div>", unsafe_allow_html=True)
+    return st.session_state.get('selected_plant')
+
+
+def render_header_plant_selector():
+    """Sayfa başlığı sağına konan ortak santral seçici (◀ select ▶)."""
+    from config.plant_registry import get_default_plant_id as _dpid_h
+    try:
+        site_list = st.session_state.get('pc_site_list')
+        if not site_list:
+            from services.plant_data_service import get_power_curve_metadata as _gpcm_h
+            _, _, site_list = _gpcm_h()
+            if site_list:
+                st.session_state['pc_site_list'] = site_list
+    except Exception:
+        site_list = []
+    if not site_list:
+        return st.session_state.get('selected_plant') or _dpid_h()
+    from utils.role_manager import has_all_plants_access as _has_all_plants_h
+    try:
+        _uobj = st.session_state.get('user') or {}
+        _uplant = _uobj.get('plant', 'Tümü')
+        _urole = _uobj.get('role', '')
+    except Exception:
+        _uplant = 'Tümü'
+        _urole = ''
+    if not _has_all_plants_h(_urole, _uplant) and _uplant in site_list:
+        return _uplant
+    _dp = _dpid_h()
+    cur = st.session_state.get('selected_plant') or _dp
+    if cur not in site_list:
+        cur = site_list[0]
+    _bekleyen = st.session_state.pop(HEADER_PLANT_PENDING, None)
+    if _bekleyen in site_list:
+        st.session_state[HEADER_PLANT_KEY] = _bekleyen
+        st.session_state['selected_plant'] = _bekleyen
+        cur = _bekleyen
+    c_prev, c_sel, c_next = st.columns([1, 6, 1], gap="small")
+    with c_prev:
+        st.markdown("<div style='margin-top: 29px;'></div>", unsafe_allow_html=True)
+        if st.button("◀", key="hdr_prev_plant", help="Önceki Santral", width="stretch"):
+            try:
+                _b = site_list.index(st.session_state.get(HEADER_PLANT_KEY, cur))
+            except ValueError:
+                _b = 0
+            st.session_state['selected_plant'] = site_list[(_b - 1) % len(site_list)]
+            st.session_state[HEADER_PLANT_PENDING] = st.session_state['selected_plant']
+            st.rerun()
+    with c_sel:
+        def _on_hdr():
+            _sec = st.session_state.get(HEADER_PLANT_KEY)
+            if _sec and _sec != st.session_state.get('selected_plant'):
+                st.session_state['selected_plant'] = _sec
+        try:
+            _idx = site_list.index(st.session_state.get(HEADER_PLANT_KEY, cur))
+        except ValueError:
+            _idx = 0
+        st.selectbox("🏭 Aktif Santral", site_list, index=_idx,
+                     key=HEADER_PLANT_KEY, on_change=_on_hdr)
+    with c_next:
+        st.markdown("<div style='margin-top: 29px;'></div>", unsafe_allow_html=True)
+        if st.button("▶", key="hdr_next_plant", help="Sonraki Santral", width="stretch"):
+            try:
+                _b = site_list.index(st.session_state.get(HEADER_PLANT_KEY, cur))
+            except ValueError:
+                _b = 0
+            st.session_state['selected_plant'] = site_list[(_b + 1) % len(site_list)]
+            st.session_state[HEADER_PLANT_PENDING] = st.session_state['selected_plant']
+            st.rerun()
+    return st.session_state.get('selected_plant') or cur
+
+
+def render_date_and_engineering_filters(key_suffix: str):
+    """
+    Renders central date filter presets (24h, 7d, 30d, all, custom),
+    air density toggle, curtailment filter toggle, and scatter plot toggle.
+    """
+    _df_scada_curr = st.session_state.get('df_scada')
+    _has_df = (_df_scada_curr is not None and not getattr(_df_scada_curr, 'empty', True))
+    _active_p = st.session_state.get('selected_plant', '')
+    from services.plant_data_service import session_plant_desc, describe_plant
+    _pdesc = session_plant_desc()
+    if not _pdesc or _pdesc.get('plant') != _active_p:
+        _pdesc = describe_plant(_active_p)
+        _pdesc['plant'] = _active_p
+        st.session_state['_plant_desc'] = _pdesc
+    if not (_has_df or (_pdesc.get('min_date') and _pdesc.get('max_date'))):
+        return
+    if _has_df:
+        _time_col_g = None
+        for _c in _df_scada_curr.columns:
+            if pd.api.types.is_datetime64_any_dtype(_df_scada_curr[_c]):
+                _time_col_g = _c
+                break
+        if not _time_col_g:
+            _time_col_g = _df_scada_curr.columns[0]
+            if not pd.api.types.is_datetime64_any_dtype(_df_scada_curr[_time_col_g]):
+                _df_scada_curr[_time_col_g] = pd.to_datetime(_df_scada_curr[_time_col_g], errors='coerce')
+    else:
+        _time_col_g = _pdesc.get('time_col')
+        if not _time_col_g:
+            return
+        _df_scada_curr = None
+    _min_d = _pdesc.get('min_date')
+    _max_d = _pdesc.get('max_date')
+    if _min_d is None or _max_d is None:
+        if _df_scada_curr is None:
+            return
+        _min_d = _df_scada_curr[_time_col_g].min().date()
+        _max_d = _df_scada_curr[_time_col_g].max().date()
+    if _df_scada_curr is not None:
+        del _df_scada_curr
+        _df_scada_curr = None
+
+    st.markdown("<hr style='margin: 10px 0; border-color: rgba(255,255,255,0.1);'/>", unsafe_allow_html=True)
+    st.markdown(f"<div style='margin-bottom:10px;'><strong style='font-size: 14px; color: #f8fafc;'>🗓️ Tarih Filtresi</strong><br/><span style='font-size: 11px; color: #94a3b8;'>Veritabanı: {_min_d.strftime('%d.%m.%Y')} - {_max_d.strftime('%d.%m.%Y')}</span></div>", unsafe_allow_html=True)
+
+    _now = datetime.datetime.now()
+    _today = _now.date()
+
+    _range_24h = ((_now - datetime.timedelta(hours=24)).date(), _today)
+    _range_7d = (max(_min_d, _max_d - datetime.timedelta(days=6)), _max_d)
+    _range_30d = (max(_min_d, _max_d - datetime.timedelta(days=29)), _max_d)
+    _range_all = (_min_d, _max_d)
+
+    if key_suffix == "an":
+        _curr_plant = st.session_state.get('selected_plant', '')
+        if 'global_date_picker_an_initialized' not in st.session_state or st.session_state.get('_loaded_plant_an_last') != _curr_plant:
+            st.session_state['global_date_picker'] = _range_30d
+            st.session_state['global_date_picker_widget_an'] = _range_30d
+            st.session_state['pc_page_date_picker_widget'] = _range_30d
+            st.session_state['active_filter_mode'] = '30d'
+            st.session_state['global_start_date'] = _range_30d[0]
+            st.session_state['global_end_date'] = _range_30d[1]
+            st.session_state['global_date_picker_an_initialized'] = True
+            st.session_state['_loaded_plant_an_last'] = _curr_plant
+    else:
+        _plant_df_changed = (st.session_state.get('_date_filter_plant') != _active_p)
+        _cur_gp = st.session_state.get('global_date_picker')
+        _out_of_bounds = (
+            isinstance(_cur_gp, (tuple, list)) and len(_cur_gp) >= 2
+            and isinstance(_cur_gp[0], datetime.date) and isinstance(_cur_gp[1], datetime.date)
+            and (_cur_gp[1] < _min_d or _cur_gp[0] > _max_d)
+        )
+        if 'global_date_picker' not in st.session_state or _plant_df_changed or _out_of_bounds:
+            st.session_state['global_date_picker'] = (_min_d, _max_d)
+            st.session_state['global_start_date'] = _min_d
+            st.session_state['global_end_date'] = _max_d
+            st.session_state[f"global_date_picker_widget_{key_suffix}"] = (_min_d, _max_d)
+            st.session_state['_date_filter_plant'] = _active_p
+
+    _curr_r = st.session_state.get('global_date_picker', _range_30d if key_suffix == "an" else (_min_d, _max_d))
+    if not isinstance(_curr_r, (tuple, list)) or len(_curr_r) < 2:
+        _curr_r = _range_30d if key_suffix == "an" else (_min_d, _max_d)
+
+    if 'df_scada_recent' not in st.session_state or st.session_state['df_scada_recent'] is None or getattr(st.session_state['df_scada_recent'], 'empty', False):
+        if 'df_scada' in st.session_state and st.session_state['df_scada'] is not None and not st.session_state['df_scada'].empty:
+            _df_s = st.session_state['df_scada']
+            _tc_rec = _time_col_g
+            _max_t = _df_s[_tc_rec].max()
+            if pd.notna(_max_t):
+                _cutoff_30d = _max_t - pd.Timedelta(days=30)
+                st.session_state['df_scada_recent'] = _df_s[_df_s[_tc_rec] >= _cutoff_30d].copy()
+
+    _curr_mode = st.session_state.get('active_filter_mode')
+    _is_24h = (_curr_mode == '24h' and _curr_r == _range_24h)
+    _is_7d = (_curr_mode == '7d' and _curr_r == _range_7d) or (_curr_r == _range_7d and _curr_mode is None)
+    _is_30d = (_curr_mode == '30d' and _curr_r == _range_30d) or (_curr_r == _range_30d and _curr_mode is None)
+    _is_all = (_curr_mode == 'all' and _curr_r == _range_all) or (_curr_r == _range_all and _curr_mode is None)
+
+    _is_custom = not (_is_24h or _is_7d or _is_30d or _is_all)
+    if _is_custom:
+        st.session_state['active_filter_mode'] = 'custom'
+
+    def _apply_preset_date(range_tuple, mode_name):
+        from utils.date_filter_store import set_global_range
+        set_global_range(st.session_state, range_tuple[0], range_tuple[1], mode_name)
+        st.rerun()
+
+    _csb1, _csb2 = st.columns(2)
+    with _csb1:
+        if st.button("⚡ Son 24 Saat", width="stretch", type="primary" if _is_24h else "secondary", key=f"g_btn_24h_{key_suffix}"):
+            _apply_preset_date(_range_24h, '24h')
+        if st.button("📅 Son 1 Ay", width="stretch", type="primary" if _is_30d else "secondary", key=f"g_btn_30d_{key_suffix}"):
+            _apply_preset_date(_range_30d, '30d')
+    with _csb2:
+        if st.button("📊 Son 7 Gün", width="stretch", type="primary" if _is_7d else "secondary", key=f"g_btn_7d_{key_suffix}"):
+            _apply_preset_date(_range_7d, '7d')
+        if st.button("🌐 Tüm Veri", width="stretch", type="primary" if _is_all else "secondary", key=f"g_btn_all_{key_suffix}"):
+            _apply_preset_date(_range_all, 'all')
+
+    st.markdown("<div style='margin-top: 10px;'></div>", unsafe_allow_html=True)
+
+    if _is_custom:
+        st.markdown("<div style='margin-bottom: 4px;'><span style='font-size: 11px; font-weight: 700; color: #dc2626; background: #fee2e2; border: 1px solid #fca5a5; padding: 3px 8px; border-radius: 6px; display: inline-block;'>🔴 Aktif: Özel Tarih Aralığı</span></div>", unsafe_allow_html=True)
+        st.markdown("<div class='custom-date-active'>", unsafe_allow_html=True)
+    else:
+        st.markdown("<div class='custom-date-inactive'>", unsafe_allow_html=True)
+
+    _curr_plant = st.session_state.get('selected_plant', '')
+    if st.session_state.get('_last_date_picker_plant') != _curr_plant:
+        st.session_state['_last_date_picker_plant'] = _curr_plant
+        _picker_key = f"global_date_picker_widget_{key_suffix}"
+        st.session_state[_picker_key] = _curr_r
+        st.session_state['global_date_picker'] = _curr_r
+
+    _min_picker_limit = min(_min_d, _range_24h[0])
+    _max_picker_limit = max(_max_d, _today)
+
+    _picker_key = f"global_date_picker_widget_{key_suffix}"
+
+    _p_val = st.session_state.get(_picker_key)
+    if isinstance(_p_val, (tuple, list)) and len(_p_val) > 0:
+        if isinstance(_p_val[0], datetime.date):
+            _min_picker_limit = min(_min_picker_limit, _p_val[0])
+        if len(_p_val) > 1 and isinstance(_p_val[1], datetime.date):
+            _max_picker_limit = max(_max_picker_limit, _p_val[1])
+
+    if _picker_key not in st.session_state:
+        st.session_state[_picker_key] = _curr_r
+    elif not isinstance(st.session_state[_picker_key], (tuple, list)):
+        st.session_state[_picker_key] = _curr_r
+    elif len(st.session_state[_picker_key]) == 0:
+        st.session_state[_picker_key] = _curr_r
+
+    _w_val = st.session_state.get(_picker_key)
+    if isinstance(_w_val, (tuple, list)) and len(_w_val) >= 2:
+        _d0, _d1 = _w_val[0], _w_val[1]
+        if isinstance(_d0, datetime.date) and isinstance(_d1, datetime.date):
+            if _d0 < _min_picker_limit or _d1 > _max_picker_limit:
+                _min_picker_limit = min(_min_picker_limit, _d0)
+                _max_picker_limit = max(_max_picker_limit, _d1)
+
+    _g_sel_dates = st.date_input(
+        "Özel Tarih Aralığı:",
+        min_value=_min_picker_limit,
+        max_value=_max_picker_limit,
+        key=_picker_key
+    )
+    st.markdown("</div>", unsafe_allow_html=True)
+
+    if isinstance(_g_sel_dates, (tuple, list)) and len(_g_sel_dates) == 2:
+        from utils.date_filter_store import apply_custom_range
+        if apply_custom_range(
+            st.session_state, _g_sel_dates,
+            [_range_all, _range_30d, _range_7d, _range_24h],
+            skip_keys=(_picker_key,),
+        ):
+            st.rerun()
+
+    _eng_on = sum([
+        1 if st.session_state.get('use_air_density_correction', True) else 0,
+        1 if st.session_state.get('use_curtailment_filter', True) else 0,
+        1 if st.session_state.get('global_show_scatter', False) else 0,
+    ])
+    with st.expander(f"⚙️ İleri Mühendislik & Normalizasyon ({_eng_on}/3 açık)", expanded=False):
+        if 'use_air_density_correction' not in st.session_state:
+            st.session_state['use_air_density_correction'] = True
+        if 'global_air_density_toggle' not in st.session_state:
+            st.session_state['global_air_density_toggle'] = True
+
+        def on_global_air_density_toggle():
+            val = st.session_state.get(f'global_air_density_toggle_{key_suffix}', True)
+            st.session_state['use_air_density_correction'] = val
+            st.session_state['chk_norm_density'] = val
+
+        air_density_toggle = st.toggle(
+            "🌬️ Hava Yoğunluğu Düzeltmesi (IEC 61400-12-1)",
+            value=st.session_state.get('use_air_density_correction', True),
+            key=f"global_air_density_toggle_{key_suffix}",
+            on_change=on_global_air_density_toggle,
+            help="Türbinlerin gerçek rakımı ve 10 dakikalık SCADA dış ortam sıcaklığı kullanılarak IEC 61400-12-1 standardında rüzgar hızı ve güç eğrisi normalizasyonu yapılır."
+        )
+        st.session_state['use_air_density_correction'] = air_density_toggle
+        apply_density_mode(st.session_state.get('df_event'), air_density_toggle)
+
+        if 'use_curtailment_filter' not in st.session_state:
+            st.session_state['use_curtailment_filter'] = True
+        if 'global_curtailment_toggle' not in st.session_state:
+            st.session_state['global_curtailment_toggle'] = True
+
+        def on_global_curt_toggle():
+            val = st.session_state.get(f'global_curtailment_toggle_{key_suffix}', True)
+            st.session_state['use_curtailment_filter'] = val
+            for k in ['filter_curtailment_pc', 'filter_curtailment_anom', 'grid_filter_curtailment_cb']:
+                st.session_state[k] = val
+
+        curtailment_toggle = st.toggle(
+            "📉 Curtailment / YAT Bozulmalarını Filtrele",
+            value=st.session_state.get('use_curtailment_filter', True),
+            key=f"global_curtailment_toggle_{key_suffix}",
+            on_change=on_global_curt_toggle,
+            help="Saha talimat kayıtlarındaki kısıntı noktalarını güç eğrisi ve anomali analizlerinden temizler."
+        )
+        st.session_state['use_curtailment_filter'] = curtailment_toggle
+
+        if 'global_show_scatter' not in st.session_state:
+            st.session_state['global_show_scatter'] = False
+
+        def on_global_scatter_toggle():
+            val = st.session_state.get(f'global_show_scatter_{key_suffix}', False)
+            st.session_state['show_scatter_plots'] = val
+
+        scatter_toggle = st.toggle(
+            "📊 Scatter Plotları Göster (Ham Noktalar)",
+            value=st.session_state.get('global_show_scatter', False),
+            key=f"global_show_scatter_{key_suffix}",
+            on_change=on_global_scatter_toggle,
+            help="Varsayılan olarak kapalıdır (RAM ve tarayıcı performansını korur)."
+        )
+        st.session_state['show_scatter_plots'] = scatter_toggle
+
+        try:
+            _pc_role = (st.session_state.get('user', {}) or {}).get('role', '')
+        except Exception:
+            _pc_role = ''
+        if _pc_role == 'Sistem Yöneticisi':
+            st.toggle(
+                "⚡ Hesap Önbelleği (Hızlandırma)",
+                value=st.session_state.get('perf_cache_toggle', False),
+                key="perf_cache_toggle",
+                help="Açıkken analiz hesap sonuçları bu oturumda (3 GB bütçeyle) saklanır; aynı filtreye dönüşler anında açılır. Kapalıyken her seferinde yeniden hesaplanır. Varsayılan: kapalı. Yalnızca yöneticilerde görünür."
+            )
+
+        if 'turbine_metadata' not in st.session_state or not st.session_state['turbine_metadata']:
+            from data_processor import load_turbine_metadata
+            st.session_state['turbine_metadata'] = load_turbine_metadata()
+
+        if air_density_toggle:
+            st.markdown("<div style='font-size: 11px; color: #0284c7; background: #e0f2fe; border-left: 3px solid #0284c7; padding: 4px 8px; border-radius: 4px; margin-bottom: 4px;'>⚡ <strong>IEC 61400-12-1 Aktif:</strong> Rüzgar hızları anlık hava yoğunluğu (<i>ρ</i>) ile normalize ediliyor.</div>", unsafe_allow_html=True)
+        if curtailment_toggle:
+            st.markdown("<div style='font-size: 11px; color: #16a34a; background: #f0fdf4; border-left: 3px solid #16a34a; padding: 4px 8px; border-radius: 4px;'>📉 <strong>YAT / Curtailment Filtresi Aktif:</strong> Talimat saatlerindeki kısıntı bozulmaları filtreleniyor.</div>", unsafe_allow_html=True)
+        if not scatter_toggle:
+            st.markdown("<div style='font-size: 11px; color: #64748b; background: #f8fafc; border-left: 3px solid #94a3b8; padding: 4px 8px; border-radius: 4px; margin-bottom: 4px;'>🚀 <strong>RAM Koruma Aktif:</strong> Ağır scatter noktaları gizlendi.</div>", unsafe_allow_html=True)

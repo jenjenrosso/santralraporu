@@ -1,0 +1,114 @@
+"""
+Tarih filtresi tek-kaynak yazıcısı (Streamlit bağımlılığı yok).
+Borusan EnBW Enerji — Rüzgar Santrali İşletme Platformu
+
+Faz 2 kilidi: sidebar'daki tüm tarih yazımları buradan geçer.
+Yazılan anahtarlar ve değerler birebir korunur; yalnızca yazım
+noktası tekilleşir. Okuma tarafları (view'lar) değişmez.
+"""
+from typing import Any, Dict, List, Tuple
+
+# Preset uygulandığında yazılan anahtarlar (sıra korunur)
+PRESET_KEYS_WIDGET = [
+    "global_date_picker_widget",
+    "global_date_picker_widget_turb",
+    "global_date_picker_widget_an",
+    "pc_page_date_picker_widget",
+]
+PRESET_KEYS_MIRROR = [
+    "pc_page_date_picker",
+    "pc_date_filter",
+    "yaw_anom_date_filter",
+    "pitch_anom_date_filter",
+    "avail_date_filter",
+    "rep_date_filter",
+]
+
+
+def set_global_range(session: Dict[str, Any], start: Any, end: Any, mode: str) -> Tuple[Any, Any]:
+    """Preset aralığını tüm ayna anahtarlara yazar. Davranış: sidebar._apply_preset_date ile aynı."""
+    range_tuple = (start, end)
+    session["active_filter_mode"] = mode
+    session["global_date_picker"] = range_tuple
+    for k in PRESET_KEYS_WIDGET:
+        session[k] = range_tuple
+    for k in PRESET_KEYS_MIRROR:
+        session[k] = range_tuple
+    session["global_start_date"] = start
+    session["global_end_date"] = end
+    return range_tuple
+
+
+def apply_custom_range(
+    session: Dict[str, Any],
+    selected: Any,
+    presets: List[Tuple[Any, Any]],
+    skip_keys: Tuple[str, ...] = (),
+) -> bool:
+    """Özel tarih seçimini yazar. True dönerse çağıran st.rerun() yapmalıdır.
+
+    Davranış: sidebar date_input dalı ile aynı (2 elemanlı seçimde yazar,
+    preset'e denk gelmiyorsa modu 'custom' yapar).
+    skip_keys: bu turda ZATEN kurulmuş widget anahtarlarıdır; Streamlit,
+    kurulmuş widget'ın anahtarına yazımı yasaklar (StreamlitAPIException).
+    Atlanan anahtarın değeri zaten widget'ın kendisindedir, kayıp olmaz.
+    """
+    if not isinstance(selected, (tuple, list)) or len(selected) != 2:
+        return False
+    if selected == session.get("global_date_picker"):
+        return False
+    _skip = set(skip_keys or ())
+    session["global_date_picker"] = selected
+    for k in PRESET_KEYS_WIDGET:
+        if k in _skip:
+            continue
+        session[k] = selected
+    for k in PRESET_KEYS_MIRROR:
+        if k in _skip:
+            continue
+        session[k] = selected
+    if selected not in presets:
+        session["active_filter_mode"] = "custom"
+    session["global_start_date"] = selected[0]
+    session["global_end_date"] = selected[1]
+    return True
+
+
+def clamp_date_range(
+    dates: Any,
+    min_date: Any,
+    max_date: Any,
+    session: Dict[str, Any] = None,
+    widget_key: str = None,
+) -> Tuple[Any, Any]:
+    """Verilen tarih aralığını [min_date, max_date] içine güvenli şekilde kırpar.
+
+    Hem dönen (start, end) tuple'ını hem de (varsa) st.session_state[widget_key]
+    değerini sınırlar içine çekerek StreamlitAPIException hatalarını önler.
+    """
+    if min_date is not None and max_date is not None and min_date > max_date:
+        min_date, max_date = max_date, min_date
+
+    def _clamp_one(val: Any, fallback: Any) -> Any:
+        d = val if val is not None else fallback
+        if min_date is not None and d < min_date:
+            d = min_date
+        if max_date is not None and d > max_date:
+            d = max_date
+        return d
+
+    def _norm(raw: Any) -> Tuple[Any, Any]:
+        if isinstance(raw, (tuple, list)) and len(raw) >= 2:
+            s, e = _clamp_one(raw[0], min_date), _clamp_one(raw[1], max_date)
+        elif isinstance(raw, (tuple, list)) and len(raw) == 1:
+            s = e = _clamp_one(raw[0], min_date)
+        else:
+            s, e = min_date, max_date
+        if s is not None and e is not None and s > e:
+            return (min_date, max_date)
+        return (s, e)
+
+    clamped = _norm(dates)
+    if session is not None and widget_key and widget_key in session:
+        session[widget_key] = _norm(session[widget_key])
+    return clamped

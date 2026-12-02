@@ -1,0 +1,162 @@
+"""
+Performans & Üretim Özeti ve Arıza & Duruş Analizi için hafif (SCADA'sız)
+'Tüm Santraller (Filo)' veri birleştirici.
+
+4 GB RAM sunucu güvenliği:
+- Yalnızca küçük `daily_summary.parquet` ve `event.parquet` dosyalarını okur.
+- Ağır 10 dakikalık `scada.parquet` dosyalarını kesinlikle belleğe almaz.
+- `major_downtimes.db` override kurallarını santral bazında uygular.
+"""
+from __future__ import annotations
+
+import os
+import re
+from typing import Dict, List, Tuple
+
+import pandas as pd
+import streamlit as st
+
+from config.data_paths import oku_event
+from config.plant_registry import list_plants
+
+
+KNOWN_CAPACITIES_MW: Dict[str, float] = {
+    "balabanli": 96.8,
+    "bandirma": 91.05,
+    "fuat": 33.9,
+    "harmanlik": 55.2,
+    "kartaldagi": 65.55,
+    "kiyikoy": 100.0,
+    "koru": 55.05,
+    "mut": 55.2,
+    "pelit": 82.6,
+    "saros": 148.5,
+}
+
+
+def _short_plant(pid: str) -> str:
+    s = re.sub(r"^\d+\s*-\s*", "", str(pid or "")).strip()
+    return re.sub(r"\s*(WPP|RES)$", "", s, flags=re.IGNORECASE).strip() or pid
+
+
+def list_fleet_wind_plants() -> List[str]:
+    root = os.path.join("data", "santraller")
+    if not os.path.isdir(root):
+        return []
+    out = []
+    for name in sorted(os.listdir(root)):
+        pdir = os.path.join(root, name)
+        if not os.path.isdir(pdir):
+            continue
+        nl = name.lower()
+        if nl in ("tümü", "tumu", "all") or "hpp" in nl or "hes" in nl:
+            continue
+        out.append(name)
+
+    def _k(x: str):
+        m = re.match(r"^(\d+)\s*-", x)
+        return (0, int(m.group(1)), x) if m else (1, 999, x)
+
+    return sorted(out, key=_k)
+
+
+def get_fleet_total_capacity_mw(plants: List[str]) -> float:
+    total = 0.0
+    reg = {p.get("id"): float(p.get("capacity_mw") or 0) for p in list_plants()}
+    for pid in plants:
+        cap = reg.get(pid, 0.0)
+        if cap <= 0:
+            pl = pid.lower().replace("ı", "i")
+            cap = next((v for k, v in KNOWN_CAPACITIES_MW.items() if k in pl), 50.0)
+        total += cap
+    return round(total, 2)
+
+
+@st.cache_data(ttl=120, show_spinner=False, max_entries=4)
+def load_fleet_daily_summary_cached(start_iso: str, end_iso: str) -> Tuple[pd.DataFrame, List[str], List[str]]:
+    """Tüm RES santrallerinin `daily_summary.parquet` verilerini birleştirir."""
+    plants = list_fleet_wind_plants()
+    s_ts = pd.Timestamp(start_iso)
+    e_ts = pd.Timestamp(end_iso)
+    frames: List[pd.DataFrame] = []
+    covered: List[str] = []
+    missing: List[str] = []
+
+    from loaders.event_processor import get_or_load_daily_summary
+    for pid in plants:
+        try:
+            df = get_or_load_daily_summary(pid)
+            if df is None or df.empty or "Date" not in df.columns:
+                missing.append(_short_plant(pid))
+                continue
+            df = df.copy()
+            df["Date"] = pd.to_datetime(df["Date"], errors="coerce")
+            sub = df[(df["Date"] >= s_ts) & (df["Date"] <= e_ts)].copy()
+            if sub.empty:
+                missing.append(_short_plant(pid))
+                continue
+            sp = _short_plant(pid)
+            sub["Plant"] = sp
+            sub["Turbine"] = sp + " - " + sub["Turbine"].astype(str)
+            frames.append(sub)
+            covered.append(pid)
+        except Exception:
+            missing.append(_short_plant(pid))
+
+    if not frames:
+        return pd.DataFrame(), covered, missing
+    return pd.concat(frames, ignore_index=True), covered, missing
+
+
+@st.cache_data(ttl=120, show_spinner=False, max_entries=4)
+def load_fleet_events_cached(start_iso: str, end_iso: str, use_density: bool = True) -> Tuple[pd.DataFrame, List[str], List[str]]:
+    """Tüm RES santrallerinin `event.parquet` verilerini (majör duruş override dahil) birleştirir."""
+    from services.plant_data_service import apply_density_mode
+    from services.major_downtime_service import apply_major_downtime_overrides
+
+    plants = list_fleet_wind_plants()
+    s_ts = pd.Timestamp(start_iso)
+    e_ts = pd.Timestamp(end_iso) + pd.Timedelta(days=1) - pd.Timedelta(seconds=1)
+    frames: List[pd.DataFrame] = []
+    covered: List[str] = []
+    missing: List[str] = []
+
+    for pid in plants:
+        fp = str(oku_event(pid))
+        if not os.path.exists(fp):
+            missing.append(_short_plant(pid))
+            continue
+        try:
+            df = pd.read_parquet(fp)
+            if df.empty:
+                missing.append(_short_plant(pid))
+                continue
+            df = apply_density_mode(df, use_density=use_density)
+            try:
+                df = apply_major_downtime_overrides(df, pid)
+            except Exception:
+                pass
+            t_from = pd.to_datetime(df.get("Time from"), errors="coerce")
+            t_to = pd.to_datetime(df.get("Time to"), errors="coerce")
+            sub = df[(t_to >= s_ts) & (t_from <= e_ts)].copy()
+            if sub.empty:
+                missing.append(_short_plant(pid))
+                continue
+            sub["Time from"] = pd.to_datetime(sub["Time from"], errors="coerce").clip(lower=s_ts)
+            sub["Time to"] = pd.to_datetime(sub["Time to"], errors="coerce").clip(upper=e_ts)
+            sub["Duration (Min)"] = ((sub["Time to"] - sub["Time from"]).dt.total_seconds().clip(lower=0.0) / 60.0).astype("float32")
+            sub = sub[sub["Duration (Min)"] > 0].copy()
+            if sub.empty:
+                missing.append(_short_plant(pid))
+                continue
+            sp = _short_plant(pid)
+            sub["Plant"] = sp
+            sub["Turbine"] = sp + " - " + sub["Turbine"].astype(str)
+            frames.append(sub)
+            covered.append(pid)
+        except Exception:
+            missing.append(_short_plant(pid))
+
+    if not frames:
+        return pd.DataFrame(), covered, missing
+    return pd.concat(frames, ignore_index=True), covered, missing

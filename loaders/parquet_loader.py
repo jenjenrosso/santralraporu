@@ -1,0 +1,193 @@
+import os
+import threading
+import time
+from collections import OrderedDict
+
+import pyarrow.parquet as pq
+import pandas as pd
+
+from infrastructure.memory import optimize_dtypes
+
+_DATE_BOUNDS_CACHE: "OrderedDict[tuple, tuple]" = OrderedDict()
+_DATE_BOUNDS_MAX = 128
+
+
+def get_parquet_date_bounds(path: str):
+    """Parquet dosyasının tamamını RAM'e açmadan sadece zaman sütununu okuyarak min ve max tarihi döndürür."""
+    if not os.path.exists(path):
+        return None, None
+    try:
+        mtime_ns = os.stat(path).st_mtime_ns
+    except OSError:
+        return None, None
+
+    cache_key = (path, mtime_ns)
+    with _PQ_LOCK:
+        cached = _DATE_BOUNDS_CACHE.get(cache_key)
+        if cached is not None:
+            _DATE_BOUNDS_CACHE.move_to_end(cache_key)
+            return cached
+
+    try:
+        import pyarrow.parquet as pq
+        meta = pq.read_metadata(path)
+        time_col = None
+        for name in meta.schema.names:
+            l = name.lower()
+            if 'pctimestamp' in l or 'timestamp' in l or l == 'time' or 'tarih' in l:
+                time_col = name
+                break
+        if not time_col:
+            time_col = meta.schema.names[0]
+            
+        t = pq.read_table(path, columns=[time_col])
+        s = t[time_col].to_pandas()
+        bounds = (s.min().date(), s.max().date())
+        with _PQ_LOCK:
+            _DATE_BOUNDS_CACHE[cache_key] = bounds
+            _DATE_BOUNDS_CACHE.move_to_end(cache_key)
+            while len(_DATE_BOUNDS_CACHE) > _DATE_BOUNDS_MAX:
+                _DATE_BOUNDS_CACHE.popitem(last=False)
+        return bounds
+    except Exception:
+        return None, None
+
+def load_parquet_cached(path: str, start_date=None, end_date=None, columns=None, copy: bool = True) -> pd.DataFrame:
+    """Önbellekli parquet okuma: anahtar = yol + dosya-mtime + filtreler.
+
+    Faz 3: dosya değişince mtime anahtarı ıskalar (bayat okuma yok);
+    varsayılan olarak `.copy()` ile izole edilir (çağıran mutasyonu
+    önbelleği kirletemez). Salt-okunur hızlı yol için `copy=False` verilebilir.
+    """
+    try:
+        mtime_ns = os.stat(path).st_mtime_ns
+    except OSError:
+        return pd.DataFrame()
+    cols = tuple(columns) if columns is not None else None
+    df = _cached_parquet_read(
+        path,
+        mtime_ns,
+        "" if start_date is None else str(start_date),
+        "" if end_date is None else str(end_date),
+        cols,
+    )
+    return df.copy() if copy else df
+
+
+# İki kademeli el önbelleği: büyük SCADA çerçeveleri (1 yuva) ile küçük/orta
+# dosyalar (event, daily_summary vb., <50 MB, 8 yuva) birbirini ezmez.
+_PQ_SMALL_CACHE: "OrderedDict[tuple, tuple]" = OrderedDict()
+_PQ_LARGE_CACHE: "OrderedDict[tuple, tuple]" = OrderedDict()
+_PQ_LOCK = threading.Lock()
+_PQ_TTL_SEC = 3600
+_PQ_SMALL_MAX_ENTRIES = 8
+_PQ_LARGE_MAX_ENTRIES = 1
+_PQ_LARGE_THRESHOLD_BYTES = 50 * 1024 * 1024
+
+
+def _df_mem_bytes(df: pd.DataFrame) -> int:
+    try:
+        return int(df.memory_usage(index=True, deep=False).sum())
+    except Exception:
+        return 0
+
+
+def _cached_parquet_read(path: str, mtime_ns: int, start_iso: str, end_iso: str, columns) -> pd.DataFrame:
+    # Önbellek daraltılmış RAM diyetiyle tutulur (float64->float32):
+    # her kayıt ~yarı yer kaplar; kategori dönüşümü kapalı (sıralama/
+    # groupby düzenini bozmaması için). Ölçülen: Bandırma SCADA ~1655->~830 MB.
+    key = (path, mtime_ns, start_iso, end_iso, columns)
+    now = time.monotonic()
+    with _PQ_LOCK:
+        for cache in (_PQ_LARGE_CACHE, _PQ_SMALL_CACHE):
+            hit = cache.get(key)
+            if hit is not None:
+                ts, df = hit
+                if now - ts < _PQ_TTL_SEC:
+                    cache.move_to_end(key)
+                    return df
+                cache.pop(key, None)
+    df = optimize_dtypes(
+        _load_parquet_uncached(
+            path,
+            start_date=start_iso or None,
+            end_date=end_iso or None,
+            columns=list(columns) if columns is not None else None,
+        ),
+        convert_categories=False,
+        inplace=True,
+    )
+    is_large = _df_mem_bytes(df) >= _PQ_LARGE_THRESHOLD_BYTES
+    with _PQ_LOCK:
+        if is_large:
+            _PQ_LARGE_CACHE[key] = (now, df)
+            _PQ_LARGE_CACHE.move_to_end(key)
+            while len(_PQ_LARGE_CACHE) > _PQ_LARGE_MAX_ENTRIES:
+                _PQ_LARGE_CACHE.popitem(last=False)
+        else:
+            _PQ_SMALL_CACHE[key] = (now, df)
+            _PQ_SMALL_CACHE.move_to_end(key)
+            while len(_PQ_SMALL_CACHE) > _PQ_SMALL_MAX_ENTRIES:
+                _PQ_SMALL_CACHE.popitem(last=False)
+    return df
+
+
+def _clear_pq_cache() -> None:
+    with _PQ_LOCK:
+        _PQ_SMALL_CACHE.clear()
+        _PQ_LARGE_CACHE.clear()
+
+
+_cached_parquet_read.clear = _clear_pq_cache  # type: ignore[attr-defined]
+load_parquet_cached.clear = _clear_pq_cache  # type: ignore[attr-defined]
+
+
+def _load_parquet_uncached(path: str, start_date=None, end_date=None, columns=None) -> pd.DataFrame:
+    """Reads Parquet file using DuckDB for Hive-partitioned raw SCADA files, or PyArrow for legacy/imputed files."""
+    if not os.path.exists(path):
+        return pd.DataFrame()
+
+    from infrastructure.memory import DEAD_SCADA_COLS
+
+    try:
+        import pyarrow.parquet as pq
+        meta = pq.read_metadata(path)
+        schema_names = meta.schema.names
+        time_col = None
+        for name in schema_names:
+            l = name.lower()
+            if 'pctimestamp' in l or 'timestamp' in l or l == 'time' or 'tarih' in l:
+                time_col = name
+                break
+        if not time_col:
+            time_col = schema_names[0]
+
+        eff_columns = list(columns) if columns is not None else [c for c in schema_names if c not in DEAD_SCADA_COLS]
+
+        filters = []
+        if start_date:
+            start_ts = pd.to_datetime(start_date)
+            filters.append((time_col, '>=', start_ts))
+        if end_date:
+            end_ts = pd.to_datetime(end_date) + pd.Timedelta(days=1) - pd.Timedelta(nanoseconds=1)
+            filters.append((time_col, '<=', end_ts))
+
+        return pd.read_parquet(path, columns=eff_columns, filters=filters if filters else None)
+    except Exception:
+        # Fallback
+        eff_columns = list(columns) if columns is not None else None
+        df = pd.read_parquet(path, columns=eff_columns)
+        if start_date or end_date:
+            tc = None
+            for c in df.columns:
+                if pd.api.types.is_datetime64_any_dtype(df[c]):
+                    tc = c
+                    break
+            if tc:
+                if start_date:
+                    df = df[df[tc].dt.date >= pd.to_datetime(start_date).date()]
+                if end_date:
+                    df = df[df[tc].dt.date <= pd.to_datetime(end_date).date()]
+        return df
+
+

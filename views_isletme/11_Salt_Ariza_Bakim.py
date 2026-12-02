@@ -1,0 +1,290 @@
+"""
+İşletme Modülü — Şalt Arıza Bakım ve Duruş Listesi (154 kV / 30 kV & ENH)
+Borusan EnBW Enerji — Santral İşletme & Operasyon Platformu
+
+Yeni kayıt girişleri Operasyon Süreçleri -> İşlem Kaydı ekranından tek noktadan
+yapılır ve bu tabloya otomatik senkronize edilir.
+"""
+from __future__ import annotations
+
+import datetime
+import pandas as pd
+import streamlit as st
+
+from repositories.substation_outage_repo import (
+    PLANNED_TYPES,
+    SUBSTATION_CATEGORIES,
+    VOLTAGE_LEVELS,
+    delete_substation_outage,
+    get_substation_outage,
+    list_substation_outages,
+    upsert_substation_outage,
+)
+from theme import inject_corporate_css, render_metric_card
+from views.components.substation_outage_charts import enrich_substation_df, render_substation_analytics
+
+
+def _format_duration(hours: float) -> str:
+    total_min = int(round(max(0.0, float(hours)) * 60.0))
+    d, rem_m = divmod(total_min, 1440)
+    h, m = divmod(rem_m, 60)
+    if d > 0:
+        return f"{d}g {h:02d}:{m:02d}"
+    return f"{h:02d}:{m:02d} sa"
+
+
+def render() -> None:
+    inject_corporate_css()
+    st.markdown(
+        """
+        <div style="background: linear-gradient(135deg, #0F2D59 0%, #0369a1 100%);
+                    padding: 20px 24px; border-radius: 12px; border-left: 5px solid #F47B20;
+                    margin-bottom: 18px; box-shadow: 0 4px 16px rgba(15,45,89,0.14);">
+            <div style="display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 10px;">
+                <div>
+                    <h2 style="color: #ffffff; margin: 0; font-size: 22px; font-weight: 800;">
+                        ⚡ Şalt Arıza, Bakım ve Duruş Listesi (154 kV / 30 kV & ENH)
+                    </h2>
+                    <p style="color: #e0f2fe; margin: 4px 0 0 0; font-size: 13.5px;">
+                        Şalt sahaları, 154 kV / 30 kV ENH açmaları, TEİAŞ şebeke kesintileri ve planlı şalt bakım arşivi
+                    </p>
+                </div>
+                <span style="background: rgba(255,255,255,0.16); color: #ffffff; border: 1px solid rgba(255,255,255,0.35);
+                             padding: 5px 14px; border-radius: 20px; font-size: 12px; font-weight: 700;">
+                    🔗 Yeni Girişler: İşlem Kaydı Senkronlu
+                </span>
+            </div>
+        </div>
+        """,
+        unsafe_allow_html=True,
+    )
+
+    df_raw = list_substation_outages(plant_id=None)
+    now_dt = datetime.datetime.now()
+    df_enr = enrich_substation_df(df_raw, now_dt=now_dt)
+
+    # Üst 5 KPI Kartı
+    n_total = len(df_enr)
+    n_unplanned = int((df_enr["planned_type"] == "Plansız Arıza / Açma").sum()) if not df_enr.empty else 0
+    n_planned = int((df_enr["planned_type"] == "Planlı Bakım / Çalışma").sum()) if not df_enr.empty else 0
+    n_active = int((df_enr["is_ongoing"] == 1).sum()) if not df_enr.empty else 0
+    tot_hours = float(df_enr["eff_hours"].sum()) if not df_enr.empty else 0.0
+    avg_hours = (tot_hours / n_total) if n_total > 0 else 0.0
+
+    k1, k2, k3, k4, k5 = st.columns(5)
+    with k1:
+        render_metric_card("Toplam Şalt Kesintisi", f"{n_total}", f"{n_active} aktif" if n_active else "kayıt", "blue")
+    with k2:
+        render_metric_card("🔴 Plansız Arıza / Açma", f"{n_unplanned}", "adet", "red" if n_unplanned > 0 else "green")
+    with k3:
+        render_metric_card("🛠️ Planlı Bakım", f"{n_planned}", "adet", "purple")
+    with k4:
+        render_metric_card("⏱️ Toplam Kesinti Süresi", f"{tot_hours:,.1f}", "saat", "orange")
+    with k5:
+        render_metric_card("📊 Ort. Kesinti (MTTR)", f"{avg_hours:,.1f}", "saat / olay", "green")
+
+    st.markdown("<div style='margin-bottom: 10px;'></div>", unsafe_allow_html=True)
+
+    tab_main, tab_edit = st.tabs([
+        "📊 Şalt Analitik & Kesinti Listesi",
+        "✏️ Kayıt Düzenle / Kapat",
+    ])
+
+    with tab_main:
+        if df_enr.empty:
+            st.info("Henüz şalt arıza/bakım kaydı bulunmuyor. **📝 İşlem Kaydı** menüsünden yeni şalt kaydı başlatabilirsiniz.")
+        else:
+            # Filtre Şeridi
+            plants_avail = sorted(df_enr["plant_id"].dropna().unique().tolist())
+            cats_avail = sorted(df_enr["event_category"].dropna().unique().tolist())
+            years_avail = sorted([int(y) for y in df_enr["year"].dropna().unique().tolist() if int(y) > 0], reverse=True)
+
+            f1, f2, f3 = st.columns([1.2, 1.3, 1.1])
+            with f1:
+                sel_plants = st.multiselect("🏭 Santral:", plants_avail, default=[], placeholder="Tüm Santraller", key="sub_flt_plant")
+            with f2:
+                sel_cats = st.multiselect("🏷️ Kategori:", cats_avail, default=[], placeholder="Tüm Kategoriler", key="sub_flt_cat")
+            with f3:
+                sel_years = st.multiselect("📅 Yıl:", years_avail, default=[], placeholder="Tüm Yıllar", key="sub_flt_year")
+
+            f4, f5, f6 = st.columns([1.1, 1.0, 1.5])
+            with f4:
+                sel_planned = st.selectbox("⚡ Tip:", ["Tümü"] + PLANNED_TYPES, index=0, key="sub_flt_planned")
+            with f5:
+                sel_volt = st.selectbox("🔌 Gerilim:", ["Tümü"] + VOLTAGE_LEVELS, index=0, key="sub_flt_volt")
+            with f6:
+                search_txt = st.text_input("🔎 Açıklamada Ara:", placeholder="Örn: mesafe, akçalar, fider, akım trafosu...", key="sub_flt_search")
+
+            df_view = df_enr
+            if sel_plants:
+                df_view = df_view[df_view["plant_id"].isin(sel_plants)]
+            if sel_cats:
+                df_view = df_view[df_view["event_category"].isin(sel_cats)]
+            if sel_years:
+                df_view = df_view[df_view["year"].isin(sel_years)]
+            if sel_planned != "Tümü":
+                df_view = df_view[df_view["planned_type"] == sel_planned]
+            if sel_volt != "Tümü":
+                df_view = df_view[df_view["voltage_level"] == sel_volt]
+            if search_txt.strip():
+                q = search_txt.strip().lower()
+                df_view = df_view[
+                    df_view["description"].fillna("").astype(str).str.lower().str.contains(q, regex=False)
+                    | df_view["action_taken"].fillna("").astype(str).str.lower().str.contains(q, regex=False)
+                ]
+
+            if len(df_view) != len(df_enr):
+                st.caption(
+                    f"🔎 **Filtreli Özet:** **{len(df_view)}** kayıt · "
+                    f"⏱️ Toplam: **{df_view['eff_hours'].sum():,.1f} saat** · "
+                    f"🔴 Plansız: **{(df_view['planned_type'] == 'Plansız Arıza / Açma').sum()}** · "
+                    f"🛠️ Planlı: **{(df_view['planned_type'] == 'Planlı Bakım / Çalışma').sum()}**"
+                )
+
+            # 2×2 Analitik Grafikler
+            render_substation_analytics(df_view)
+
+            # Kayıt Tablosu + Detay Kartı
+            if df_view.empty:
+                st.warning("Seçilen filtrelerde şalt kesinti kaydı bulunamadı.")
+            else:
+                disp_rows = []
+                for _, r in df_view.iterrows():
+                    is_open = int(r.get("is_ongoing") or 0) == 1
+                    is_unpl = str(r.get("planned_type", "")).startswith("Plansız")
+                    disp_rows.append(
+                        {
+                            "ID": int(r["id"]),
+                            "Santral": r["plant_id"],
+                            "Gerilim": r["voltage_level"],
+                            "Tip": "🔴 Plansız Arıza" if is_unpl else "🛠️ Planlı Bakım",
+                            "Kategori": r["event_category"],
+                            "Enerji Kesme": r["start_dt"].strftime("%d.%m.%Y %H:%M") if pd.notna(r["start_dt"]) else str(r["start_ts"]),
+                            "Enerji Alma": "🔴 Kesinti Sürüyor" if is_open else (r["eff_end_dt"].strftime("%d.%m.%Y %H:%M") if pd.notna(r["eff_end_dt"]) else "—"),
+                            "Süre": _format_duration(r["eff_hours"]),
+                            "Süre (sa)": round(float(r["eff_hours"]), 2),
+                            "Kesinti Açıklaması": r["description"],
+                            "Kaynak": r["source"],
+                        }
+                    )
+                df_disp = pd.DataFrame(disp_rows)
+                st.dataframe(df_disp, width="stretch", hide_index=True, height=430)
+
+                c_dl1, c_dl2, c_dl3 = st.columns([2.4, 1.4, 1.2])
+                with c_dl1:
+                    sel_action_id = st.selectbox(
+                        "İşlem Yapılacak Kayıt:",
+                        options=[r["ID"] for r in disp_rows],
+                        format_func=lambda rid: next(
+                            f"#{r['ID']} · {r['Enerji Kesme']} · {r['Kategori']} — {str(r['Kesinti Açıklaması'])[:55]}"
+                            for r in disp_rows if r["ID"] == rid
+                        ),
+                        key="sub_quick_id",
+                        label_visibility="collapsed",
+                    )
+                with c_dl2:
+                    if st.button("✏️ Düzenleme Sekmesine Yükle", width="stretch", key="sub_btn_load_edit"):
+                        st.session_state["sub_edit_record_id"] = int(sel_action_id)
+                        st.info(f"Kayıt **#{sel_action_id}** yüklendi; üstten **✏️ Kayıt Düzenle / Kapat** sekmesine geçebilirsiniz.")
+                with c_dl3:
+                    csv_bytes = df_disp.to_csv(index=False).encode("utf-8-sig")
+                    st.download_button(
+                        "📥 CSV İndir",
+                        data=csv_bytes,
+                        file_name=f"Salt_Ariza_Bakim_{datetime.date.today().strftime('%Y%m%d')}.csv",
+                        mime="text/csv",
+                        width="stretch",
+                        key="sub_btn_csv",
+                    )
+
+    with tab_edit:
+        st.info(
+            "📌 **Yeni Şalt Arıza / Bakım Girişleri:** Yeni kesinti ve bakım kayıtları tek merkezden **⚙️ Operasyon Süreçleri → 📝 İşlem Kaydı** "
+            "ekranından girilir (otomatik Teams bildirimi + bu tabloya senkronizasyon). Bu sekmeden mevcut kayıtları düzenleyebilir veya kapatabilirsiniz."
+        )
+        if df_raw.empty:
+            st.caption("Düzenlenecek kayıt bulunmuyor.")
+        else:
+            all_ids = df_raw["id"].astype(int).tolist()
+            def_eid = st.session_state.get("sub_edit_record_id")
+            if def_eid not in all_ids:
+                def_eid = all_ids[0]
+            sel_eid = st.selectbox(
+                "Düzenlenecek Kayıt ID:",
+                options=all_ids,
+                index=all_ids.index(def_eid),
+                format_func=lambda rid: next(
+                    f"#{int(r['id'])} · {r['plant_id']} · {str(r['start_ts'])[:16]} — {str(r['description'])[:60]}"
+                    for _, r in df_raw.iterrows() if int(r["id"]) == rid
+                ),
+                key="sub_edit_sel",
+            )
+            rec = get_substation_outage(int(sel_eid))
+            if rec:
+                e1, e2, e3 = st.columns(3)
+                with e1:
+                    new_volt = st.selectbox(
+                        "Gerilim Seviyesi:",
+                        VOLTAGE_LEVELS,
+                        index=VOLTAGE_LEVELS.index(rec["voltage_level"]) if rec["voltage_level"] in VOLTAGE_LEVELS else 0,
+                        key=f"sub_e_volt_{sel_eid}",
+                    )
+                with e2:
+                    new_cat = st.selectbox(
+                        "Kesinti Kategorisi:",
+                        SUBSTATION_CATEGORIES,
+                        index=SUBSTATION_CATEGORIES.index(rec["event_category"]) if rec["event_category"] in SUBSTATION_CATEGORIES else 0,
+                        key=f"sub_e_cat_{sel_eid}",
+                    )
+                with e3:
+                    new_pl = st.selectbox(
+                        "Planlı / Plansız:",
+                        PLANNED_TYPES,
+                        index=PLANNED_TYPES.index(rec["planned_type"]) if rec["planned_type"] in PLANNED_TYPES else 0,
+                        key=f"sub_e_pl_{sel_eid}",
+                    )
+
+                s_dt_e = pd.to_datetime(rec["start_ts"], errors="coerce")
+                e_dt_e = pd.to_datetime(rec["end_ts"], errors="coerce") if rec.get("end_ts") else pd.Timestamp(now_dt)
+                d1, d2 = st.columns(2)
+                with d1:
+                    ns_date = st.date_input("Enerji Kesme Tarihi:", value=s_dt_e.date() if pd.notna(s_dt_e) else now_dt.date(), format="DD.MM.YYYY", key=f"sub_e_sd_{sel_eid}")
+                    ns_time = st.time_input("Enerji Kesme Saati:", value=s_dt_e.time().replace(second=0, microsecond=0) if pd.notna(s_dt_e) else now_dt.time().replace(second=0, microsecond=0), key=f"sub_e_st_{sel_eid}")
+                with d2:
+                    n_ongoing = st.checkbox("🔴 Kesinti Halen Sürüyor", value=bool(int(rec.get("is_ongoing") or 0)), key=f"sub_e_ong_{sel_eid}")
+                    ne_date = st.date_input("Enerji Alma Tarihi:", value=e_dt_e.date() if pd.notna(e_dt_e) else now_dt.date(), format="DD.MM.YYYY", disabled=n_ongoing, key=f"sub_e_ed_{sel_eid}")
+                    ne_time = st.time_input("Enerji Alma Saati:", value=e_dt_e.time().replace(second=0, microsecond=0) if pd.notna(e_dt_e) else now_dt.time().replace(second=0, microsecond=0), disabled=n_ongoing, key=f"sub_e_et_{sel_eid}")
+
+                new_desc = st.text_input("Kesinti Açıklaması:", value=rec.get("description", ""), key=f"sub_e_desc_{sel_eid}")
+                new_act = st.text_area("Alınan Aksiyon / Not:", value=rec.get("action_taken", ""), height=80, key=f"sub_e_act_{sel_eid}")
+
+                b1, b2 = st.columns([2, 1])
+                with b1:
+                    if st.button("💾 Değişiklikleri Kaydet", type="primary", width="stretch", key=f"sub_e_save_{sel_eid}"):
+                        s_comb = datetime.datetime.combine(ns_date, ns_time)
+                        e_comb = datetime.datetime.combine(ne_date, ne_time)
+                        if not n_ongoing and e_comb < s_comb:
+                            st.error("Enerji alma zamanı enerji kesme zamanından önce olamaz.")
+                        else:
+                            rec["voltage_level"] = new_volt
+                            rec["event_category"] = new_cat
+                            rec["planned_type"] = new_pl
+                            rec["start_ts"] = s_comb.strftime("%Y-%m-%d %H:%M:%S")
+                            rec["end_ts"] = None if n_ongoing else e_comb.strftime("%Y-%m-%d %H:%M:%S")
+                            rec["is_ongoing"] = n_ongoing
+                            rec["status"] = "Aktif" if n_ongoing else "Tamamlandı"
+                            rec["description"] = new_desc.strip()
+                            rec["action_taken"] = new_act.strip()
+                            upsert_substation_outage(rec)
+                            st.success(f"✅ Şalt kaydı #{sel_eid} güncellendi.")
+                            st.rerun()
+                with b2:
+                    if st.button("🗑️ Kaydı Sil", width="stretch", key=f"sub_e_del_{sel_eid}"):
+                        if delete_substation_outage(int(sel_eid)):
+                            st.session_state.pop("sub_edit_record_id", None)
+                            st.success(f"Kayıt #{sel_eid} silindi.")
+                            st.rerun()
+
+
+if __name__ == "__main__":
+    render()

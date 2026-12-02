@@ -1,0 +1,108 @@
+# Byte-compiled / optimized / DLL files
+__pycache__/
+*.py[cod]
+*$py.class
+
+# C extensions
+*.so
+
+# Distribution / packaging
+.Python
+build/
+develop-eggs/
+dist/
+downloads/
+eggs/
+.eggs/
+lib/
+lib64/
+parts/
+sdist/
+var/
+wheels/
+share/python-wheels/
+*.egg-info/
+.installed.cfg
+*.egg
+MANIFEST
+
+# Virtual environments
+.env
+.venv
+env/
+venv/
+ENV/
+env.bak/
+venv.bak/
+
+# Testing & Coverage
+.pytest_cache/
+.coverage
+.coverage.*
+htmlcov/
+nosetests.xml
+coverage.xml
+*.cover
+*.py,cover
+
+# Memory Crash Dumps & Scratch heavy files
+*.dmp
+scratch/__pycache__/
+scratch/*.dmp
+scratch/*.log
+scratch/*.pdf
+scratch/*.parquet
+scratch/temp_*
+
+# OS & Office lock files
+.DS_Store
+Thumbs.db
+ehthumbs.db
+desktop.ini
+~$*.xlsx
+~$*.xls
+~$*.docx
+
+# Local large data & backup archives (data/ butunuyle runtime: kurulum_kiti ile uretilir)
+data/
+archive/
+scratch/
+assets/oem/
+pelit_erken_uyari/
+*.db
+*.db-wal
+*.db-shm
+
+# Local runtime state: user store, secrets, pid/log artifacts (Faz 1 kilidi)
+data/users.json
+data/users.db
+data/teams_config.json
+data/*.db
+data/*.db-wal
+data/*.db-shm
+data/*.pid
+data/*.log
+data/coverage.json
+.coverage
+
+# Local runtime logs
+logs/
+*.log
+
+# Local user configs / secrets
+.env*
+!*.example
+
+# BAX tarayici oturum dosyalari (gizli bilgi icerir)
+bax_session.txt
+bax_*.txt
+bax_discovery/
+
+# Buyuk veri ve yedekler: hicbir kosulda git'e eklenmesin
+# (data/ yukarida kapali; bunlar ek guvence)
+*.parquet
+*.parquet.*
+backups/
+*.bak
+*.bak_*
+*.db.bak*

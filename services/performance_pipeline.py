@@ -1,0 +1,284 @@
+# -*- coding: utf-8 -*-
+"""
+Merkezi Performans ve Güç Eğrisi Hesaplama Hattı (Single Source of Truth)
+Borusan EnBW Enerji — Rüzgar Santrali İşletme ve Analiz Platformu
+
+Bu modül; Performans & Güç Eğrisi, Karşılaştırmalı Filo Analizi (Small Multiples)
+ve Otomatik Raporlama ekranlarının tamamında:
+1. YAT / Curtailment talimat temizliğini,
+2. IEC 61400-12-1 / 61400-26 Saf Normal Çalışma (Pure Normal) filtrelemesini,
+3. IEC Hava Yoğunluğu düzeltmesi bayrağını (use_density),
+4. Kırpılmış sapma (%), İşaretli net sapma (%), Knee bölgesi sapması (%) ve
+   model şampiyonu hesaplamalarını
+tek bir standart fonksiyon üzerinden yürüterek ekranlar arası %100 sayısal
+tutarlılık (Golden Parity) sağlar.
+"""
+
+from dataclasses import dataclass, field
+from typing import Dict, List, Optional, Set, Tuple
+import pandas as pd
+
+from data_processor import (
+    calculate_plant_deviations_and_champions,
+    calculate_net_deviations,
+    filter_curtailment_scada,
+    load_curtailment_intervals,
+)
+
+
+DEFAULT_USE_DENSITY: bool = True
+DEFAULT_USE_CURTAILMENT: bool = True
+DEFAULT_USE_PURE_NORMAL: bool = True
+DEFAULT_MIN_RUN_SECONDS: float = 595.0
+
+
+@dataclass
+class FleetPerformanceSnapshot:
+    """Tüm analiz sayfalarına ve raporlara dönen tek standart veri ve metrik paketi."""
+    plant_name: str
+    df_clean: pd.DataFrame
+    df_before_pure_normal: pd.DataFrame
+    turbines: List[str]
+    wind_col: str
+    power_col: str
+    temp_col: Optional[str]
+    use_density: bool
+    use_curtailment: bool
+    use_pure_normal: bool
+    turb_dev_map: Dict[str, float] = field(default_factory=dict)
+    turb_net_map: Dict[str, float] = field(default_factory=dict)
+    turb_knee_dev_map: Dict[str, float] = field(default_factory=dict)
+    model_champions: Dict[str, str] = field(default_factory=dict)
+    model_turb_map: Dict[str, List[str]] = field(default_factory=dict)
+    all_champions: Set[str] = field(default_factory=set)
+    curtailment_intervals_count: int = 0
+    removed_curtailment_rows: int = 0
+    removed_abnormal_rows: int = 0
+
+
+def _get_streamlit_session_state():
+    """Streamlit runtime varsa st.session_state döner, aksi halde None."""
+    try:
+        import streamlit as st
+        return st.session_state
+    except Exception:
+        return None
+
+
+def resolve_session_flags(session_state: Optional[dict] = None) -> Tuple[bool, bool, bool]:
+    """
+    Streamlit session_state (veya verilen sözlük) üzerinden standart analiz
+    bayraklarını tek bir varsayılan politikasıyla okur.
+    Returns: (use_density, use_curtailment, use_pure_normal)
+    """
+    if session_state is None:
+        session_state = _get_streamlit_session_state() or {}
+
+    use_density = bool(session_state.get('use_air_density_correction', DEFAULT_USE_DENSITY))
+    use_curtailment = bool(session_state.get('use_curtailment_filter', DEFAULT_USE_CURTAILMENT))
+    use_pure_normal = bool(session_state.get('filter_pure_normal_operation', DEFAULT_USE_PURE_NORMAL))
+    return use_density, use_curtailment, use_pure_normal
+
+
+def apply_pure_normal_filter(
+    df: pd.DataFrame,
+    enabled: bool = True,
+    min_run_seconds: float = DEFAULT_MIN_RUN_SECONDS
+) -> Tuple[pd.DataFrame, int]:
+    """
+    IEC 61400-12-1 / IEC 61400-26 Saf Normal Çalışma Filtresi.
+    Arızalı, duruşlu veya kısıntılı dilimleri eleyerek (df_clean, elenen_satir_sayisi) döner.
+    """
+    if not enabled or df is None or df.empty:
+        return df, 0
+
+    n_before = len(df)
+    if 'Is_Pure_Normal' in df.columns:
+        df_pure = df[df['Is_Pure_Normal'] == True]
+        if not df_pure.empty:
+            return df_pure.copy(), int(n_before - len(df_pure))
+        return df, 0
+
+    run_col = next(
+        (c for c in df.columns if any(k in str(c).lower() for k in ['run avg', 'run_hours', 'hourcounters average run'])),
+        None
+    )
+    alarm_col = next(
+        (c for c in df.columns if any(k in str(c).lower() for k in ['alarmactive', 'alarm_hours', 'hourcounters average alarmactive'])),
+        None
+    )
+    limit_col = next(
+        (c for c in df.columns if any(k in str(c).lower() for k in ['activepowerlimit', 'active power limit', 'power limit', 'power_limit'])),
+        None
+    )
+    poss_col = next(
+        (c for c in df.columns if any(k in str(c).lower() for k in ['possiblepower', 'possible_power', 'possible power', 'oem_poss'])),
+        None
+    )
+
+    mask = pd.Series(True, index=df.index)
+    if run_col:
+        run_num = pd.to_numeric(df[run_col], errors='coerce')
+        mask &= (run_num >= min_run_seconds) | run_num.isna()
+    if alarm_col:
+        alm_num = pd.to_numeric(df[alarm_col], errors='coerce')
+        mask &= (alm_num == 0.0) | alm_num.isna()
+    if limit_col:
+        lim_num = pd.to_numeric(df[limit_col], errors='coerce')
+        if poss_col:
+            poss_num = pd.to_numeric(df[poss_col], errors='coerce')
+            mask &= (lim_num >= poss_num - 20.0) | lim_num.isna()
+        else:
+            max_lim = lim_num.max()
+            mask &= (lim_num >= max_lim - 50.0) | lim_num.isna()
+
+    df_pure = df[mask]
+    if not df_pure.empty:
+        return df_pure.copy(), int(n_before - len(df_pure))
+    return df, 0
+
+
+def build_fleet_performance_snapshot(
+    df_scada_period: pd.DataFrame,
+    active_plant: str,
+    turbines: List[str],
+    wind_col: str,
+    power_col: str,
+    temp_col: Optional[str] = None,
+    time_col: Optional[str] = None,
+    pc_mapping: Optional[Dict[str, str]] = None,
+    pc_curves: Optional[Dict[str, pd.DataFrame]] = None,
+    plant_meta: Optional[Dict[str, dict]] = None,
+    use_density: Optional[bool] = None,
+    use_curtailment: Optional[bool] = None,
+    use_pure_normal: Optional[bool] = None,
+) -> FleetPerformanceSnapshot:
+    """
+    Verilen dönem SCADA verisi üzerinde tek merkezli filtreleme ve sapma
+    hesaplamalarını çalıştırarak FleetPerformanceSnapshot döner.
+    """
+    s_dens, s_curt, s_pure = resolve_session_flags()
+    if use_density is None:
+        use_density = s_dens
+    if use_curtailment is None:
+        use_curtailment = s_curt
+    if use_pure_normal is None:
+        use_pure_normal = s_pure
+
+    pc_mapping = pc_mapping or {}
+    pc_curves = pc_curves or {}
+    plant_meta = plant_meta or {}
+
+    if df_scada_period is None or df_scada_period.empty:
+        return FleetPerformanceSnapshot(
+            plant_name=active_plant,
+            df_clean=pd.DataFrame() if df_scada_period is None else df_scada_period,
+            df_before_pure_normal=pd.DataFrame() if df_scada_period is None else df_scada_period,
+            turbines=list(turbines or []),
+            wind_col=wind_col,
+            power_col=power_col,
+            temp_col=temp_col,
+            use_density=bool(use_density),
+            use_curtailment=bool(use_curtailment),
+            use_pure_normal=bool(use_pure_normal),
+        )
+
+    df_work = df_scada_period
+    if time_col is None:
+        time_col = next((c for c in df_work.columns if pd.api.types.is_datetime64_any_dtype(df_work[c])), None)
+
+    # Tek-slot session_state onbellegi: ayni santral/tarih/bayrak kombinasyonunda
+    # sekme ve sayfa gecislerinde (Performans <-> Filo Izgara) yeniden hesaplamayi onler, RAM biriktirmez.
+    _cache_key = None
+    try:
+        _t_min = df_work[time_col].iloc[0] if (time_col and not df_work.empty) else None
+        _t_max = df_work[time_col].iloc[-1] if (time_col and not df_work.empty) else None
+        _cache_key = (
+            str(active_plant),
+            int(len(df_work)),
+            str(_t_min),
+            str(_t_max),
+            str(wind_col),
+            str(power_col),
+            str(temp_col),
+            bool(use_density),
+            bool(use_curtailment),
+            bool(use_pure_normal),
+            tuple(turbines or ()),
+        )
+        _ss = _get_streamlit_session_state()
+        _cached = _ss.get("_perf_snapshot_cache") if _ss is not None else None
+        if _cached is not None and _cached[0] == _cache_key:
+            return _cached[1]
+    except Exception:
+        _cache_key = None
+
+    curtailment_intervals_count = 0
+    removed_curtailment_rows = 0
+    if use_curtailment and time_col is not None:
+        c_intervals = load_curtailment_intervals(active_plant) or []
+        curtailment_intervals_count = len(c_intervals)
+        n0 = len(df_work)
+        df_work = filter_curtailment_scada(
+            df_work, time_col=time_col, plant_name=active_plant, intervals=c_intervals
+        )
+        removed_curtailment_rows = max(0, int(n0 - len(df_work)))
+
+    df_before_pure = df_work
+    df_clean, removed_abnormal_rows = apply_pure_normal_filter(df_work, enabled=bool(use_pure_normal))
+
+    turb_dev_map, model_champions, model_turb_map, all_champions, turb_knee_dev_map = (
+        calculate_plant_deviations_and_champions(
+            _df_scada_filtered=df_clean,
+            turbines=turbines,
+            wind_col=wind_col,
+            power_col=power_col,
+            temp_col=temp_col,
+            pc_mapping=pc_mapping,
+            pc_curves=pc_curves,
+            plant_meta=plant_meta,
+            use_density=bool(use_density),
+        )
+    )
+
+    turb_net_map = calculate_net_deviations(
+        _df_scada_filtered=df_clean,
+        turbines=turbines,
+        wind_col=wind_col,
+        power_col=power_col,
+        temp_col=temp_col,
+        pc_mapping=pc_mapping,
+        pc_curves=pc_curves,
+        plant_meta=plant_meta,
+        use_density=bool(use_density),
+    )
+
+    _snap = FleetPerformanceSnapshot(
+        plant_name=active_plant,
+        df_clean=df_clean,
+        df_before_pure_normal=df_before_pure,
+        turbines=list(turbines or []),
+        wind_col=wind_col,
+        power_col=power_col,
+        temp_col=temp_col,
+        use_density=bool(use_density),
+        use_curtailment=bool(use_curtailment),
+        use_pure_normal=bool(use_pure_normal),
+        turb_dev_map=turb_dev_map,
+        turb_net_map=turb_net_map,
+        turb_knee_dev_map=turb_knee_dev_map,
+        model_champions=model_champions,
+        model_turb_map=model_turb_map,
+        all_champions=all_champions,
+        curtailment_intervals_count=curtailment_intervals_count,
+        removed_curtailment_rows=removed_curtailment_rows,
+        removed_abnormal_rows=removed_abnormal_rows,
+    )
+    if _cache_key is not None:
+        try:
+            _ss = _get_streamlit_session_state()
+            if _ss is not None:
+                _ss["_perf_snapshot_cache"] = (_cache_key, _snap)
+        except Exception:
+            pass
+    return _snap

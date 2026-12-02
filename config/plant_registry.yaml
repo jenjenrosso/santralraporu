@@ -1,0 +1,131 @@
+plants:
+  - id: 1 - Balabanli WPP
+    display_name: Balabanlı WPP
+    turbine_count: 31
+    capacity_mw: 96.8
+    coordinates:
+      lat: null
+      lon: null
+    scada_format:
+      wind_speed_col: WindSpeed_ms
+      active_power_col: ActivePower_kW
+      pitch_angle_col: Pitch_Angle
+      rpm_col: Rotor_Speed
+    power_curve: balabanli_master_curve
+  - id: 2 - Bandirma WPP
+    display_name: Bandırma WPP
+    turbine_count: 29
+    capacity_mw: 91.05
+    coordinates:
+      lat: 40.36
+      lon: 28.16
+    scada_format:
+      wind_speed_col: WindSpeed_ms
+      active_power_col: ActivePower_kW
+      pitch_angle_col: Pitch_Angle
+      rpm_col: Rotor_Speed
+    power_curve: bandirma_master_curve
+  - id: 3 - Fuat WPP
+    display_name: Fuat WPP
+    turbine_count: 10
+    capacity_mw: 33.9
+    coordinates:
+      lat: null
+      lon: null
+    scada_format:
+      wind_speed_col: WindSpeed_ms
+      active_power_col: ActivePower_kW
+      pitch_angle_col: Pitch_Angle
+      rpm_col: Rotor_Speed
+    power_curve: fuat_master_curve
+  - id: 4 - Harmanlik WPP
+    display_name: Harmanlık WPP
+    turbine_count: 16
+    capacity_mw: 55.2
+    coordinates:
+      lat: null
+      lon: null
+    scada_format:
+      wind_speed_col: WindSpeed_ms
+      active_power_col: ActivePower_kW
+      pitch_angle_col: Pitch_Angle
+      rpm_col: Rotor_Speed
+    power_curve: harmanlik_master_curve
+  - id: 5 - Kartaldagi WPP
+    display_name: Kartaldağı WPP
+    turbine_count: 19
+    capacity_mw: 65.55
+    coordinates:
+      lat: null
+      lon: null
+    scada_format:
+      wind_speed_col: WindSpeed_ms
+      active_power_col: ActivePower_kW
+      pitch_angle_col: Pitch_Angle
+      rpm_col: Rotor_Speed
+    power_curve: kartaldagi_master_curve
+  - id: 6 - Kiyikoy WPP
+    display_name: Kıyıköy WPP
+    turbine_count: 34
+    capacity_mw: 100.0
+    coordinates:
+      lat: 41.63
+      lon: 27.94
+    scada_format:
+      wind_speed_col: WindSpeed_ms
+      active_power_col: ActivePower_kW
+      pitch_angle_col: Pitch_Angle
+      rpm_col: Rotor_Speed
+    power_curve: kiyikoy_master_curve
+  - id: 7 - Koru WPP
+    display_name: Koru WPP
+    turbine_count: 16
+    capacity_mw: 55.05
+    coordinates:
+      lat: null
+      lon: null
+    scada_format:
+      wind_speed_col: WindSpeed_ms
+      active_power_col: ActivePower_kW
+      pitch_angle_col: Pitch_Angle
+      rpm_col: Rotor_Speed
+    power_curve: koru_master_curve
+  - id: 8 - Mut WPP
+    display_name: Mut WPP
+    turbine_count: 16
+    capacity_mw: 55.2
+    coordinates:
+      lat: null
+      lon: null
+    scada_format:
+      wind_speed_col: WindSpeed_ms
+      active_power_col: ActivePower_kW
+      pitch_angle_col: Pitch_Angle
+      rpm_col: Rotor_Speed
+    power_curve: mut_master_curve
+  - id: 9 - Saros WPP
+    display_name: Saros WPP
+    turbine_count: 27
+    capacity_mw: 148.5
+    coordinates:
+      lat: null
+      lon: null
+    scada_format:
+      wind_speed_col: WindSpeed_ms
+      active_power_col: ActivePower_kW
+      pitch_angle_col: Pitch_Angle
+      rpm_col: Rotor_Speed
+    power_curve: saros_master_curve
+  - id: 10 - Pelit WPP
+    display_name: Pelit WPP
+    turbine_count: 14
+    capacity_mw: 82.6
+    coordinates:
+      lat: null
+      lon: null
+    scada_format:
+      wind_speed_col: WindSpeed_ms
+      active_power_col: ActivePower_kW
+      pitch_angle_col: Pitch_Angle
+      rpm_col: Rotor_Speed
+    power_curve: pelit_master_curve
