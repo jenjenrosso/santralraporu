@@ -31,7 +31,7 @@ def render_energy_waterfall(metrics):
     render_section_header("🌊 Enerji Dengesi ve Kayıp Ayrıştırma Köprüsü (Waterfall)")
 
     theo = float(metrics.get('total_possible_mwh', 0.0))
-    prod = float(metrics.get('total_gross_prod_mwh', metrics.get('total_production_mwh', 0.0)))
+    gross_prod = float(metrics.get('total_gross_prod_mwh', metrics.get('total_production_mwh', 0.0)))
     down = float(metrics.get('total_lost_mwh', 0.0))
     ev_down = float(metrics.get('total_event_down_mwh', down))
     maj_down = min(ev_down, float(metrics.get('total_major_down_mwh', 0.0)))
@@ -45,16 +45,14 @@ def render_energy_waterfall(metrics):
     over = float(metrics.get('total_overperf_mwh', 0.0))
 
     if theo <= 0:
-        theo = prod + down + curt_tot + der + under - over
+        theo = gross_prod + down + curt_tot + der + under - over
 
     # Matematiksel Eşitlik ve Bire Bir Örtüşme Analizi
     sum_losses = down + c_down + c_der + der + under
-    raw_sum = prod + sum_losses
-    raw_diff = raw_sum - theo
+    raw_sum = gross_prod + sum_losses
     overperf_adj_sum = raw_sum - over
     net_diff = overperf_adj_sum - theo
     net_diff_pct = (abs(net_diff) / theo * 100.0) if theo > 0 else 0.0
-    overlap_pct = max(0.0, 100.0 - net_diff_pct) if theo > 0 else 0.0
 
     st.markdown(f"""
     <div style='background: linear-gradient(135deg, #f8fafc, #f1f5f9); border: 1.5px solid #cbd5e1; border-left: 5px solid #007BC0; border-radius: 10px; padding: 16px 20px; margin-bottom: 16px;'>
@@ -67,7 +65,7 @@ def render_energy_waterfall(metrics):
         </div>
         <div style='margin-top: 10px;'>
             <div style='background: #ffffff; border: 1px solid #bfdbfe; border-left: 4px solid #0284c7; border-radius: 8px; padding: 10px 16px; display: flex; justify-content: space-between; align-items: center;'>
-                <div style='font-size: 11.5px; font-weight: 700; color: #0369a1; text-transform: uppercase;'>Duruş Şebeke Çekimi Farkı (Delta)</div>
+                <div style='font-size: 11.5px; font-weight: 700; color: #0369a1; text-transform: uppercase;'>Nominal Tavan / Yuvarlama Farkı (Delta)</div>
                 <div style='font-weight: 800; color: #0284c7; font-size: 15px;'>Δ = {net_diff:+,.1f} MWh (%{net_diff_pct:.2f})</div>
             </div>
         </div>
@@ -107,7 +105,7 @@ def render_energy_waterfall(metrics):
     if over > 0:
         _add_step("Overperformance Gain", over)
 
-    _add_step("Üretim Miktarı", prod, measure="total")
+    _add_step("Üretim Miktarı (Brüt)", gross_prod, measure="total")
 
     hover_texts = []
     text_values = []
@@ -138,7 +136,7 @@ def render_energy_waterfall(metrics):
         hovertemplate="<b>%{x}</b><br>Etki: <b>%{customdata} MWh</b><extra></extra>"
     ))
 
-    max_y = max(theo, prod) * 1.15
+    max_y = max(theo, gross_prod) * 1.15
     fig_wf.update_layout(
         title="<b>Santral Enerji Ayrıştırma ve Kayıp Köprüsü (Waterfall - MWh)</b>",
         yaxis_title="Enerji Seviyesi (MWh)",
@@ -163,14 +161,30 @@ def render_energy_waterfall(metrics):
     st.caption("Yöntem: Dilim (SCADA) — her 10 dk dilimde Teorik − Fiili üretim kovalarla ayrıştırılır. Arıza sayfasındaki Olay Penceresi (Calculated) kaybından farklıdır.")
 
 
-def render_monthly_table(df_daily_sub, df_scada, df_event, time_col, p_col, w_col, ev_time_col, dur_col, turbine_count, farm_rated_mw, availability_pct):
+def render_monthly_table(df_daily_sub, df_scada, df_event, time_col, p_col, w_col, ev_time_col, dur_col, turbine_count, farm_rated_mw, availability_pct, fleet_monthly_df=None):
     """Aylık performans tablosunu ve saat hesaplamalarını vektörel hızla oluşturur."""
     render_section_header("📊 Santral Performans Özeti (Tablo)")
 
     run_col = next((c for c in df_scada.columns if any(k in c.lower() for k in ['hourcounters average run', 'run avg', 'run_hours'])), None) if (df_scada is not None and not df_scada.empty) else None
 
     missing_mask = pd.Series(dtype=bool)
-    if not df_daily_sub.empty:
+    if fleet_monthly_df is not None and not fleet_monthly_df.empty:
+        m_grp = fleet_monthly_df
+        missing_mask = m_grp['Has_Missing_Data'].fillna(False).astype(bool) if 'Has_Missing_Data' in m_grp.columns else pd.Series(False, index=m_grp.index)
+        ay_labels = _format_month_labels(m_grp['Month_Str'])
+        ay_labels = [f"{lbl} *" if is_m else lbl for lbl, is_m in zip(ay_labels, missing_mask)]
+
+        df_table = pd.DataFrame({
+            'AY': ay_labels,
+            'AKTİF SANTRAL': m_grp['Active_Plants'] if 'Active_Plants' in m_grp.columns else 0,
+            'ÇALIŞMA SAATİ (h)': m_grp['Hours'],
+            'AKTİF KAPASİTE (MW)': m_grp['Capacity_MW'],
+            'Rüzgar Ortalaması (m/s)': m_grp['Wind_Mean'],
+            'ÜRETİM (MWh)': m_grp['Prod_MWh'],
+            'KAPASİTE FAKTÖRÜ (%)': m_grp['Capacity_Factor_Pct'],
+            'Utility Availability (%)': m_grp['Availability_Pct']
+        })
+    elif not df_daily_sub.empty:
         from services.kpi_engine import compute_monthly_kpis
         _active_p = st.session_state.get('selected_plant', '')
         m_grp = compute_monthly_kpis(_active_p, df_daily_sub, capacity_mw=farm_rated_mw, df_scada=df_scada)
@@ -191,6 +205,7 @@ def render_monthly_table(df_daily_sub, df_scada, df_event, time_col, p_col, w_co
         df_sc = df_scada.copy()
         df_sc['Month_Str'] = df_sc[time_col].dt.strftime('%Y-%m')
 
+        df_sc[p_col] = pd.to_numeric(df_sc[p_col], errors='coerce').fillna(0.0).clip(lower=0.0)
         agg_dict = {p_col: 'sum'}
         if w_col and w_col in df_sc.columns:
             agg_dict[w_col] = 'mean'
@@ -245,16 +260,20 @@ def render_monthly_table(df_daily_sub, df_scada, df_event, time_col, p_col, w_co
                 return ['background-color: #fef3c7; color: #92400e; font-weight: 600;'] * len(row)
             return [''] * len(row)
 
+        _tbl_fmt = {
+            'ÇALIŞMA SAATİ (h)': "{:,.0f}",
+            'SANTRAL KAPASİTESİ (MW)': "{:,.1f}",
+            'AKTİF KAPASİTE (MW)': "{:,.1f}",
+            'AKTİF SANTRAL': "{:,.0f}",
+            'Rüzgar Ortalaması (m/s)': "{:,.2f}",
+            'ÜRETİM (MWh)': "{:,.1f}",
+            'KAPASİTE FAKTÖRÜ (%)': "%{:.2f}",
+            'Utility Availability (%)': "%{:.2f}"
+        }
+        _tbl_fmt = {k: v for k, v in _tbl_fmt.items() if k in df_table.columns}
         styled_tbl = (
             df_table.style
-            .format({
-                'ÇALIŞMA SAATİ (h)': "{:,.0f}",
-                'SANTRAL KAPASİTESİ (MW)': "{:,.1f}",
-                'Rüzgar Ortalaması (m/s)': "{:,.2f}",
-                'ÜRETİM (MWh)': "{:,.1f}",
-                'KAPASİTE FAKTÖRÜ (%)': "%{:.2f}",
-                'Utility Availability (%)': "%{:.2f}"
-            })
+            .format(_tbl_fmt)
             .apply(_highlight_missing_rows, axis=1)
             .set_properties(**{'border': '1px solid #e2e8f0'})
         )
@@ -273,65 +292,147 @@ def render_loss_breakdown(df_t_loss):
 
     col_tloss_g1, col_tloss_g2 = st.columns([1.6, 1.4])
     with col_tloss_g1:
-        bar_colors = [
-            '#ef4444' if r >= 800.0 else ('#f59e0b' if r >= 500.0 else '#0284c7')
-            for r in df_t_total_loss['Total_Loss_MWh']
-        ]
-        bar_texts = [f"<b>{m:,.0f}</b> MWh" for m in df_t_total_loss['Total_Loss_MWh']]
-        custom_curtail = df_t_total_loss['Curtail_Loss_MWh'] if 'Curtail_Loss_MWh' in df_t_total_loss.columns else np.zeros(len(df_t_total_loss))
-        custom_derate = df_t_total_loss['Derate_Loss_MWh'] if 'Derate_Loss_MWh' in df_t_total_loss.columns else np.zeros(len(df_t_total_loss))
-        custom_ev_down = df_t_total_loss['Down_Loss_MWh']
+        def _arr(col_name: str) -> np.ndarray:
+            if col_name in df_t_total_loss.columns:
+                return np.maximum(0.0, pd.to_numeric(df_t_total_loss[col_name], errors='coerce').fillna(0.0).to_numpy(dtype=float))
+            return np.zeros(len(df_t_total_loss), dtype=float)
 
-        fig_tloss_bar = go.Figure(go.Bar(
+        curtail_vals = _arr('Curtail_Loss_MWh')
+        derate_vals = _arr('Derate_Loss_MWh')
+        ev_down_vals = _arr('Down_Loss_MWh')
+        major_vals = _arr('Major_Loss_MWh')
+        underperf_vals = _arr('Underperf_MWh')
+        routine_down_vals = np.maximum(0.0, ev_down_vals - major_vals)
+        total_vals = _arr('Total_Loss_MWh')
+        stack_top_vals = np.maximum(
+            total_vals,
+            routine_down_vals + curtail_vals + derate_vals + underperf_vals + major_vals,
+        )
+        bar_texts = [f"<b>{m:,.0f}</b> MWh" for m in total_vals]
+        has_major_loss = bool((major_vals > 0.05).any())
+
+        _custom_stack = np.stack((
+            total_vals,
+            major_vals,
+            routine_down_vals,
+            curtail_vals,
+            derate_vals,
+            underperf_vals,
+            df_t_total_loss['Total_Loss_Share_Pct'].to_numpy(dtype=float),
+        ), axis=-1)
+        _hover_tpl = (
+            "<b>Türbin: %{x}</b><br>"
+            "Toplam Kayıp: <b>%{customdata[0]:,.1f} MWh</b><br>"
+            "Majör Komponent Hasarı: <b>%{customdata[1]:,.1f} MWh</b><br>"
+            "Türbin Arızası (Majör Hariç): %{customdata[2]:,.1f} MWh<br>"
+            "YAT / Curtailment Kaybı: %{customdata[3]:,.1f} MWh<br>"
+            "Dahili Kısıntı (Derate): %{customdata[4]:,.1f} MWh<br>"
+            "Performans Kaybı: %{customdata[5]:,.1f} MWh<br>"
+            "Santral Kaybındaki Payı: <b>%%{customdata[6]:.1f}</b><extra></extra>"
+        )
+
+        # Kırmızı (#dc2626) ve mavi (#0284c7) arasında net görsel ayrım sağlanan yüksek kontrastlı palet
+        loss_series_specs = [
+            ("Türbin Arızası (Majör Hariç)", routine_down_vals, "#dc2626"),
+            ("Performans Kaybı", underperf_vals, "#eab308"),
+            ("YAT / Curtailment Kaybı", curtail_vals, "#0284c7"),
+            ("Dahili Kısıntı (Derate)", derate_vals, "#0f172a"),
+            ("Majör Komponent Hasarı", major_vals, "#7c3aed"),
+        ]
+
+        fig_tloss_bar = go.Figure()
+        for series_name, series_vals, series_color in loss_series_specs:
+            fig_tloss_bar.add_trace(go.Bar(
+                x=df_t_total_loss['Turbine'],
+                y=series_vals,
+                name=series_name,
+                marker_color=series_color,
+                customdata=_custom_stack,
+                hovertemplate=_hover_tpl,
+            ))
+
+        # Yığılmış barların tam üstünde tek toplam MWh etiketi
+        fig_tloss_bar.add_trace(go.Scatter(
             x=df_t_total_loss['Turbine'],
-            y=df_t_total_loss['Total_Loss_MWh'],
-            marker_color=bar_colors,
+            y=stack_top_vals,
+            mode="text",
             text=bar_texts,
-            textposition="outside",
-            textfont=dict(size=9.5),
-            customdata=np.stack((
-                custom_ev_down,
-                custom_curtail,
-                custom_derate,
-                df_t_total_loss['Underperf_MWh'],
-                df_t_total_loss['Total_Loss_Share_Pct']
-            ), axis=-1),
-            hovertemplate="<b>Türbin: %{x}</b><br>Toplam Kayıp: <b>%{y:,.1f} MWh</b><br>Arıza Duruşu: %{customdata[0]:,.1f} MWh<br>YAT / Curtailment Kaybı: %{customdata[1]:,.1f} MWh<br>Dahili Kısıntı (Derate): %{customdata[2]:,.1f} MWh<br>Saf Performans Kaybı: %{customdata[3]:,.1f} MWh<br>Santral Kaybındaki Payı: <b>%%{customdata[4]:.1f}</b><extra></extra>"
+            textposition="top center",
+            textfont=dict(size=9.5, color="#1e293b"),
+            showlegend=False,
+            hoverinfo="skip",
         ))
-        max_tloss_val = df_t_total_loss['Total_Loss_MWh'].max() if not df_t_total_loss.empty else 1000
+
+        max_tloss_val = float(stack_top_vals.max()) if len(stack_top_vals) else 1000.0
         fig_tloss_bar.update_layout(
             title="<b>Türbin Bazlı Toplam Güç Kaybı (MWh Sıralı)</b>",
+            barmode="stack",
             xaxis_title="Türbin (En Yüksek Kayıptan Düşüğe)",
             yaxis_title="Toplam Kayıp (MWh)",
             yaxis=dict(range=[0, max_tloss_val * 1.35]),
-            height=430,
-            margin=dict(t=50, b=40, l=40, r=20)
+            height=450,
+            margin=dict(t=85, b=40, l=40, r=20),
+            showlegend=True,
+            legend=dict(orientation="h", yanchor="bottom", y=1.02, xanchor="right", x=1),
         )
         st.plotly_chart(fig_tloss_bar, width="stretch")
 
     with col_tloss_g2:
-        top7_tloss = df_t_total_loss.head(7).copy()
-        other_tloss_mwh = df_t_total_loss.iloc[7:]['Total_Loss_MWh'].sum() if len(df_t_total_loss) > 7 else 0.0
+        n_top = min(7, len(df_t_total_loss))
+        top7_tloss = df_t_total_loss.iloc[:n_top].copy()
+        other_tloss_mwh = float(total_vals[n_top:].sum()) if len(total_vals) > n_top else 0.0
 
         pie_labels = list(top7_tloss['Turbine'])
-        pie_values = list(top7_tloss['Total_Loss_MWh'])
+        pie_values = list(total_vals[:n_top])
+        pie_custom = [
+            [
+                float(major_vals[i]),
+                float(routine_down_vals[i]),
+                float(curtail_vals[i]),
+                float(derate_vals[i]),
+                float(underperf_vals[i]),
+            ]
+            for i in range(n_top)
+        ]
         if other_tloss_mwh > 0:
             pie_labels.append("Diğer Türbinler")
             pie_values.append(other_tloss_mwh)
+            pie_custom.append([
+                float(major_vals[n_top:].sum()),
+                float(routine_down_vals[n_top:].sum()),
+                float(curtail_vals[n_top:].sum()),
+                float(derate_vals[n_top:].sum()),
+                float(underperf_vals[n_top:].sum()),
+            ])
+
+        tot_pie_sum = max(1e-9, sum(pie_values))
+        pie_hovertexts = []
+        for lbl, val, row_c in zip(pie_labels, pie_values, pie_custom):
+            share_pct = (val / tot_pie_sum) * 100.0
+            pie_hovertexts.append(
+                f"<b>{lbl}</b><br>"
+                f"Toplam Kayıp: <b>{val:,.1f} MWh</b> (Pay: %{share_pct:.1f})<br>"
+                f"Majör Komponent Hasarı: <b>{row_c[0]:,.1f} MWh</b><br>"
+                f"Türbin Arızası (Majör Hariç): {row_c[1]:,.1f} MWh<br>"
+                f"YAT / Curtailment Kaybı: {row_c[2]:,.1f} MWh<br>"
+                f"Dahili Kısıntı (Derate): {row_c[3]:,.1f} MWh<br>"
+                f"Performans Kaybı: {row_c[4]:,.1f} MWh"
+            )
 
         fig_tpie = go.Figure(go.Pie(
             labels=pie_labels,
             values=pie_values,
+            hovertext=pie_hovertexts,
             hole=0.45,
             textinfo='label+percent',
             insidetextorientation='radial',
             marker=dict(colors=['#dc2626', '#ea580c', '#d97706', '#ca8a04', '#65a30d', '#16a34a', '#0891b2', '#94a3b8']),
-            hovertemplate="<b>%{label}</b><br>Toplam Kayıp: %{value:,.1f} MWh<br>Pay: %{percent}<extra></extra>"
+            hovertemplate="%{hovertext}<extra></extra>",
         ))
         fig_tpie.update_layout(
             title="<b>Santral Toplam Kaybının Türbinlere Oransal Dağılımı (Pay %)</b>",
-            height=430,
-            margin=dict(t=50, b=40, l=20, r=20),
+            height=450,
+            margin=dict(t=60, b=40, l=20, r=20),
             legend=dict(orientation="v", x=1.02, y=0.5)
         )
         st.plotly_chart(fig_tpie, width="stretch")
@@ -339,9 +440,14 @@ def render_loss_breakdown(df_t_loss):
     with st.expander("📂 Türbin Bazlı Toplam Kayıp Detay Tablosu (MWh & %)", expanded=False):
         has_curtail_col = 'Curtail_Loss_MWh' in df_t_total_loss.columns
         has_derate_col = 'Derate_Loss_MWh' in df_t_total_loss.columns
+        has_major_col = has_major_loss and 'Major_Loss_MWh' in df_t_total_loss.columns and 'Routine_Down_Loss_MWh' in df_t_total_loss.columns
 
-        cols_pick = ['Turbine', 'Model', 'PC_No', 'Prod_MWh', 'Down_Loss_MWh']
-        col_names = ['Türbin', 'Model', 'PC No', 'Fiili Üretim (MWh)', 'Arıza Kaybı (MWh)']
+        if has_major_col:
+            cols_pick = ['Turbine', 'Model', 'PC_No', 'Prod_MWh', 'Major_Loss_MWh', 'Routine_Down_Loss_MWh']
+            col_names = ['Türbin', 'Model', 'PC No', 'Brüt Üretim (MWh)', 'Majör Hasar Kaybı (MWh)', 'Türbin Arızası Kaybı (MWh)']
+        else:
+            cols_pick = ['Turbine', 'Model', 'PC_No', 'Prod_MWh', 'Down_Loss_MWh']
+            col_names = ['Türbin', 'Model', 'PC No', 'Brüt Üretim (MWh)', 'Arıza Kaybı (MWh)']
 
         if has_curtail_col:
             cols_pick.append('Curtail_Loss_MWh')
@@ -356,12 +462,16 @@ def render_loss_breakdown(df_t_loss):
         df_t_tloss_disp.columns = col_names
 
         fmt_dict = {
-            'Fiili Üretim (MWh)': "{:,.1f}",
-            'Arıza Kaybı (MWh)': "{:,.1f}",
+            'Brüt Üretim (MWh)': "{:,.1f}",
             'Saf Performans Kaybı (MWh)': "{:,.1f}",
             'Toplam Kayıp (MWh)': "{:,.1f}",
             'Santral Toplam Kaybı Payı (%)': "%{:.1f}"
         }
+        if has_major_col:
+            fmt_dict['Majör Hasar Kaybı (MWh)'] = "{:,.1f}"
+            fmt_dict['Türbin Arızası Kaybı (MWh)'] = "{:,.1f}"
+        else:
+            fmt_dict['Arıza Kaybı (MWh)'] = "{:,.1f}"
         if has_curtail_col:
             fmt_dict['YAT / Curtailment Kaybı (MWh)'] = "{:,.1f}"
         if has_derate_col:
@@ -477,25 +587,37 @@ def render_loss_breakdown(df_t_loss):
         st.caption("Yöntem: Dilim (SCADA) — her 10 dk dilimde Teorik − Fiili üretim kovalarla ayrıştırılır.")
 
 
-def render_turbine_ranking(df_daily_sub, df_scada, df_event, p_col, dur_col, period_hours_single):
+def render_turbine_ranking(df_daily_sub, df_scada, df_event, p_col, dur_col, period_hours_single, fleet_turbine_df=None):
     """Türbin bazlı üretim sıralaması ve emre amadelik grafiğini çizer."""
     render_section_header("📊 Türbin Bazlı Üretim Sıralaması (Yüksekten Düşüğe)")
 
     run_col = next((c for c in df_scada.columns if any(k in c.lower() for k in ['hourcounters average run', 'run avg', 'run_hours'])), None) if (df_scada is not None and not df_scada.empty) else None
 
-    if not df_daily_sub.empty:
+    if fleet_turbine_df is not None and not fleet_turbine_df.empty:
+        turb_summary = pd.DataFrame({
+            'Turbine': fleet_turbine_df['Turbine'],
+            'Prod_MWh': fleet_turbine_df['Production_MWh'],
+            'Down_Hours': fleet_turbine_df['Downtime_Hours'],
+            'Fault_Count': fleet_turbine_df['Fault_Count'],
+            'Availability (%)': fleet_turbine_df['Availability_Pct'].fillna(100.0),
+            'Model': fleet_turbine_df['Model'] if 'Model' in fleet_turbine_df.columns else '',
+        }).sort_values(by='Prod_MWh', ascending=False).reset_index(drop=True)
+    elif not df_daily_sub.empty:
+        _prod_col = 'Prod_Clip_MWh' if 'Prod_Clip_MWh' in df_daily_sub.columns else 'Prod_MWh'
         agg_map = {
-            'Prod_MWh': 'sum',
+            _prod_col: 'sum',
             'Down_Hours': 'sum',
             'Fault_Count': 'sum'
         }
         t_rank = df_daily_sub.groupby('Turbine').agg(agg_map).reset_index()
+        if _prod_col != 'Prod_MWh':
+            t_rank = t_rank.rename(columns={_prod_col: 'Prod_MWh'})
         t_avail_df, _ = compute_hybrid_turbine_availability(df_daily_sub, df_scada, period_hours_single, run_col=run_col)
         t_rank = pd.merge(t_rank, t_avail_df[['Turbine', 'Availability (%)'.replace(' (%)', '_Pct')]], on='Turbine', how='left')
         t_rank['Availability (%)'] = t_rank['Availability_Pct'].fillna(100.0)
         turb_summary = t_rank.sort_values(by='Prod_MWh', ascending=False).reset_index(drop=True)
     elif not df_scada.empty and 'Turbine' in df_scada.columns and p_col in df_scada.columns:
-        df_t_prod = (df_scada.groupby('Turbine')[p_col].sum() * (10.0 / 60.0) / 1000.0).reset_index(name='Prod_MWh')
+        df_t_prod = (df_scada[p_col].clip(lower=0.0).groupby(df_scada['Turbine']).sum() * (10.0 / 60.0) / 1000.0).reset_index(name='Prod_MWh')
         if not df_event.empty and dur_col in df_event.columns and 'Turbine' in df_event.columns:
             dur_numeric = pd.to_numeric(df_event[dur_col], errors='coerce').fillna(0)
             df_t_down = dur_numeric.groupby(df_event['Turbine']).sum().reset_index(name='Down_Min')
@@ -542,7 +664,8 @@ def render_turbine_ranking(df_daily_sub, df_scada, df_event, p_col, dur_col, per
             except Exception:
                 return ''
 
-    turb_summary['Model'] = turb_summary['Turbine'].map(_model_of)
+    if 'Model' not in turb_summary.columns:
+        turb_summary['Model'] = turb_summary['Turbine'].map(_model_of)
     _unique_models = sorted([m for m in pd.unique(turb_summary['Model']) if str(m).strip()])
     _is_multi_model = len(_unique_models) > 1
     _MODEL_PALETTE = ["#38BDF8", "#FB9236", "#34D399", "#A78BFA", "#F472B6", "#94A3B8"]
@@ -639,8 +762,9 @@ def render_energy_balance_table(df_daily_sub, use_density):
     if der_col not in df_daily_sub.columns:
         der_col = 'Derate_Loss_MWh' if 'Derate_Loss_MWh' in df_daily_sub.columns else None
 
+    _bal_prod_col = 'Prod_Clip_MWh' if 'Prod_Clip_MWh' in df_daily_sub.columns else 'Prod_MWh'
     agg_spec = {
-        'Prod_MWh': 'sum',
+        _bal_prod_col: 'sum',
         dn_col: 'sum',
         up_col: 'sum'
     }
@@ -653,7 +777,7 @@ def render_energy_balance_table(df_daily_sub, use_density):
 
     t_bal = df_daily_sub.groupby('Turbine').agg(agg_spec).reset_index()
     ren_map = {
-        'Prod_MWh': 'Toplam Üretim (MWh)',
+        _bal_prod_col: 'Toplam Üretim (MWh)',
         dn_col: 'Arıza Kaybı (MWh)',
         up_col: 'Saf Underperformance (MWh)'
     }
@@ -673,15 +797,6 @@ def render_energy_balance_table(df_daily_sub, use_density):
         t_bal['Overperformance (MWh)'] = 0.0
 
     t_bal['Net Çalışma Sapması (MWh)'] = t_bal['Saf Underperformance (MWh)'] - t_bal['Overperformance (MWh)']
-    conditions = [
-        t_bal['Net Çalışma Sapması (MWh)'] < -50,
-        t_bal['Net Çalışma Sapması (MWh)'] > 100
-    ]
-    choices = [
-        '🟢 Referans Üstü (Bonus Üretim)',
-        '🔴 Düşük Performans (Açık)'
-    ]
-    t_bal['Değerlendirme'] = np.select(conditions, choices, default='🟡 Dengeli / Nominal')
     t_bal = t_bal.sort_values(by='Toplam Üretim (MWh)', ascending=False).reset_index(drop=True)
 
     fmt_bal = {

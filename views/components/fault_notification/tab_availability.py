@@ -410,55 +410,45 @@ def render_tab_availability(
             st.components.v1.html(html_avail_preview, height=530, scrolling=True)
 
         st.markdown("<br>", unsafe_allow_html=True)
-        btn_col_a1, btn_col_a2 = st.columns([1, 1])
-        
-        with btn_col_a1:
-            send_btn_a = st.button("🚀 Outlook Üzerinden Doğrudan Gönder", type="primary", width="stretch", key="avail_send_btn")
-        with btn_col_a2:
-            open_outlook_btn_a = st.button("📩 Outlook Penceresinde Aç & İncele", width="stretch", key="avail_open_btn")
-            
-        if send_btn_a or open_outlook_btn_a:
-            if not recipient_email_list_a:
-                st.error("Lütfen en az bir alıcı (Kime) e-posta adresi seçiniz!")
-            else:
-                is_auto_a = bool(send_btn_a)
-                action_text_a = "E-posta Outlook üzerinden gönderiliyor..." if is_auto_a else "E-posta Outlook uygulamasında açılıyor..."
-                with st.spinner(action_text_a):
-                    avail_turbine_details = []
-                    if not df_avail_anomalies.empty:
-                        for _, r_row in df_avail_anomalies.iterrows():
-                            avail_turbine_details.append({
-                                "turbine": str(r_row['Turbine']),
-                                "impact_mwh": float(r_row['Lost_MWh']),
-                                "downtime_hours": float(r_row['Downtime_Hours']),
-                                "availability_pct": float(r_row['Availability_Pct']),
-                                "action": str(r_row.get('Action', '')),
-                                "top_reason": str(r_row.get('Top_Reason', ''))
-                            })
+        send_btn_a = st.button("📌 Açık Aksiyon Kaydı Oluştur", type="primary", width="stretch", key="avail_send_btn")
 
-                    success_a, msg_a = dispatch_outlook_mail(
-                        recipient_email_list_a,
-                        cc_email_list_a,
-                        email_subject_a,
-                        html_avail_outlook,
-                        img_attachment_path=chart_img_path_a,
-                        auto_send=is_auto_a,
-                        action_metadata={
-                            "plant": active_plant,
-                            "turbines": anom_avail_turbs,
-                            "anomaly_type": "Utility Availability / Duruş & Emre Amadelik",
-                            "impact_mwh": float(tot_avail_lost_mwh),
-                            "analysis_period": date_str_avail,
-                            "deviation_desc": f"%{avail_threshold:.1f} Altı Düşük Utility Availability ({avail_anom_cnt} türbin: {anom_avail_str}, {total_downtime_hours:,.1f} sa duruş, {date_str_avail})",
-                            "notes": additional_notes_a,
-                            "split_by_turbine": True,
-                            "per_turbine_details": avail_turbine_details
-                        }
-                    )
-                    if success_a:
-                        st.markdown(f"<div style='background:#f0fdf4; border:1px solid #bbf7d0; border-radius:8px; padding:15px; margin:15px 0; font-size:13.5px; color:#166534;'>{msg_a}</div>", unsafe_allow_html=True)
-                        st.balloons()
-                    else:
-                        st.error(f"❌ {msg_a}")
+        if send_btn_a:
+            with st.spinner("Açık aksiyon kaydı oluşturuluyor..."):
+                avail_turbine_details = []
+                if not df_avail_anomalies.empty:
+                    for _, r_row in df_avail_anomalies.iterrows():
+                        avail_turbine_details.append({
+                            "turbine": str(r_row['Turbine']),
+                            "impact_mwh": float(r_row['Lost_MWh']),
+                            "downtime_hours": float(r_row['Downtime_Hours']),
+                            "availability_pct": float(r_row['Availability_Pct']),
+                            "action": str(r_row.get('Action', '')),
+                            "top_reason": str(r_row.get('Top_Reason', ''))
+                        })
+
+                success_a, msg_a = dispatch_outlook_mail(
+                    recipient_email_list_a,
+                    cc_email_list_a,
+                    email_subject_a,
+                    html_avail_outlook,
+                    img_attachment_path=chart_img_path_a,
+                    auto_send=True,
+                    action_metadata={
+                        "plant": active_plant,
+                        "turbines": anom_avail_turbs,
+                        "anomaly_type": "Utility Availability / Duruş & Emre Amadelik",
+                        "impact_mwh": float(tot_avail_lost_mwh),
+                        "analysis_period": date_str_avail,
+                        "deviation_desc": f"%{avail_threshold:.1f} Altı Düşük Utility Availability ({avail_anom_cnt} türbin: {anom_avail_str}, {total_downtime_hours:,.1f} sa duruş, {date_str_avail})",
+                        "notes": additional_notes_a,
+                        "split_by_turbine": True,
+                        "per_turbine_details": avail_turbine_details
+                    }
+                )
+                if success_a:
+                    st.markdown(f"<div style='background:#f0fdf4; border:1px solid #bbf7d0; border-radius:8px; padding:15px; margin:15px 0; font-size:13.5px; color:#166534;'>{msg_a}</div>", unsafe_allow_html=True)
+                    st.balloons()
+                else:
+                    st.error(f"❌ {msg_a}")
 
 

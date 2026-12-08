@@ -220,8 +220,9 @@ def main():
                 f"{', '.join(sorted(map(str, unmapped))[:10])}"
                 f"{' …' if len(unmapped) > 10 else ''}")
 
+    from services.kpi_engine import resolve_calculated_event_loss_col
     dur_col = 'Duration (Min)'
-    loss_col = 'Calculated Lost kWh (Selected)' if (not df_event.empty and 'Calculated Lost kWh (Selected)' in df_event.columns) else 'Lost kWh'
+    loss_col = resolve_calculated_event_loss_col(df_event, use_density=use_density) or 'Calculated Lost kWh (Selected)'
 
     m_base = calculate_summary_kpis(
         df_daily_sub, pd.DataFrame(), df_event, use_density, total_days,

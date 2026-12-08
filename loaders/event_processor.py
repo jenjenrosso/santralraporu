@@ -17,6 +17,57 @@ def normalize_turbine_code(val):
     return x
 
 
+_SCADA_NULL_SENTINELS = frozenset({
+    "", "-", "--", "---", "n/a", "na", "nan", "null", "none",
+    "#n/a", "#value!", "#ref!", "#div/0!", "#name?", "#num!",
+    "no data", "nodata", "missing", "error", "err", "bad",
+})
+
+
+def _coerce_scada_wide_column(series: pd.Series) -> tuple[pd.Series, bool]:
+    """
+    Wide SCADA kolonunu güvenli şekilde sayısal tipe çevirir.
+    Döner: (temizlenmiş_seri, is_numeric).
+    - Sayısal kolonlar sıfır kopya ile doğrudan döner.
+    - Metin/object kolonlarda boşluk, '-', 'N/A', '#N/A' gibi geçersiz belirteçler
+      NaN'a ve Türkçe/Avrupa ondalık virgülü ('12,5' / '1.234,5') noktaya çevrilir.
+    - Gerçekten tamamen metin/durum etiketi taşıyan kolonlar (örn. 'RUN', 'STOP')
+      is_numeric=False olarak işaretlenip sayısal pivot'u bozmaması için ayrılır.
+    """
+    if pd.api.types.is_bool_dtype(series):
+        return series.astype("float64"), True
+    if pd.api.types.is_numeric_dtype(series):
+        return series, True
+
+    s_str = series.astype(str).str.strip()
+    is_null = series.isna() | s_str.str.lower().isin(_SCADA_NULL_SENTINELS)
+    if is_null.all():
+        return pd.Series(np.nan, index=series.index, dtype="float64"), True
+
+    cleaned_str = s_str.where(~is_null, np.nan)
+    parsed = pd.to_numeric(cleaned_str, errors="coerce")
+
+    # Ondalık virgül desteği: ör. '12,45' veya '1.234,56'
+    failed_mask = cleaned_str.notna() & parsed.isna()
+    if failed_mask.any():
+        cand = cleaned_str[failed_mask]
+        # Binlik noktası + ondalık virgül ('1.234,56') veya düz ondalık virgül ('12,5')
+        eu_mask = cand.str.match(r"^[+-]?\d{1,3}(?:\.\d{3})*,\d+$") | cand.str.match(r"^[+-]?\d+,\d+$")
+        if eu_mask.any():
+            fixed = (
+                cand[eu_mask]
+                .str.replace(".", "", regex=False)
+                .str.replace(",", ".", regex=False)
+            )
+            parsed_eu = pd.to_numeric(fixed, errors="coerce")
+            parsed.loc[parsed_eu.index] = parsed_eu
+
+    if parsed.notna().any():
+        return parsed, True
+
+    return cleaned_str, False
+
+
 def process_scada_data(df, version=2):
     if df is None or df.empty:
         raise ValueError("SCADA verisi boş veya okunamadı.")
@@ -64,9 +115,14 @@ def process_scada_data(df, version=2):
         # Türbin kodlarını standardize et
         df_long['Turbine'] = df_long['Turbine'].apply(normalize_turbine_code)
         for col in df_long.columns:
-            if 'Active Power' in str(col):
+            cl = str(col).lower()
+            # Yalnızca aktif güç üretim kolonlarında Wh -> kW dönüşümü uygula;
+            # 'limit', 'setpoint', 'reactive' kolonlarına ASLA dokunma (5.5+ MW türbin
+            # güç limitleri 5530 kW > 5000 olduğu için 0.006 ile çarpılıp 33.18'e bozuluyordu).
+            # Eşik 25.000: 5-10 MW kW türbinlerini korur, 10-dk Wh (genellikle >80.000) verisini yakalar.
+            if 'active power' in cl and not any(ex in cl for ex in ('limit', 'setpoint', 'reactive')):
                 s_val = pd.to_numeric(df_long[col], errors='coerce')
-                if s_val.dropna().mean() > 5000:
+                if not s_val.dropna().empty and float(s_val.dropna().mean()) > 25000.0:
                     df_long[col] = (s_val / 1000.0) * 6.0
         return optimize_dtypes(df_long)
 
@@ -92,11 +148,6 @@ def process_scada_data(df, version=2):
             f"Lütfen dosyanın SCADA sayfası olduğundan emin olun. (Mevcut sütunlar: {list(df.columns[:6])}...)"
         )
 
-    df_melted = pd.melt(df, id_vars=id_vars, value_vars=value_vars, var_name='RawCol', value_name='Value')
-
-    if df_melted.empty:
-        raise ValueError("SCADA verisi sütunları eritilirken (melt) satır bulunamadı.")
-
     def extract_turbine_metric(col_name):
         col_str = str(col_name).strip()
         m = turb_pattern.search(col_str) or re.search(r'(WTG\s*\d+|T\s*\d+)', col_str, re.IGNORECASE)
@@ -120,18 +171,81 @@ def process_scada_data(df, version=2):
         metric = re.sub(r'\s*\(\d+\)$', '', metric).strip()
         return turb_id, metric
 
-    extracted = [extract_turbine_metric(c) for c in df_melted['RawCol']]
-    df_melted['Turbine'] = [e[0] for e in extracted]
-    df_melted['Metric'] = [e[1] for e in extracted]
-    df_melted.drop(columns=['RawCol'], inplace=True)
-    
-    df_final = df_melted.pivot_table(index=[time_col, 'Turbine'], columns='Metric', values='Value').reset_index()
+    # Kolon adlarını yalnızca 1 kez ayrıştır (O(col) — milyonlarca satırda regex tekrarı yok)
+    col_meta = {c: extract_turbine_metric(c) for c in value_vars}
+
+    # Sütun bazlı tip ayrımı: tek bir metin/bozuk hücrenin tüm sayısal Value kolonunu
+    # object'e düşürüp pivot_table(aggfunc='mean') çökertmesini (dtype->object) engelle.
+    num_data = {time_col: df[time_col]}
+    num_cols = []
+    txt_data = {time_col: df[time_col]}
+    txt_cols = []
+    for c in value_vars:
+        coerced, is_num = _coerce_scada_wide_column(df[c])
+        if is_num:
+            num_data[c] = coerced
+            num_cols.append(c)
+        else:
+            txt_data[c] = coerced
+            txt_cols.append(c)
+
+    turb_map = {c: col_meta[c][0] for c in value_vars}
+    metric_map = {c: col_meta[c][1] for c in value_vars}
+
+    df_final = None
+    if num_cols:
+        df_num_wide = pd.DataFrame(num_data)
+        df_melted_num = pd.melt(
+            df_num_wide, id_vars=id_vars, value_vars=num_cols,
+            var_name='RawCol', value_name='Value',
+        )
+        if not df_melted_num.empty:
+            df_melted_num['Value'] = pd.to_numeric(df_melted_num['Value'], errors='coerce')
+            df_melted_num['Turbine'] = df_melted_num['RawCol'].map(turb_map)
+            df_melted_num['Metric'] = df_melted_num['RawCol'].map(metric_map)
+            df_melted_num.drop(columns=['RawCol'], inplace=True)
+            df_final = df_melted_num.pivot_table(
+                index=[time_col, 'Turbine'],
+                columns='Metric',
+                values='Value',
+                aggfunc='mean',
+            ).reset_index()
+
+    if txt_cols:
+        df_txt_wide = pd.DataFrame(txt_data)
+        df_melted_txt = pd.melt(
+            df_txt_wide, id_vars=id_vars, value_vars=txt_cols,
+            var_name='RawCol', value_name='Value',
+        )
+        if not df_melted_txt.empty:
+            df_melted_txt['Turbine'] = df_melted_txt['RawCol'].map(turb_map)
+            df_melted_txt['Metric'] = df_melted_txt['RawCol'].map(metric_map)
+            df_melted_txt.drop(columns=['RawCol'], inplace=True)
+            df_txt_piv = df_melted_txt.pivot_table(
+                index=[time_col, 'Turbine'],
+                columns='Metric',
+                values='Value',
+                aggfunc='first',
+            ).reset_index()
+            if df_final is None or df_final.empty:
+                df_final = df_txt_piv
+            else:
+                new_txt_metrics = [c for c in df_txt_piv.columns if c not in df_final.columns]
+                if new_txt_metrics:
+                    df_final = df_final.merge(
+                        df_txt_piv[[time_col, 'Turbine'] + new_txt_metrics],
+                        on=[time_col, 'Turbine'],
+                        how='outer',
+                    )
+
+    if df_final is None or df_final.empty:
+        raise ValueError("SCADA verisi sütunları eritilirken (melt) geçerli satır bulunamadı.")
     
     for col in df_final.columns:
         cl = str(col).lower()
-        if 'active power' in cl and 'limit' not in cl:
+        if 'active power' in cl and not any(ex in cl for ex in ('limit', 'setpoint', 'reactive')):
             col_series = pd.to_numeric(df_final[col], errors='coerce')
-            if col_series.dropna().mean() > 5000:
+            if not col_series.dropna().empty and float(col_series.dropna().mean()) > 25000.0:
                 df_final[col] = (col_series / 1000.0) * 6.0
             else:
                 df_final[col] = col_series
@@ -430,22 +544,25 @@ def filter_and_clip_event_data(df_event, start_date, end_date, df_scada=None, ma
                     dtype=float,
                 )
 
-        _sel_source = None
         if 'Calculated Lost kWh (Selected)' in df_filtered.columns:
-            _sel_source = 'Calculated Lost kWh (Selected)'
-        elif use_density and 'Calculated Lost kWh (IEC)' in df_filtered.columns:
-            _sel_source = 'Calculated Lost kWh (IEC)'
-        elif not use_density and 'Calculated Lost kWh (Standart)' in df_filtered.columns:
-            _sel_source = 'Calculated Lost kWh (Standart)'
-        elif 'Calculated Lost kWh' in df_filtered.columns:
-            _sel_source = 'Calculated Lost kWh'
-
-        if _sel_source is not None:
-            _calc = [float(v) for v in df_filtered[_sel_source].fillna(0).to_numpy()]
+            _calc = [float(v) for v in df_filtered['Calculated Lost kWh (Selected)'].fillna(0).to_numpy()]
             df_filtered['Calculated Lost kWh (Selected)'] = np.array(
                 [round(c * (d / o), 1) if o > 0 else c for c, d, o in zip(_calc, _dur2, _od2)],
                 dtype=float,
             )
+        else:
+            # Yukarıdaki döngüde IEC / Standart / Calculated Lost kWh zaten (d / o) ile kırpıldı;
+            # ikinci kez oranlayarak karesini almamak için doğrudan kırpılmış kaynak kopyalanır.
+            _sel_source = None
+            if use_density and 'Calculated Lost kWh (IEC)' in df_filtered.columns:
+                _sel_source = 'Calculated Lost kWh (IEC)'
+            elif not use_density and 'Calculated Lost kWh (Standart)' in df_filtered.columns:
+                _sel_source = 'Calculated Lost kWh (Standart)'
+            elif 'Calculated Lost kWh' in df_filtered.columns:
+                _sel_source = 'Calculated Lost kWh'
+
+            if _sel_source is not None:
+                df_filtered['Calculated Lost kWh (Selected)'] = df_filtered[_sel_source].to_numpy(dtype=float)
 
     def fmt_dur_str(m):
         tot_sec = int(round(m * 60))

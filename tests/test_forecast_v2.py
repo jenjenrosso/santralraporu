@@ -4,6 +4,10 @@
 import numpy as np
 import pandas as pd
 
+from services.forecast_realization import (
+    filter_active_power_limit_mask,
+    filter_non_weather_events_for_realization,
+)
 from services.forecast_service import (
     apply_forecast_v2_realization,
     compute_icing_risk_pct,
@@ -174,3 +178,71 @@ def test_v2_level2_icing_matrix_and_dry_cold_distinction():
     # Saat 2 (Orta Buzlanma, yetersiz gözlem): Normal rejime düşer -> 2.0 * 0.99 = 1.98 MWh
     assert np.isclose(df_v2["V2_Realistic_MWh"].iloc[2], 1.98)
     assert bool(df_v2["icing_calibrated"].iloc[2]) is False
+
+
+def test_filter_non_weather_events_preserves_swds_and_cutout():
+    ts = pd.date_range("2026-01-10 00:00", periods=6, freq="10min")
+    df_scada = pd.DataFrame(
+        {
+            "PCTimeStamp": ts,
+            "Turbine": ["WTG01"] * 6,
+            "WindSpeed_ms": [21.0, 22.0, 22.5, 23.0, 23.5, 18.0],
+            "ActivePower_kW": [3000.0, 0.0, 0.0, 0.0, 0.0, 2900.0],
+        }
+    )
+    df_events = pd.DataFrame(
+        {
+            "Turbine": ["WTG01", "WTG01", "WTG01", "WTG01"],
+            "Category": [
+                "Manufacturer",
+                "Unscheduled maintenance",
+                "Environmental",
+                "Utility",
+            ],
+            "Event text": [
+                "Gearbox Oil Pressure Fault",
+                "Pitch Sensor Replacement",
+                "3424 - SWDS High Wind: 22.5m/s",
+                "Storm / High wind cut-out protection",
+            ],
+            "Time from": [ts[1], ts[2], ts[3], ts[4]],
+            "Time to": [ts[1], ts[2], ts[3], ts[4]],
+        }
+    )
+
+    out = filter_non_weather_events_for_realization(
+        df_scada, df_events, time_col="PCTimeStamp", turb_col="Turbine"
+    )
+    kept_ts = set(out["PCTimeStamp"])
+    assert ts[0] in kept_ts  # normal çalışma korunur
+    assert ts[1] not in kept_ts  # Manufacturer arıza çıkarılır
+    assert ts[2] not in kept_ts  # Unscheduled maintenance çıkarılır
+    assert ts[3] in kept_ts  # SWDS High Wind korunur
+    assert ts[4] in kept_ts  # Storm / high wind cut-out korunur
+    assert ts[5] in kept_ts  # normal çalışma korunur
+
+
+def test_filter_active_power_limit_mask():
+    df_scada = pd.DataFrame(
+        {
+            "Turbine": ["WTG01", "WTG01", "WTG01", "WTG01", "WTG01"],
+            "ActivePowerLimit_kW": [0.0, 1500.0, 2990.0, 3000.0, np.nan],
+        }
+    )
+    mask = filter_active_power_limit_mask(
+        df_scada,
+        limit_col="ActivePowerLimit_kW",
+        turb_col="Turbine",
+        rated_kw_by_turb={"WTG01": 3000.0},
+    )
+    assert list(mask) == [False, True, False, False, False]
+
+    # Vestas dinamik takip limiti (ActivePowerLimit_kW = 1570 kW, Theo_kW = 1270 kW -> kısıt değil)
+    mask_theo = filter_active_power_limit_mask(
+        df_scada,
+        limit_col="ActivePowerLimit_kW",
+        turb_col="Turbine",
+        rated_kw_by_turb={"WTG01": 3000.0},
+        theo_kw=np.array([2000.0, 1270.0, 3000.0, 3000.0, 2000.0]),
+    )
+    assert list(mask_theo) == [False, False, False, False, False]

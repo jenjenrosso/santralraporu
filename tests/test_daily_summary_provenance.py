@@ -94,3 +94,18 @@ def test_uretilen_damga_yeni_alanlari_icerir():
     # Aynı çağrı aynı damgayı üretmeli (deterministik, built_at hariç)
     prov2 = daily_build_provenance("2 - Bandirma WPP")
     assert provenance_mismatch(prov, prov2) == []
+
+
+def test_fleet_readers_check_provenance_freshness():
+    """Filo Özeti ve Portföy Performans servisi doğrudan parquet okumadan önce provenance tazeliğini kontrol etmeli."""
+    from pathlib import Path
+    root = Path(__file__).resolve().parent.parent
+    filo_src = (root / "views" / "9_Filo_Ozeti.py").read_text(encoding="utf-8")
+    port_src = (root / "services" / "portfolio_perf_service.py").read_text(encoding="utf-8")
+    assert "is_daily_summary_cache_fresh" in filo_src
+    assert "is_daily_summary_cache_fresh" in port_src
+
+
+def test_is_daily_summary_cache_fresh_for_nonexistent_plant():
+    from loaders.daily_summary_builder import is_daily_summary_cache_fresh
+    assert is_daily_summary_cache_fresh("__nonexistent_test_plant__") is False

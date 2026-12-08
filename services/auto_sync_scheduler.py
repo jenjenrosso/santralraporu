@@ -329,6 +329,21 @@ def _scheduler_loop() -> None:
                 last_meteo_attempt = now_mono
                 _run_sync_subprocess(["--only-meteo"])
 
+            # 2b) Yedek Güvenlik: Harici snapshot daemon çalışmıyorsa geçerli 4-saatlik slotu kontrol et
+            try:
+                from services.forecast_snapshot_service import (
+                    is_snapshot_daemon_alive,
+                    get_latest_snapshot_slot,
+                    capture_all_plants_snapshot,
+                )
+                from repositories.forecast_snapshot_repo import has_snapshot_run
+                if not is_snapshot_daemon_alive(max_age_seconds=240):
+                    s_date, s_label, s_dt = get_latest_snapshot_slot(datetime.datetime.now())
+                    if not has_snapshot_run(s_date, s_label):
+                        capture_all_plants_snapshot(slot_date=s_date, slot_label=s_label, slot_dt=s_dt)
+            except Exception as ex_snap:
+                logger.debug("Snapshot yedek kontrolü atlandı: %s", ex_snap)
+
             # 3) Bir sonraki tetiklemeye kadar uyuma süresini hesapla
             now_dt = datetime.datetime.now()
             epias_wait = (get_next_epias_sync_time(now_dt) - now_dt).total_seconds() + 1.0

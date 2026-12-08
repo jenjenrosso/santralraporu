@@ -14,6 +14,11 @@ from views_forecast.forecast_service import (
     log_forecast_prediction,
     get_or_create_bias_matrix
 )
+from services.forecast_service import (
+    apply_forecast_v2_realization,
+    compute_empirical_realization_profile,
+    compute_icing_realization_matrix,
+)
 
 def render(**kwargs):
     _fh1, _fh2 = st.columns([7, 3])
@@ -170,9 +175,28 @@ def render(**kwargs):
     plant_raw_mwh = df_raw_all.sum(axis=1) / 1000.0
     df_fc["Raw_Plant_Power_MWh"] = plant_raw_mwh.values
     
-    # Auto-log latest forecast
+    # Üretim Tahmini v2 (saha gerçekleşme + buzlanma + cut-out korumalı) tek sefer hesapla
+    v2_profile_df = compute_empirical_realization_profile(plant_id=plant_id, min_samples_per_bin=36)
+    v2_icing_matrix_df = compute_icing_realization_matrix(plant_id=plant_id, min_samples_per_cell=36)
+    df_v2_pre, v2_turb_power = apply_forecast_v2_realization(
+        df_fc=df_fc,
+        turbines=turbines,
+        turb_wind_dict=turb_wind_dict,
+        mapping=mapping,
+        curves=curves,
+        major_constraints=major_constraints,
+        profile_df=v2_profile_df,
+        min_apply_wind=0.0,
+        icing_matrix_df=v2_icing_matrix_df,
+        use_icing_calibration=True,
+    )
+    if df_v2_pre is not None and not df_v2_pre.empty and "V2_Realistic_MWh" in df_v2_pre.columns:
+        df_fc["Plant_Power_kW"] = (df_v2_pre["V2_Realistic_MWh"].to_numpy(dtype=float) * 1000.0)
+
+    # Auto-log latest v2 forecast
+    log_src_power = v2_turb_power if v2_turb_power else turb_power_dict
     for idx_row, dt_val in enumerate(df_fc["time"]):
-        hourly_turb_power[dt_val] = {t: turb_power_dict[t][idx_row] for t in turbines}
+        hourly_turb_power[dt_val] = {t: log_src_power[t][idx_row] for t in turbines if t in log_src_power}
     log_forecast_prediction(plant_id, df_fc, hourly_turb_power)
 
     # Top KPI Metrics
@@ -191,65 +215,36 @@ def render(**kwargs):
     
     st.markdown("---")
     
-    _curr_uname = str((st.session_state.get("user") or {}).get("username", "") or "").strip().lower()
-    _show_v2_tab = (_curr_uname == "mskaraoglu")
     fc_tab_options = [
-        "🌐 Kalibre Edilmiş Santral Üretim Projeksiyonu",
+        "⚡ Üretim Tahmini v2",
         "🎯 Türbin Bazlı Mikro-Kırılım",
         "🧠 Otomatik Düzeltme & Kalibrasyon Matrisi (MOS)",
         "🧭 Rüzgar Yönü & Sektör Dağılımı",
     ]
-    if _show_v2_tab:
-        fc_tab_options.append("⚡ Üretim Tahmini v2")
+    if st.session_state.get("fc_micro_active_tab") not in fc_tab_options:
+        st.session_state["fc_micro_active_tab"] = fc_tab_options[0]
     active_fc_tab = render_horizontal_tabs(
         fc_tab_options,
         key="fc_micro_active_tab"
     )
     st.markdown("<div style='margin-bottom: 14px;'></div>", unsafe_allow_html=True)
-    
-    if active_fc_tab == fc_tab_options[0]:
-        fig = make_subplots(specs=[[{"secondary_y": True}]])
-        fig.add_trace(
-            go.Scatter(
-                x=df_fc["time"], y=df_fc["Plant_Power_MWh"],
-                mode="lines+markers", name="🧠 Kalibre Edilmiş Üretim (MWh)",
-                line=dict(color="#22c55e", width=3),
-                marker=dict(size=5, color="#22c55e"),
-                hovertemplate="Tarih: %{x}<br>Kalibre Tahmin: <b>%{y:,.1f} MWh</b><extra></extra>"
-            ),
-            secondary_y=False
+
+    if active_fc_tab == "⚡ Üretim Tahmini v2":
+        from views_forecast.components.tab_forecast_v2 import render_forecast_v2_tab
+        render_forecast_v2_tab(
+            plant_id=plant_id,
+            df_fc=df_fc,
+            turbines=turbines,
+            turb_wind_dict=turb_wind_dict,
+            mapping=mapping,
+            curves=curves,
+            major_constraints=major_constraints,
+            profile_df=v2_profile_df,
+            icing_matrix_df=v2_icing_matrix_df,
+            df_v2=df_v2_pre,
         )
-        fig.add_trace(
-            go.Scatter(
-                x=df_fc["time"], y=df_fc["Raw_Plant_Power_MWh"],
-                mode="lines", name="🌐 Ham Open-Meteo Üretimi (MWh)",
-                line=dict(color="#64748b", width=2, dash="dash"),
-                hovertemplate="Ham Üretim: <b>%{y:,.1f} MWh</b><extra></extra>"
-            ),
-            secondary_y=False
-        )
-        fig.add_trace(
-            go.Scatter(
-                x=df_fc["time"], y=df_fc["calibrated_wind_speed"],
-                mode="lines", name="Kalibre Edilmiş Rüzgar (m/s)",
-                line=dict(color="#38bdf8", width=2, dash="dot"),
-                hovertemplate="Kalibre Rüzgar: <b>%{y:.2f} m/s</b><extra></extra>"
-            ),
-            secondary_y=True
-        )
-        fig.update_layout(
-            title="Ham Tahmin vs. Geçmiş Gerçekleşme Kalibreli Nihai Üretim Tahmini",
-            xaxis_title="Tarih / Saat",
-            hovermode="x unified",
-            template="plotly_dark",
-            margin=dict(l=40, r=40, t=50, b=40),
-            legend=dict(orientation="h", yanchor="bottom", y=1.02, xanchor="right", x=1)
-        )
-        fig.update_yaxes(title_text="<b>Santral Üretim (MWh)</b>", secondary_y=False)
-        fig.update_yaxes(title_text="<b>Rüzgar Hızı (m/s)</b>", secondary_y=True, showgrid=False)
-        st.plotly_chart(fig, width="stretch")
-        
-    elif active_fc_tab == fc_tab_options[1]:
+
+    elif active_fc_tab == "🎯 Türbin Bazlı Mikro-Kırılım":
         c_sel1, c_sel2 = st.columns([1, 2])
         with c_sel1:
             sel_t = st.selectbox("İncelenecek Türbini Seçiniz:", turbines, key="sel_t_forecast")
@@ -290,7 +285,7 @@ def render(**kwargs):
         fig_t.update_yaxes(title_text="<b>Rüzgar Hızı (m/s)</b>", secondary_y=True, showgrid=False)
         st.plotly_chart(fig_t, width="stretch")
         
-    elif active_fc_tab == fc_tab_options[2]:
+    elif active_fc_tab == "🧠 Otomatik Düzeltme & Kalibrasyon Matrisi (MOS)":
         st.markdown("#### 🧠 Otomatik Kalibrasyon Katsayıları Isı Haritası (16 Sektör x Hız Binleri)")
         st.caption("Yeşil tonlar geçmişte sahanın tahminden daha yüksek rüzgar aldığı sektörleri (+%), kırmızı tonlar ise daha düşük rüzgar aldığı sektörleri (-%) gösterir. Model bu matrisi kullanarak her saati otomatik düzeltir.")
         
@@ -335,7 +330,7 @@ def render(**kwargs):
         )
         st.plotly_chart(fig_heat, width="stretch")
         
-    elif active_fc_tab == fc_tab_options[3]:
+    elif active_fc_tab == "🧭 Rüzgar Yönü & Sektör Dağılımı":
         c_rose1, c_rose2 = st.columns([1, 1])
         with c_rose1:
             fig_rose = go.Figure(go.Barpolar(
@@ -371,18 +366,6 @@ def render(**kwargs):
                 width="stretch",
                 height=380
             )
-
-    elif _show_v2_tab and active_fc_tab == "⚡ Üretim Tahmini v2":
-        from views_forecast.components.tab_forecast_v2 import render_forecast_v2_tab
-        render_forecast_v2_tab(
-            plant_id=plant_id,
-            df_fc=df_fc,
-            turbines=turbines,
-            turb_wind_dict=turb_wind_dict,
-            mapping=mapping,
-            curves=curves,
-            major_constraints=major_constraints,
-        )
 
     st.markdown("---")
     st.markdown("### 📘 Metodoloji & Çalışma Prensibi")

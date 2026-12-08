@@ -106,7 +106,7 @@ def _iec_bin_curve(df, w_col, p_col, temp_col, plant_meta, turbine, use_density)
     return result
 
 
-def _apply_quality_filters(df, p_col):
+def _apply_quality_filters(df, p_col, plant_name=None):
     """Saf-normal, Data_Source, deleted_points filtrelerini uygular."""
     if df is None or df.empty:
         return df
@@ -120,15 +120,28 @@ def _apply_quality_filters(df, p_col):
     if 'Data_Source' in out.columns:
         out = out[out['Data_Source'] == 'Orijinal']
 
-    # Saf-normal filtresi
-    if 'Is_Pure_Normal' in out.columns:
-        out = out[out['Is_Pure_Normal'] == True]
+    # Saf-normal filtresi (eksik/etiketlenmemiş aylarda tüm satırlar False kalmışsa anlık hesapla)
+    if 'Is_Pure_Normal' in out.columns and not out.empty:
+        _pn_mask = out['Is_Pure_Normal'] == True
+        if not bool(_pn_mask.any()) and p_col in out.columns and bool((pd.to_numeric(out[p_col], errors='coerce') > 0).any()):
+            try:
+                from loaders.daily_summary_builder import compute_pure_normal_mask
+                _pn_plant = plant_name or st.session_state.get('selected_plant') or get_default_plant_id()
+                _recomp = compute_pure_normal_mask(out, _pn_plant)
+                if len(_recomp) == len(out):
+                    out = out[_recomp]
+                else:
+                    out = out[_pn_mask]
+            except Exception:
+                out = out[_pn_mask]
+        else:
+            out = out[_pn_mask]
 
     # YAT filtresi
     try:
         from data_processor import filter_curtailment_scada
         _yat_on = st.session_state.get('use_curtailment_filter', True)
-        _yat_plant = st.session_state.get('selected_plant') or get_default_plant_id()
+        _yat_plant = plant_name or st.session_state.get('selected_plant') or get_default_plant_id()
         if _yat_on and not out.empty:
             out = filter_curtailment_scada(out, plant_name=_yat_plant)
     except Exception:
@@ -186,12 +199,55 @@ def render(**ctx):
     )
 
     # ── KONTROL PANELİ ──
-    # Zaman sütununu datetime'a çevir (kopya üzerinde)
+    # Takvim sınırları sol menüdeki 'Son 1 Ay' filtresine takılmaması için doğrudan
+    # diskteki tam scada.parquet tarih aralığından okunur (Parquet metadata ~5 ms).
+    _active_plant_ba = ctx.get("active_plant") or st.session_state.get("selected_plant") or ""
     _ts = pd.to_datetime(df_raw[t_col], errors='coerce')
-    data_min = _ts.min()
-    data_max = _ts.max()
-    data_min_date = data_min.date() if pd.notna(data_min) else datetime.date.today() - datetime.timedelta(days=365)
-    data_max_date = data_max.date() if pd.notna(data_max) else datetime.date.today()
+    _mem_min = _ts.min()
+    _mem_max = _ts.max()
+    _disk_min, _disk_max = None, None
+    _scada_disk_path = ""
+    if _active_plant_ba:
+        try:
+            from config.data_paths import oku_scada
+            from loaders.parquet_loader import get_parquet_date_bounds
+            _scada_disk_path = str(oku_scada(_active_plant_ba))
+            if _scada_disk_path:
+                _disk_min, _disk_max = get_parquet_date_bounds(_scada_disk_path)
+        except Exception as _ex_b:
+            logger.debug("Disk SCADA tarih sınırları alınamadı (%s): %s", _active_plant_ba, _ex_b)
+
+    data_min = _disk_min if _disk_min is not None else _mem_min
+    data_max = _disk_max if _disk_max is not None else _mem_max
+    data_min_date = data_min.date() if hasattr(data_min, 'date') else (data_min if data_min is not None else datetime.date.today() - datetime.timedelta(days=365))
+    data_max_date = data_max.date() if hasattr(data_max, 'date') else (data_max if data_max is not None else datetime.date.today())
+
+    _ba_jump = st.session_state.pop("_pending_ba_jump", None)
+    if isinstance(_ba_jump, dict):
+        _j_turb = _ba_jump.get("turbine")
+        if _j_turb in turbines:
+            st.session_state["ba_turb_sel"] = _j_turb
+            st.session_state[f"ba_op_log_sel_{_j_turb}"] = "— Manuel Tarih Girişi —"
+        elif st.session_state.get("ba_turb_sel") in turbines:
+            st.session_state[f"ba_op_log_sel_{st.session_state['ba_turb_sel']}"] = "— Manuel Tarih Girişi —"
+        _j_date = _ba_jump.get("date")
+        if _j_date is not None:
+            try:
+                if isinstance(_j_date, datetime.datetime):
+                    _parsed_jd = _j_date.date()
+                elif isinstance(_j_date, datetime.date):
+                    _parsed_jd = _j_date
+                elif hasattr(_j_date, "date"):
+                    _parsed_jd = _j_date.date()
+                else:
+                    _parsed_jd = datetime.date.fromisoformat(str(_j_date)[:10])
+                st.session_state["ba_intervention_date"] = max(
+                    data_min_date, min(_parsed_jd, data_max_date)
+                )
+            except Exception as _jd_ex:
+                logger.debug("Bozulma/iyileşme atlama tarihi çözümlenemedi: %s", _jd_ex)
+        if _ba_jump.get("note"):
+            st.session_state["ba_note"] = str(_ba_jump["note"])
 
     col1, col2, col3, col4 = st.columns([2, 2, 1.5, 1.5])
 
@@ -206,7 +262,6 @@ def render(**ctx):
     _op_interventions = []
     try:
         from services.operation_log_service import get_turbine_interventions
-        _active_plant_ba = ctx.get("active_plant") or st.session_state.get("selected_plant") or ""
         if _active_plant_ba:
             _op_interventions = get_turbine_interventions(_active_plant_ba, turbine=selected_turbine)
     except Exception as _op_ex:
@@ -244,7 +299,17 @@ def render(**ctx):
             key=_date_key,
         )
 
-    _window_opts = {"7 Gün": 7, "14 Gün": 14, "30 Gün": 30, "60 Gün": 60, "90 Gün": 90}
+    _window_opts = {
+        "7 Gün": 7,
+        "14 Gün": 14,
+        "30 Gün": 30,
+        "60 Gün": 60,
+        "90 Gün": 90,
+        "180 Gün": 180,
+        "360 Gün": 360,
+        "540 Gün": 540,
+        "720 Gün": 720,
+    }
 
     with col3:
         before_label = st.selectbox(
@@ -273,9 +338,34 @@ def render(**ctx):
     before_start = int_dt - pd.Timedelta(days=before_days)
     after_end    = int_dt + pd.Timedelta(days=after_days)
 
-    # Türbine göre filtrele
-    turb_mask = df_raw['Turbine'] == selected_turbine
-    df_turb = df_raw.loc[turb_mask].copy()
+    # Türbine göre filtrele — pencere bellekteki df_raw sınırlarını aşıyorsa
+    # yalnızca [before_start, after_end] aralığını Parquet pushdown ile diskten oku (RAM dostu)
+    _src_df = df_raw
+    _need_disk_window = (
+        bool(_scada_disk_path)
+        and (
+            pd.isna(_mem_min)
+            or pd.isna(_mem_max)
+            or before_start < pd.Timestamp(_mem_min)
+            or after_end > pd.Timestamp(_mem_max)
+        )
+    )
+    if _need_disk_window:
+        try:
+            from loaders.parquet_loader import load_parquet_cached
+            _win_df = load_parquet_cached(
+                _scada_disk_path,
+                start_date=before_start.date().isoformat(),
+                end_date=after_end.date().isoformat(),
+                copy=False,
+            )
+            if _win_df is not None and not _win_df.empty and 'Turbine' in _win_df.columns:
+                _src_df = _win_df
+        except Exception as _ex_win:
+            logger.debug("Pencere bazlı SCADA okuma atlandı (%s): %s", _active_plant_ba, _ex_win)
+
+    turb_mask = _src_df['Turbine'] == selected_turbine
+    df_turb = _src_df.loc[turb_mask].copy()
     if df_turb.empty:
         st.warning(f"⚠️ {selected_turbine} için veri bulunamadı.")
         return
@@ -283,7 +373,7 @@ def render(**ctx):
     df_turb[t_col] = pd.to_datetime(df_turb[t_col], errors='coerce')
 
     # Kalite filtrelerini uygula (tab_power_curve ile aynı)
-    df_turb = _apply_quality_filters(df_turb, p_col)
+    df_turb = _apply_quality_filters(df_turb, p_col, plant_name=_active_plant_ba)
 
     df_before = df_turb[(df_turb[t_col] >= before_start) & (df_turb[t_col] < int_dt)]
     df_after  = df_turb[(df_turb[t_col] >= int_dt) & (df_turb[t_col] <= after_end)]

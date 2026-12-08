@@ -401,7 +401,7 @@ def generate_case_dossier_pdf(
             ]))
             story.append(h_table)
     else:
-        no_act_p = Paragraph("ℹ️ <i>Bu anomali için henüz sistem üzerinden doğrudan açılmış aktif bir iş emri / e-posta bildirimi bulunmamaktadır. Sağ üstteki 'Doğrudan Mail Gönder' veya ilgili modüller üzerinden iş emri oluşturabilirsiniz.</i>", small_style)
+        no_act_p = Paragraph("ℹ️ <i>Bu anomali için henüz sistem üzerinden açılmış aktif bir aksiyon / iş emri bulunmamaktadır. İlgili modüllerdeki 'Açık Aksiyon Kaydı Oluştur' butonu üzerinden aksiyon başlatabilirsiniz.</i>", small_style)
         story.append(no_act_p)
 
     story.append(Spacer(1, 4 * mm))

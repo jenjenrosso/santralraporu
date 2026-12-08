@@ -152,7 +152,25 @@ def render_plant_selector_and_load_data(key_suffix: str, load_data: bool = True,
 
             loaded_start = st.session_state.get('_loaded_range_start')
             loaded_end = st.session_state.get('_loaded_range_end')
-            if mode_changed:
+            _act_mode = st.session_state.get('active_filter_mode')
+            if plant_changed and _act_mode in ('all', '30d', '7d', '24h'):
+                _desc0 = _desc_plant(active_plant)
+                _desc0['plant'] = active_plant
+                st.session_state['_plant_desc'] = _desc0
+                import datetime as _dt
+                _mn = _desc0.get('min_date')
+                _mx = _desc0.get('max_date') or _dt.date.today()
+                if _act_mode == 'all' and _mn is not None:
+                    eff_start, eff_end = _iso(_mn), _iso(_mx)
+                elif _act_mode == '7d':
+                    eff_start, eff_end = _iso(max(_mn, _mx - _dt.timedelta(days=6)) if _mn else (_mx - _dt.timedelta(days=6))), _iso(_mx)
+                elif _act_mode == '24h':
+                    _now_d = _dt.datetime.now()
+                    eff_start, eff_end = _iso((_now_d - _dt.timedelta(hours=24)).date()), _iso(_now_d.date())
+                else:
+                    eff_start, eff_end = _default_30d()
+                range_gap = True
+            elif mode_changed:
                 eff_start, eff_end = _default_30d()
                 range_gap = True
             elif isinstance(_g, (tuple, list)) and len(_g) >= 2 and _g[0] and _g[1]:
@@ -188,10 +206,12 @@ def render_plant_selector_and_load_data(key_suffix: str, load_data: bool = True,
             st.session_state.pop('df_scada', None)
             st.session_state.pop('df_event', None)
             st.session_state.pop('df_scada_recent', None)
-            st.session_state.pop('global_date_picker_an_initialized', None)
+            if mode_changed:
+                st.session_state.pop('global_date_picker_an_initialized', None)
             st.session_state.pop('_loaded_range_start', None)
             st.session_state.pop('_loaded_range_end', None)
             if plant_changed:
+                st.session_state['_prev_date_picker_for_switch'] = st.session_state.get('global_date_picker')
                 st.session_state.pop('_plant_desc', None)
                 st.session_state.pop('global_date_picker', None)
                 st.session_state.pop('global_start_date', None)
@@ -372,14 +392,20 @@ def render_date_and_engineering_filters(key_suffix: str):
 
     if key_suffix == "an":
         _curr_plant = st.session_state.get('selected_plant', '')
-        if 'global_date_picker_an_initialized' not in st.session_state or st.session_state.get('_loaded_plant_an_last') != _curr_plant:
-            st.session_state['global_date_picker'] = _range_30d
-            st.session_state['global_date_picker_widget_an'] = _range_30d
-            st.session_state['pc_page_date_picker_widget'] = _range_30d
-            st.session_state['active_filter_mode'] = '30d'
-            st.session_state['global_start_date'] = _range_30d[0]
-            st.session_state['global_end_date'] = _range_30d[1]
+        if 'global_date_picker_an_initialized' not in st.session_state:
+            from utils.date_filter_store import set_global_range
+            set_global_range(st.session_state, _range_30d[0], _range_30d[1], '30d')
             st.session_state['global_date_picker_an_initialized'] = True
+            st.session_state['_loaded_plant_an_last'] = _curr_plant
+        elif st.session_state.get('_loaded_plant_an_last') != _curr_plant or 'global_date_picker' not in st.session_state:
+            from utils.date_filter_store import resolve_plant_switch_range
+            resolve_plant_switch_range(
+                st.session_state,
+                {'all': _range_all, '30d': _range_30d, '7d': _range_7d, '24h': _range_24h},
+                _min_d,
+                _max_d,
+                default_mode='30d',
+            )
             st.session_state['_loaded_plant_an_last'] = _curr_plant
     else:
         _plant_df_changed = (st.session_state.get('_date_filter_plant') != _active_p)
@@ -390,11 +416,21 @@ def render_date_and_engineering_filters(key_suffix: str):
             and (_cur_gp[1] < _min_d or _cur_gp[0] > _max_d)
         )
         if 'global_date_picker' not in st.session_state or _plant_df_changed or _out_of_bounds:
-            st.session_state['global_date_picker'] = (_min_d, _max_d)
-            st.session_state['global_start_date'] = _min_d
-            st.session_state['global_end_date'] = _max_d
-            st.session_state[f"global_date_picker_widget_{key_suffix}"] = (_min_d, _max_d)
+            from utils.date_filter_store import resolve_plant_switch_range
+            resolve_plant_switch_range(
+                st.session_state,
+                {'all': _range_all, '30d': _range_30d, '7d': _range_7d, '24h': _range_24h},
+                _min_d,
+                _max_d,
+                default_mode='all',
+            )
             st.session_state['_date_filter_plant'] = _active_p
+
+    _pending_dr = st.session_state.pop('_pending_global_date_range', None)
+    if isinstance(_pending_dr, (tuple, list)) and len(_pending_dr) >= 2 and _pending_dr[0] and _pending_dr[1]:
+        from utils.date_filter_store import set_global_range as _set_gr_pend
+        _p_mode = str(_pending_dr[2]) if len(_pending_dr) >= 3 and _pending_dr[2] else 'custom'
+        _set_gr_pend(st.session_state, _pending_dr[0], _pending_dr[1], _p_mode)
 
     _curr_r = st.session_state.get('global_date_picker', _range_30d if key_suffix == "an" else (_min_d, _max_d))
     if not isinstance(_curr_r, (tuple, list)) or len(_curr_r) < 2:
@@ -495,32 +531,16 @@ def render_date_and_engineering_filters(key_suffix: str):
         ):
             st.rerun()
 
+    # IEC 61400-12-1 Hava Yoğunluğu Düzeltmesi standart olarak her zaman aktiftir (sıcaklık verisi yoksa güvenli fallback).
+    st.session_state['use_air_density_correction'] = True
+    st.session_state['chk_norm_density'] = True
+    apply_density_mode(st.session_state.get('df_event'), True)
+
     _eng_on = sum([
-        1 if st.session_state.get('use_air_density_correction', True) else 0,
         1 if st.session_state.get('use_curtailment_filter', True) else 0,
         1 if st.session_state.get('global_show_scatter', False) else 0,
     ])
-    with st.expander(f"⚙️ İleri Mühendislik & Normalizasyon ({_eng_on}/3 açık)", expanded=False):
-        if 'use_air_density_correction' not in st.session_state:
-            st.session_state['use_air_density_correction'] = True
-        if 'global_air_density_toggle' not in st.session_state:
-            st.session_state['global_air_density_toggle'] = True
-
-        def on_global_air_density_toggle():
-            val = st.session_state.get(f'global_air_density_toggle_{key_suffix}', True)
-            st.session_state['use_air_density_correction'] = val
-            st.session_state['chk_norm_density'] = val
-
-        air_density_toggle = st.toggle(
-            "🌬️ Hava Yoğunluğu Düzeltmesi (IEC 61400-12-1)",
-            value=st.session_state.get('use_air_density_correction', True),
-            key=f"global_air_density_toggle_{key_suffix}",
-            on_change=on_global_air_density_toggle,
-            help="Türbinlerin gerçek rakımı ve 10 dakikalık SCADA dış ortam sıcaklığı kullanılarak IEC 61400-12-1 standardında rüzgar hızı ve güç eğrisi normalizasyonu yapılır."
-        )
-        st.session_state['use_air_density_correction'] = air_density_toggle
-        apply_density_mode(st.session_state.get('df_event'), air_density_toggle)
-
+    with st.expander(f"⚙️ İleri Mühendislik & Normalizasyon ({_eng_on}/2 açık)", expanded=False):
         if 'use_curtailment_filter' not in st.session_state:
             st.session_state['use_curtailment_filter'] = True
         if 'global_curtailment_toggle' not in st.session_state:
@@ -573,8 +593,7 @@ def render_date_and_engineering_filters(key_suffix: str):
             from data_processor import load_turbine_metadata
             st.session_state['turbine_metadata'] = load_turbine_metadata()
 
-        if air_density_toggle:
-            st.markdown("<div style='font-size: 11px; color: #0284c7; background: #e0f2fe; border-left: 3px solid #0284c7; padding: 4px 8px; border-radius: 4px; margin-bottom: 4px;'>⚡ <strong>IEC 61400-12-1 Aktif:</strong> Rüzgar hızları anlık hava yoğunluğu (<i>ρ</i>) ile normalize ediliyor.</div>", unsafe_allow_html=True)
+        st.markdown("<div style='font-size: 11px; color: #0284c7; background: #e0f2fe; border-left: 3px solid #0284c7; padding: 4px 8px; border-radius: 4px; margin-bottom: 4px;'>⚡ <strong>IEC 61400-12-1 Aktif (Standart):</strong> Rüzgar hızları anlık hava yoğunluğu (<i>ρ</i>) ile normalize ediliyor.</div>", unsafe_allow_html=True)
         if curtailment_toggle:
             st.markdown("<div style='font-size: 11px; color: #16a34a; background: #f0fdf4; border-left: 3px solid #16a34a; padding: 4px 8px; border-radius: 4px;'>📉 <strong>YAT / Curtailment Filtresi Aktif:</strong> Talimat saatlerindeki kısıntı bozulmaları filtreleniyor.</div>", unsafe_allow_html=True)
         if not scatter_toggle:

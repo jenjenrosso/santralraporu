@@ -46,21 +46,23 @@ _PERIOD_PALETTE = [
 def _get_plant_scada_date_bounds(
     scada_path: str, file_mtime: float
 ) -> Tuple[Optional[datetime.date], Optional[datetime.date], Optional[str]]:
-    """Diskteki tam scada.parquet dosyasının min/max tarihini yalnızca zaman sütunundan okur."""
+    """Diskteki tam scada.parquet dosyasının min/max tarihini Parquet metadata üzerinden (0 RAM) okur."""
     _ = file_mtime
     if not scada_path or not os.path.exists(scada_path):
         return None, None, None
     try:
         import pyarrow.parquet as pq
-        cols = pq.ParquetFile(scada_path).schema.names
+        from loaders.parquet_loader import get_parquet_date_bounds
+
+        cols = pq.ParquetFile(scada_path).schema_arrow.names
         t_col = next(
             (c for c in cols if any(k in c.lower() for k in ("pctimestamp", "timestamp", "datetime", "date", "time"))),
             cols[0],
         )
-        s = pd.to_datetime(pd.read_parquet(scada_path, columns=[t_col])[t_col], errors="coerce").dropna()
-        if s.empty:
-            return None, None, t_col
-        return s.min().date(), s.max().date(), t_col
+        min_d, max_d = get_parquet_date_bounds(scada_path)
+        if min_d is not None and max_d is not None:
+            return min_d, max_d, t_col
+        return None, None, t_col
     except Exception:
         return None, None, None
 
@@ -76,16 +78,19 @@ def _load_period_slice_from_disk(
     w_col: str,
     p_col: str,
     temp_col: Optional[str],
+    plant_name: str = "",
+    apply_yat: bool = True,
 ) -> pd.DataFrame:
-    """4 GB RAM dostu: scada.parquet'ten yalnızca ilgili türbin, tarih penceresi ve 5-6 sütunu çeker."""
+    """4 GB RAM dostu: scada.parquet'ten yalnızca ilgili türbin, tarih penceresi ve 6-7 sütunu çeker;
+    saf-normal, Gap_Filled, Data_Source ve YAT/Curtailment filtrelerini diğer Power Curve modlarıyla birebir uygular."""
     _ = file_mtime
     if not scada_path or not os.path.exists(scada_path):
         return pd.DataFrame()
     try:
         import pyarrow.parquet as pq
-        avail_cols = set(pq.ParquetFile(scada_path).schema.names)
+        avail_cols = set(pq.ParquetFile(scada_path).schema_arrow.names)
         want_cols = list(dict.fromkeys(
-            c for c in (time_col, "Turbine", w_col, p_col, temp_col, "Is_Pure_Normal")
+            c for c in (time_col, "Turbine", w_col, p_col, temp_col, "Is_Pure_Normal", "Gap_Filled", "Data_Source")
             if c and c in avail_cols
         ))
         run_c = next(
@@ -106,8 +111,29 @@ def _load_period_slice_from_disk(
             return df
         df[time_col] = pd.to_datetime(df[time_col], errors="coerce")
         df = df[(df[time_col].dt.date >= start_d) & (df[time_col].dt.date <= end_d)]
-        if "Is_Pure_Normal" in df.columns:
-            df = df[df["Is_Pure_Normal"] == True]  # noqa: E712
+        if df.empty:
+            return df
+        if "Data_Source" in df.columns:
+            df = df[df["Data_Source"] == "Orijinal"]
+        if "Gap_Filled" in df.columns:
+            df = df[~df["Gap_Filled"].fillna(False).astype(bool)]
+        if "Is_Pure_Normal" in df.columns and not df.empty:
+            _pn_m = df["Is_Pure_Normal"] == True  # noqa: E712
+            if not bool(_pn_m.any()) and p_col in df.columns and bool((pd.to_numeric(df[p_col], errors="coerce") > 0).any()):
+                try:
+                    from loaders.daily_summary_builder import compute_pure_normal_mask
+                    _rec = compute_pure_normal_mask(df, plant_name or get_default_plant_id())
+                    df = df[_rec] if len(_rec) == len(df) else df[_pn_m]
+                except Exception:
+                    df = df[_pn_m]
+            else:
+                df = df[_pn_m]
+        if apply_yat and not df.empty and plant_name:
+            try:
+                from data_processor import filter_curtailment_scada
+                df = filter_curtailment_scada(df, time_col=time_col, plant_name=plant_name)
+            except Exception:
+                pass
         return df.reset_index(drop=True)
     except Exception:
         return pd.DataFrame()
@@ -348,11 +374,22 @@ def render(**ctx) -> None:
         except Exception:
             pass
 
+    _apply_yat_cmp = bool(st.session_state.get("use_curtailment_filter", True))
     loaded_periods: List[Dict[str, Any]] = []
     with st.spinner(f"{n_periods} dönem için IEC 0.5 m/s güç eğrileri hesaplanıyor..."):
         for sp in period_specs:
             df_p = _load_period_slice_from_disk(
-                scada_path, file_mtime, sel_turb, sp["start"], sp["end"], disk_time_col, w_col, p_col, temp_col
+                scada_path,
+                file_mtime,
+                sel_turb,
+                sp["start"],
+                sp["end"],
+                disk_time_col,
+                w_col,
+                p_col,
+                temp_col,
+                plant_name=active_plant,
+                apply_yat=_apply_yat_cmp,
             )
             b_p = (
                 _iec_bin_curve(df_p, w_col, p_col, temp_col, plant_meta, sel_turb, use_density)
@@ -427,8 +464,8 @@ def render(**ctx) -> None:
                     "Karşılaştırılan Dönem": f"{p['icon']} {p['label']}",
                     "Temiz Dilim (10-dk)": f"{p['rows']:,}",
                     f"Ağırlıklı Fark vs D{base_p['idx']} (%)": round(m["weighted_dp_pct"], 2) if m["weighted_dp_pct"] is not None else None,
-                    f"Ort. Güç Farkı ΔP (kW)": round(m["mean_dp_kw"], 1) if m["mean_dp_kw"] is not None else None,
-                    f"X-Ekseni Kayması Δv (m/s)": round(m["mean_dv_ms"], 3) if m["mean_dv_ms"] is not None else None,
+                    "Ort. Güç Farkı ΔP (kW)": round(m["mean_dp_kw"], 1) if m["mean_dp_kw"] is not None else None,
+                    "X-Ekseni Kayması Δv (m/s)": round(m["mean_dv_ms"], 3) if m["mean_dv_ms"] is not None else None,
                     "Durum": m["verdict"],
                 }
             )

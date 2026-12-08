@@ -108,3 +108,70 @@ def get_open_meteo_data(plant_name, lat, lon, start_time, end_time):
     
     return res
 
+
+def fill_missing_temp_from_local_cache(
+    timestamps,
+    temp_values,
+    plant_name: str,
+    fallback_c: float = 15.0,
+    cache_path: str | None = None,
+) -> np.ndarray:
+    """SCADA sıcaklık serisindeki eksik (NaN) değerleri ağa çıkmadan yalnızca yereldeki
+    open_meteo_cache.parquet üzerinden (saatlik Temperature eşlemesiyle) tamamlar;
+    kalan boşluklar için fallback_c (15.0 °C) uygular.
+    """
+    n_rows = len(timestamps) if timestamps is not None else 0
+    if n_rows == 0:
+        return np.array([], dtype=float)
+
+    if temp_values is None:
+        t_arr = np.full(n_rows, np.nan, dtype=float)
+    else:
+        t_arr = pd.to_numeric(pd.Series(temp_values), errors="coerce").to_numpy(dtype=float, copy=True)
+
+    na_mask = ~np.isfinite(t_arr)
+    if not na_mask.any():
+        return t_arr
+
+    if cache_path is None:
+        base_dir = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+        try:
+            from config.data_paths import oku_ortak as _dp_ortak
+            cache_path = str(_dp_ortak("open_meteo_cache.parquet"))
+        except Exception:
+            cache_path = os.path.join(base_dir, "data", "open_meteo_cache.parquet")
+
+    if plant_name and cache_path and os.path.exists(cache_path):
+        try:
+            try:
+                om = pd.read_parquet(
+                    cache_path,
+                    columns=["Plant", "PCTimeStamp", "Temperature"],
+                    filters=[("Plant", "==", plant_name)],
+                )
+            except Exception:
+                om = pd.read_parquet(cache_path, columns=["Plant", "PCTimeStamp", "Temperature"])
+                om = om[om["Plant"] == plant_name]
+
+            if not om.empty:
+                om = om.copy()
+                om["_hr"] = pd.to_datetime(om["PCTimeStamp"], errors="coerce").dt.floor("h")
+                om["Temperature"] = pd.to_numeric(om["Temperature"], errors="coerce")
+                om = om.dropna(subset=["_hr", "Temperature"]).drop_duplicates(subset=["_hr"], keep="last")
+                if not om.empty:
+                    hr_map = om.set_index("_hr")["Temperature"]
+                    req_hrs = pd.to_datetime(pd.Series(timestamps), errors="coerce").dt.floor("h")
+                    mapped = req_hrs[na_mask].map(hr_map).to_numpy(dtype=float)
+                    valid_om = np.isfinite(mapped)
+                    if valid_om.any():
+                        na_idx = np.flatnonzero(na_mask)
+                        t_arr[na_idx[valid_om]] = mapped[valid_om]
+        except Exception as exc:
+            logger.debug("Yerel Open-Meteo sıcaklık tamamlama atlandı (%s): %s", plant_name, exc)
+
+    still_na = ~np.isfinite(t_arr)
+    if still_na.any():
+        t_arr[still_na] = float(fallback_c)
+    return t_arr
+
+

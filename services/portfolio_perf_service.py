@@ -49,9 +49,10 @@ def _discover_daily_summaries() -> List[Tuple[str, str, float]]:
     base = Path("data") / "santraller"
     if not base.exists():
         return []
+    from views.components.fleet_mode_loader import _is_excluded_plant_dir
     found: List[Tuple[str, str, float]] = []
     for p_dir in sorted(base.iterdir()):
-        if not p_dir.is_dir() or p_dir.name == "Tümü":
+        if not p_dir.is_dir() or _is_excluded_plant_dir(p_dir.name):
             continue
         ds = p_dir / "daily_summary.parquet"
         if ds.exists():
@@ -122,16 +123,21 @@ def _load_portfolio_perf_cached(
 
     _DS_NEEDED_COLS = (
         "Date", "Turbine", "Prod_MWh", "Prod_Clip_MWh", "Internal_Cons_MWh",
-        "Theo_MWh", "Theo_MWh_IEC", "Down_Hours", "Run_Hours", "Has_Run_Counter",
-        "Fault_Count", "Wind_Mean", "Down_Loss_MWh", "Down_Loss_MWh_IEC",
-        "Down_Loss_MWh_Standart", "Event_Down_Loss_MWh", "Event_Down_Loss_MWh_IEC",
+        "Scada_Count", "Theo_MWh", "Theo_MWh_IEC", "Down_Hours", "Run_Hours",
+        "Has_Run_Counter", "External_Grid_Hours", "Fault_Count", "Wind_Mean",
+        "Down_Loss_MWh", "Down_Loss_MWh_IEC", "Down_Loss_MWh_Standart",
+        "Event_Down_Loss_MWh", "Event_Down_Loss_MWh_IEC",
         "Micro_Down_Loss_MWh", "Micro_Down_Loss_MWh_IEC", "Curtail_Loss_MWh",
         "Curtail_Loss_MWh_IEC", "Underperf_MWh", "Underperf_MWh_IEC", "Overperf_MWh", "Overperf_MWh_IEC",
     )
 
+    from loaders.daily_summary_builder import is_daily_summary_cache_fresh, get_or_load_daily_summary
+
     for plant_id, ds_path, _mt in file_sig:
         sname = short_plant_name(plant_id)
         try:
+            if not is_daily_summary_cache_fresh(plant_id):
+                get_or_load_daily_summary(plant_id)
             import pyarrow.parquet as _pq
             _avail = set(_pq.ParquetFile(ds_path).schema_arrow.names)
             _sel_cols = [c for c in _DS_NEEDED_COLS if c in _avail]
@@ -184,6 +190,8 @@ def _load_portfolio_perf_cached(
                         "Display_Label": f"{t_str} - {sname}",
                         "Availability_Pct": float(tr["Availability_Pct"]),
                         "Downtime_Hours": float(tr["Downtime_Hours"]),
+                        "Effective_Avail_Hours": float(tr.get("Effective_Avail_Hours", 0.0)),
+                        "Period_Hours": float(tr.get("Period_Hours", float(tr["Covered_Days"]) * 24.0)),
                         "Capacity_Factor_Pct": float(tr["Capacity_Factor_Pct"]),
                         "Production_MWh": float(tr["Production_MWh"]),
                         "Mean_Wind": float(tr["Mean_Wind"]),

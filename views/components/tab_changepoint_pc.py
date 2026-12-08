@@ -1,0 +1,206 @@
+# -*- coding: utf-8 -*-
+"""
+Power Curve Rejim Değişimi (Bozulma & İyileşme Başlangıç Tarihi Tespiti) Sekmesi
+"""
+from __future__ import annotations
+
+import pandas as pd
+import plotly.graph_objects as go
+import streamlit as st
+
+from services.pc_changepoint_service import analyze_plant_changepoints
+
+
+def render_changepoint_pc_tab(
+    plant_id: str,
+    turbines: list,
+) -> None:
+    st.markdown(
+        """
+        <div style="background: linear-gradient(135deg, rgba(15,45,89,0.06) 0%, rgba(2,132,199,0.08) 100%);
+                    border-left: 4px solid #007BC0; padding: 11px 16px; border-radius: 8px; margin-bottom: 14px;">
+            <span style="font-size: 14px; font-weight: 700; color: #0F2D59;">
+                📉 Performans Bozulma &amp; İyileşme Başlangıç Tarihi Tespiti (Change-Point Analysis)
+            </span><br>
+            <span style="font-size: 12.5px; color: #475569;">
+                Türbinin tüm geçmiş günlerini istatistiksel rejim ayrıştırmasıyla (Binary Segmentation + Welch t-testi) tarar;
+                kalıcı performans düşüşlerinin (📉 Bozulma) ve bakım/kalibrasyon sonrası toparlanmaların (📈 İyileşme)
+                başladığı kesin tarihleri tespit eder.
+            </span>
+        </div>
+        """,
+        unsafe_allow_html=True,
+    )
+
+    if not plant_id or plant_id == "Tümü":
+        st.info("Lütfen analiz için spesifik bir santral seçiniz.")
+        return
+
+    c1, c2, c3, c4 = st.columns([1.0, 1.3, 1.1, 1.0])
+    with c1:
+        sel_turb = st.selectbox("🔍 İncelenecek Türbin:", turbines, key="cp_turb_sel")
+    with c2:
+        _mode_opts = {
+            "Mutlak Teorik PC Sapması (%)": "absolute",
+            "Eş-Model Filo Medyanına Göre (Mevsim Etkisiz)": "peer_relative",
+        }
+        _mode_lbl = st.selectbox(
+            "📐 Kıyaslama Referansı:",
+            options=list(_mode_opts.keys()),
+            index=0,
+            key="cp_baseline_mode",
+            help="Eş-Model Filo Medyanı seçeneği aynı güç eğrisine sahip kardeş türbinlerin günlük medyanını düşerek rüzgar/mevsim kaynaklı genel kaymaları eler.",
+        )
+        baseline_mode = _mode_opts[_mode_lbl]
+    with c3:
+        min_delta_pct = st.slider(
+            "Min. Kalıcı Sapma Değişimi (Puan %)",
+            min_value=1.0,
+            max_value=6.0,
+            value=1.5,
+            step=0.5,
+            key="cp_min_delta",
+        )
+    with c4:
+        min_seg_days = st.selectbox(
+            "Min. Rejim Süresi (Gün)",
+            options=[15, 25, 45, 60],
+            index=1,
+            key="cp_min_days",
+        )
+
+    res_all = analyze_plant_changepoints(
+        plant_id=plant_id,
+        min_segment_days=int(min_seg_days),
+        min_delta_pct=float(min_delta_pct),
+        baseline_mode=baseline_mode,
+    )
+
+    by_turb = res_all.get("by_turbine", {})
+    t_res = by_turb.get(str(sel_turb))
+
+    if not t_res or t_res["daily_df"].empty:
+        st.warning(f"**{sel_turb}** için günlük performans özet verisi bulunamadı.")
+    else:
+        ddf = t_res["daily_df"]
+        cps = t_res["changepoints"]
+        regimes = t_res["regimes"]
+
+        fig = go.Figure()
+        fig.add_trace(
+            go.Scatter(
+                x=ddf["Date"],
+                y=ddf["Net_Dev_Pct"],
+                mode="lines",
+                name="Günlük Sapma (%)",
+                line=dict(color="rgba(100,116,139,0.28)", width=1),
+                hovertemplate="%{x|%d.%m.%Y}<br>Günlük Sapma: <b>%{y:+.1f}%</b><extra></extra>",
+            )
+        )
+        fig.add_trace(
+            go.Scatter(
+                x=ddf["Date"],
+                y=ddf["Rolling_14d_Pct"],
+                mode="lines",
+                name="14 Günlük Kayan Ort. (%)",
+                line=dict(color="#0284c7", width=2, dash="dot"),
+                hovertemplate="%{x|%d.%m.%Y}<br>14g Ort.: <b>%{y:+.2f}%</b><extra></extra>",
+            )
+        )
+        fig.add_trace(
+            go.Scatter(
+                x=ddf["Date"],
+                y=ddf["Regime_Mean_Pct"],
+                mode="lines",
+                name="Rejim Seviyesi (%)",
+                line=dict(color="#F47B20", width=3),
+                hovertemplate="%{x|%d.%m.%Y}<br>Rejim Ort.: <b>%{y:+.2f}%</b><extra></extra>",
+            )
+        )
+        fig.add_hline(y=0.0, line_dash="dash", line_color="#64748b", opacity=0.5)
+
+        for cp in cps:
+            line_col = "#dc2626" if "Bozulma" in cp["direction"] else "#16a34a"
+            x_dt = pd.Timestamp(cp["date"])
+            fig.add_vline(x=x_dt, line_dash="dash", line_color=line_col, line_width=2)
+            fig.add_annotation(
+                x=x_dt,
+                y=1.02,
+                yref="paper",
+                text=f"<b>{cp['direction']}</b><br>{cp['date_str']} ({cp['delta_pct']:+.1f}p)",
+                showarrow=False,
+                font=dict(size=10.5, color=line_col),
+                bgcolor="rgba(255,255,255,0.92)",
+                bordercolor=line_col,
+                borderwidth=1,
+            )
+
+        _y_title = (
+            "Eş-Model Filo Medyanından Fark (Puan %)"
+            if baseline_mode == "peer_relative"
+            else "Temiz Çalışma Net Sapması (%) [(Fiili − Teorik) / Teorik]"
+        )
+        fig.update_layout(
+            title=f"<b>{sel_turb} — Geçmiş Performans Rejimleri ve Kırılma Tarihleri</b>",
+            xaxis_title="Tarih",
+            yaxis_title=_y_title,
+            height=420,
+            margin=dict(t=75, b=40, l=45, r=25),
+            legend=dict(orientation="h", yanchor="bottom", y=1.02, xanchor="right", x=1),
+            hovermode="x unified",
+        )
+        st.plotly_chart(fig, width="stretch")
+
+        if cps:
+            st.markdown(f"#### 🎯 {sel_turb} İçin Tespit Edilen Kırılma Noktaları ({len(cps)} adet)")
+            cp_rows = [
+                {
+                    "Kırılma Tarihi": cp["date_str"],
+                    "Durum": cp["direction"],
+                    "Öncesi Ort. Sapma (%)": f"{cp['before_pct']:+.2f}%",
+                    "Sonrası Ort. Sapma (%)": f"{cp['after_pct']:+.2f}%",
+                    "Kalıcı Fark (Puan)": f"{cp['delta_pct']:+.2f}",
+                    "İstatistiksel Güven (|t|)": cp["t_stat"],
+                }
+                for cp in cps
+            ]
+            st.dataframe(pd.DataFrame(cp_rows), width="stretch", hide_index=True)
+
+            j1, j2 = st.columns([2.2, 1.5])
+            with j1:
+                sel_cp_idx = st.selectbox(
+                    "Müdahale / Power Curve Kıyaslamasına Aktarılacak Tarih:",
+                    options=list(range(len(cps))),
+                    format_func=lambda idx: (
+                        f"{cps[idx]['date_str']} · {cps[idx]['direction']} "
+                        f"({cps[idx]['before_pct']:+.1f}% → {cps[idx]['after_pct']:+.1f}%)"
+                    ),
+                    key="cp_jump_idx",
+                )
+            with j2:
+                st.markdown("<div style='margin-top:26px;'></div>", unsafe_allow_html=True)
+                if st.button("🔄 Bu Tarihle Öncesi / Sonrası Eğriyi Aç →", type="primary", width="stretch", key="cp_jump_btn"):
+                    picked = cps[sel_cp_idx]
+                    st.session_state["_pending_ba_jump"] = {
+                        "turbine": str(sel_turb),
+                        "date": picked["date"],
+                        "note": f"{picked['direction']} Kırılma Tespiti ({picked['before_pct']:+.1f}% → {picked['after_pct']:+.1f}%)",
+                    }
+                    st.session_state["_pending_unified_pc_view_sel"] = "🔄 Müdahale Öncesi / Sonrası Karşılaştırması"
+                    st.rerun()
+        else:
+            st.success(f"✅ **{sel_turb}** için seçili hassasiyette (±{min_delta_pct:.1f} puan) kalıcı rejim kırılması tespit edilmedi; türbin kararlı çalışmış.")
+
+        if regimes:
+            with st.expander("📋 Dönemsel Rejim Özeti", expanded=False):
+                st.dataframe(pd.DataFrame(regimes), width="stretch", hide_index=True)
+
+    # Tüm Santral Taraması
+    st.markdown("---")
+    summary_rows = res_all.get("summary_rows", [])
+    with st.expander(f"🌐 Tüm Santral Türbinleri — Otomatik Bozulma / İyileşme Taraması ({len(summary_rows)} kırılma)", expanded=False):
+        if not summary_rows:
+            st.caption("Seçili kriterlerde hiçbir türbinde kalıcı kırılma saptanmadı.")
+        else:
+            df_sum = pd.DataFrame(summary_rows).drop(columns=["_sort_date"], errors="ignore")
+            st.dataframe(df_sum, width="stretch", hide_index=True)

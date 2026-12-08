@@ -26,13 +26,17 @@ MONTH_NAMES = {
 from views.yonetici_ozeti.kpi_and_context import _natural_sort_key, _get_turbine_rated_mw
 
 @st.dialog("Türbin Bazlı Performans Tablosu", width="large")
-def show_turbine_cards_popup(df_daily_sub, df_scada, df_event, period_hours, pc_mapping, pc_curves):
+def show_turbine_cards_popup(df_daily_sub, df_scada, df_event, period_hours, pc_mapping, pc_curves, fleet_turbine_df=None):
     """Tüm türbinlerin performans kutucuklarını modal içinde vektörel hızla render eder."""
     st.markdown("<h4 style='margin-top:0px;'>Tüm Türbinlerin Performans Kutucukları</h4>", unsafe_allow_html=True)
 
     run_col = next((c for c in df_scada.columns if any(k in c.lower() for k in ['hourcounters average run', 'run avg', 'run_hours'])), None) if (df_scada is not None and not df_scada.empty) else None
 
-    if not df_daily_sub.empty:
+    if fleet_turbine_df is not None and not fleet_turbine_df.empty:
+        df_popup = fleet_turbine_df.sort_values(
+            by=['Plant_Short', 'Raw_Turbine'] if 'Plant_Short' in fleet_turbine_df.columns and 'Raw_Turbine' in fleet_turbine_df.columns else ['Turbine']
+        ).reset_index(drop=True)
+    elif not df_daily_sub.empty:
         from services.kpi_engine import compute_turbine_kpis
         _active_p = st.session_state.get('selected_plant', '')
         t_grp = compute_turbine_kpis(
@@ -135,7 +139,7 @@ def show_turbine_cards_popup(df_daily_sub, df_scada, df_event, period_hours, pc_
                 st.markdown(card_html, unsafe_allow_html=True)
 
 
-def render_executive_overview_widgets(metrics, df_daily_sub, df_scada, df_event, period_hours, pc_mapping, pc_curves):
+def render_executive_overview_widgets(metrics, df_daily_sub, df_scada, df_event, period_hours, pc_mapping, pc_curves, fleet_turbine_df=None):
     """
     Kullanıcının talep ettiği Seçenek 1 (Total Energy Losses by Categories) pasta grafiği
     ile Capacity Factor ve Availability yarı-dairesel gösterge kartlarını responsive olarak çizer.
@@ -145,7 +149,10 @@ def render_executive_overview_widgets(metrics, df_daily_sub, df_scada, df_event,
         st.markdown("<div style='padding-top: 6px;'><span style='font-size: 16px; font-weight: 800; color: #0f172a;'>⚡ Santral Performans, Kapasite ve Kayıp Özeti</span></div>", unsafe_allow_html=True)
     with c_btn2:
         if st.button("📊 Türbin Bazlı Performans Kartları (Aç)", width="stretch", type="primary"):
-            show_turbine_cards_popup(df_daily_sub, df_scada, df_event, period_hours, pc_mapping, pc_curves)
+            show_turbine_cards_popup(
+                df_daily_sub, df_scada, df_event, period_hours, pc_mapping, pc_curves,
+                fleet_turbine_df=fleet_turbine_df,
+            )
 
     st.markdown("<div style='margin-top: 4px; margin-bottom: 12px;'></div>", unsafe_allow_html=True)
 
@@ -325,18 +332,28 @@ def render_kpi_cards(metrics):
     # Fizik bekçisi: hesap "çalıştı ama saçma üretti" ise kartları basmadan önce uyar.
     # Değerler değiştirilmez; yalnızca mühendislik uyarısı gösterilir (no-fudging).
     for _issue in (metrics.get('sanity_issues') or []):
+        if _issue.get('code') == 'THEO_OEM_DIVERGENCE':
+            continue
         if _issue.get('severity') == 'critical':
             st.error(_issue.get('message', ''))
         else:
             st.warning(_issue.get('message', ''))
+
+    is_open_meteo_loss = metrics.get('loss_source') == 'event_open_meteo'
+    if is_open_meteo_loss:
+        st.info(
+            "ℹ️ **SCADA Verisi Yok:** Seçili dönemde 10 dakikalık SCADA verisi bulunmadığı için "
+            "Arıza & Majör Hasar Kaybı **Event Log + Open-Meteo** üzerinden, Emre Amadelik ise "
+            "**Event Log duruş sürelerinden** hesaplanmıştır."
+        )
 
     # 1. Satır: Potansiyel, Net Üretim, Toplam Kayıp, Majör Hasar, Türbin Arızası ve YAT (6 kart)
     cols_row1 = st.columns(6)
     with cols_row1[0]:
         render_metric_card("Possible Power", f"{val_poss:,.1f}", "MWh", "purple", subtitle="Kayıpsız teorik brüt potansiyel")
     with cols_row1[1]:
-        net_val = metrics['total_production_mwh']
-        render_metric_card("Toplam Üretim (Net)", f"{net_val:,.1f}", "MWh", "blue", subtitle="Şebekeye verilen fiili üretim")
+        gross_val = metrics.get('total_gross_prod_mwh', metrics['total_production_mwh'])
+        render_metric_card("Toplam Üretim (Brüt)", f"{gross_val:,.1f}", "MWh", "blue", subtitle="Türbin toplam brüt üretimi")
     with cols_row1[2]:
         render_metric_card(
             "Toplam Kayıp",
@@ -355,7 +372,11 @@ def render_kpi_cards(metrics):
             subtitle=sub_maj
         )
     with cols_row1[4]:
-        sub_down = "Majör hariç türbin arıza duruşları · Dilim (SCADA)"
+        sub_down = (
+            "Majör hariç türbin arıza duruşları · Event Log + Open-Meteo"
+            if is_open_meteo_loss
+            else "Majör hariç türbin arıza duruşları · Dilim (SCADA)"
+        )
         render_metric_card(
             "Arıza Duruş Kaybı",
             f"{routine_down_mwh:,.1f}",
@@ -397,7 +418,15 @@ def render_kpi_cards(metrics):
     with cols_row2[2]:
         render_metric_card("Overperformance Gain", f"{metrics['total_overperf_mwh']:,.1f}", "MWh", "green", subtitle="Referans eğri üzeri üretim kazancı")
     with cols_row2[3]:
-        render_metric_card("Toplam Duruş", f"{metrics['total_downtime_hours']:,.0f} Saat", "", "orange", subtitle="Günlük özet (olay süreleri günlere bölünür)")
+        _down_h = float(metrics.get('total_downtime_hours', 0.0) or 0.0)
+        _ext_h = float(metrics.get('external_grid_hours', 0.0) or 0.0)
+        _tot_all_down_h = _down_h + _ext_h
+        _sub_dur = (
+            f"Arıza/Bakım: {_down_h:,.0f} + YAT/RCS: {_ext_h:,.0f} sa"
+            if _ext_h > 0.1
+            else "Günlük özet (olay süreleri günlere bölünür)"
+        )
+        render_metric_card("Toplam Duruş", f"{_tot_all_down_h:,.0f} Saat", "", "orange", subtitle=_sub_dur)
     with cols_row2[4]:
         avail_src = metrics.get('availability_source', 'scada_counter')
         if avail_src == 'event_log':
@@ -425,38 +454,46 @@ def render_methodology_guide(active_plant, date_str, metrics):
     """Metodoloji ve matematiksel hesaplama ilkeleri dokümantasyonunu çizer."""
     with st.expander("📚 Metodoloji & Matematiksel Hesaplama Detayları (Borusan EnBW Standartları)", expanded=False):
         st.markdown(r"""
-### 1. ⚙️ Enerji & Duruş Bütünlüğü Prensibi (Energy Balance)
-$$E_{\text{potansiyel}} = E_{\text{fiili}} + E_{\text{arıza/duruş}} + E_{\text{YAT/kısıntı}} + E_{\text{dahili derate}} + E_{\text{saf performans}}$$
+### 1. ⚙️ Enerji & Duruş Bütünlüğü Prensibi (IEC 61400-26)
+$$E_{\text{olası}} = E_{\text{brüt üretim}} + E_{\text{arıza/duruş}} + E_{\text{YAT/kısıntı}} + E_{\text{dahili derate}} + E_{\text{saf performans}} - E_{\text{overperf}}$$
 
 ---
 
 ### 2. 📐 Detaylı Metrik Formülleri
-* **Fiili Üretim:** $E_{\text{fiili}} = \sum P_{\text{aktif}}(t) \times \left(\frac{10}{60 \times 1000}\right) \quad [\text{MWh}]$
-* **IEC 61400-12 Hava Yoğunluğu Düzeltmesi:** $v_{\text{norm}} = v_{\text{scada}} \times \left(\frac{\rho}{1.225}\right)^{1/3}$
-* **Possible Power (Calculated):** $E_{\text{olasi}} = \sum \text{PowerCurve}(v_{\text{norm}}(t)) \times \left(\frac{10}{60 \times 1000}\right)$
-* **Arıza / Duruş Kaybı:** Şebeke/talimat duruşları hariç, gerçek türbin arıza ve bakım anlarındaki üretim kaybı.
-* **YAT / Curtailment Kaybı:** TEİAŞ/YAT talimat aralıklarındaki RCS durdurmaları ve aktif güç kısıntıları.
+* **Brüt Üretim:** $E_{\text{brüt}} = \sum \max\left(0, P_{\text{aktif}}(t)\right) \times \left(\frac{10}{60 \times 1000}\right) \quad [\text{MWh}]$
+* **IEC 61400-12-1 Hava Yoğunluğu Düzeltmesi:** $v_{\text{norm}} = v_{\text{scada}} \times \left(\frac{\rho}{1.225}\right)^{1/3}$
+* **Possible Power (Calculated):** $E_{\text{olası}} = \sum \text{PowerCurve}(v_{\text{norm}}(t)) \times \left(\frac{10}{60 \times 1000}\right)$
+* **Arıza / Duruş Kaybı:** Şebeke/talimat duruşları hariç, türbin arıza ve bakım anlarındaki üretim kaybı (*Majör Hasar + Rutin Arıza* olarak ayrıştırılır).
+* **YAT / Curtailment Kaybı:** TEİAŞ/YAT talimat aralıklarındaki RCS durdurmaları ve harici aktif güç kısıntıları.
 * **Derate (Kısıntı) Kaybı:** Talimat harici dahili/operasyonel sıcaklık, kablo ve türbin koruma kısıntıları.
-* **Saf Underperformance Loss:** $E_{\text{saf}} = \sum_{t \in \text{Temiz Çalışma}} \max\left(0, P_{\text{Teorik}} - P_{\text{Fiili}}\right) \times \left(\frac{10}{60 \times 1000}\right)$
-* **Utility Availability (SCADA Run Oranı):** $A = \left(\frac{\sum \text{SCADA Run Saati}}{\text{Dönem Saati} \times N_{\text{türbin}}}\right) \times 100 \quad [\%]$
+* **Saf Performans Kaybı (Underperformance):** $E_{\text{saf}} = \sum_{t \in \text{Temiz Çalışma}} \max\left(0, P_{\text{Teorik}} - P_{\text{Fiili}}\right) \times \left(\frac{10}{60 \times 1000}\right)$
+* **Overperformance Gain:** $E_{\text{overperf}} = \sum \max\left(0, P_{\text{Fiili}} - P_{\text{Teorik}}\right) \times \left(\frac{10}{60 \times 1000}\right)$
+* **Utility Availability (Hibrit Motor):**
+  - *Sayaçlı Türbinler (Vestas):* $A = \left(\frac{\sum (\text{Run Saati} + \text{YAT/RCS Saati})}{\text{Dönem Saati} \times N_{\text{türbin}}}\right) \times 100 \quad [\%]$
+  - *Sayaçsız Türbinler (Gamesa, Siemens, Nordex, GE, vb.):* $A = \left(1 - \frac{\sum \text{Arıza/Bakım Duruş Saati}}{\text{Dönem Saati} \times N_{\text{türbin}}}\right) \times 100 \quad [\%]$
+* **Kapasite Faktörü & Filo Ağırlıklandırması:**
+  - *Tekil Santral:* $\text{CF} = \frac{E_{\text{brüt}}}{P_{\text{kurulu}} \times \text{Kapsanan Gün} \times 24} \times 100 \quad [\%]$
+  - *Filo Modu:* $\text{CF}_{\text{filo}} = \frac{\sum_p E_{\text{brüt},p}}{\sum_p (P_{\text{kurulu},p} \times \text{Gün}_p \times 24)} \times 100$, $\quad A_{\text{filo}} = \frac{\sum_p H_{\text{emre amade},p}}{\sum_p (N_p \times \text{Gün}_p \times 24)} \times 100$
 """)
 
         curt_disp = metrics.get('total_curtail_mwh', 0.0)
         c_down_disp = metrics.get('curtail_down_mwh', 0.0)
         c_der_disp = metrics.get('curtail_derate_mwh', 0.0)
         der_disp = metrics.get('total_derate_mwh', 0.0)
-        ev_down_disp = metrics.get('total_event_down_mwh', metrics['total_lost_mwh'])
-        micro_down_disp = metrics.get('total_micro_down_mwh', 0.0)
+        maj_disp = float(metrics.get('total_major_down_mwh', 0.0) or 0.0)
+        over_disp = float(metrics.get('total_overperf_mwh', 0.0) or 0.0)
+        cf_disp = float(metrics.get('capacity_factor_pct', 0.0) or 0.0)
 
         st.markdown(f"""
 ---
 ### 3. 🎯 {active_plant} Saha Sayısal Doğrulama Özeti ({date_str})
-* **Toplam Fiili Üretim:** `{metrics['total_production_mwh']:,.1f} MWh`
-* **Arıza Duruş Kaybı (Net Arızalar):** `{metrics['total_lost_mwh']:,.1f} MWh` *({metrics['total_downtime_hours']:,.0f} saatlik duruş)*
+* **Possible Power (Calculated):** `{metrics['total_possible_mwh']:,.1f} MWh`
+* **Toplam Üretim (Brüt):** `{metrics['total_production_mwh']:,.1f} MWh` *(Kapasite Faktörü: `%{cf_disp:.2f}`)*
+* **Arıza Duruş Kaybı (Toplam):** `{metrics['total_lost_mwh']:,.1f} MWh` *(Majör Hasar: `{maj_disp:,.1f} MWh` · {metrics['total_downtime_hours']:,.0f} saat duruş)*
 * **YAT / Curtailment Kaybı:** `{curt_disp:,.1f} MWh` *({curt_disp/1000.0:.2f} GWh — Duruş: {c_down_disp/1000.0:.2f} GWh, Kısıntı: {c_der_disp/1000.0:.2f} GWh)*
 * **Derate (Kısıntı) Kaybı (Talimat Harici):** `{der_disp:,.1f} MWh` *({der_disp/1000.0:.2f} GWh)*
 * **Saf Performans Kaybı (Underperformance):** `{metrics['total_underperf_mwh']:,.1f} MWh`
-* **Possible Power (Calculated):** `{metrics['total_possible_mwh']:,.1f} MWh`
+* **Overperformance Gain:** `+{over_disp:,.1f} MWh`
 * **Utility Availability:** `%{metrics['availability_pct']:.2f}`
 """)
 

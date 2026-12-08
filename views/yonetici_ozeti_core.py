@@ -11,6 +11,7 @@ from views.yonetici_ozeti.kpi_and_context import (
     load_summary_context,
     check_scada_coverage,
     _plant_has_run_counter,
+    calculate_fleet_summary_kpis,
     calculate_summary_kpis,
     calculate_turbine_losses,
     get_plant_oem_turbine_groups,

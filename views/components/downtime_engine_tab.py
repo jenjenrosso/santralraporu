@@ -254,6 +254,17 @@ def render_downtime_engine_tab(
     )
 
     if btn_run:
+        from views.components.upload_overlay import (
+            render_pending_upload_result_modal,
+            render_upload_overlay,
+            set_upload_result_modal,
+        )
+        _ev_overlay = st.empty()
+        render_upload_overlay(
+            _ev_overlay,
+            f"⏳ {selected_oem} Event Log İşleniyor...",
+            "Alarm ve duruş kayıtları analiz ediliyor, lütfen bekleyin...",
+        )
         with st.spinner(f"⏳ {selected_oem} motoru çalıştırılıyor ve sonuçlar hazırlanıyor..."):
             try:
                 bundle = _cached_run_pipeline(
@@ -267,11 +278,18 @@ def render_downtime_engine_tab(
                     turbines_tuple=tuple(selected_item["turbines"]),
                 )
                 st.session_state[state_slot] = (cache_key, bundle)
+                _ev_overlay.empty()
             except TurbineOwnershipError as own_err:
+                _ev_overlay.empty()
                 st.error(f"⛔ **Türbin Doğrulama Hatası:** {own_err}")
+                set_upload_result_modal("error", "Türbin Doğrulama Hatası", str(own_err))
+                render_pending_upload_result_modal()
                 return
             except Exception as err:
+                _ev_overlay.empty()
                 st.error(f"❌ Elleçleme sırasında hata oluştu: {err}")
+                set_upload_result_modal("error", "Event Log İşleme Başarısız", str(err))
+                render_pending_upload_result_modal()
                 return
 
     stored = st.session_state.get(state_slot)
@@ -347,6 +365,13 @@ def render_downtime_engine_tab(
             type="primary",
             key=f"oem_commit_btn_{safe_plant}_{safe_oem}",
         ):
+            from views.components.upload_overlay import render_upload_overlay, set_upload_result_modal
+            _commit_overlay = st.empty()
+            render_upload_overlay(
+                _commit_overlay,
+                "⏳ Event Log Sisteme Ekleniyor...",
+                "Yedek alınıyor, atomik kayıt yapılıyor ve günlük özetler hazırlanıyor...",
+            )
             with st.spinner("Yedek alınıyor ve atomik olarak kaydediliyor..."):
                 df_merged, summary = apply_scoped_upsert(
                     plant_name=active_plant,
@@ -369,10 +394,15 @@ def render_downtime_engine_tab(
                     pass
                 st.session_state["df_event"] = df_merged
                 bak_note = f" (Yedek: {Path(summary['backup_path']).name})" if summary.get("backup_path") else ""
-                st.session_state["upload_success_banner"] = (
+                _ok_ev = (
                     f"'{active_plant}' ({selected_oem}) olay kayıtları sisteme eklendi! "
                     f"Toplam {summary['total_after']:,} kayıt güncel.{bak_note}"
                 )
+                st.session_state["upload_success_banner"] = _ok_ev
+                set_upload_result_modal("success", "Dosya Başarıyla Yüklendi!", _ok_ev)
                 st.rerun()
     except Exception as e_up:
+        from views.components.upload_overlay import render_pending_upload_result_modal, set_upload_result_modal
         st.error(f"Sisteme ekleme önizlemesi/kaydı başarısız: {e_up}")
+        set_upload_result_modal("error", "Sisteme Ekleme Başarısız", str(e_up))
+        render_pending_upload_result_modal()

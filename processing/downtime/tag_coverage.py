@@ -1,4 +1,4 @@
-"""Santral, OEM ve SCADA Tag bazli aylik veri kapsama analizi (cache destekli)."""
+"""Santral, OEM/Model ve SCADA Tag bazlı aylık veri kapsama analizi (cache destekli)."""
 
 import os
 from typing import Any, Dict, List, Optional, Tuple
@@ -8,7 +8,10 @@ import pyarrow.parquet as pq
 from infrastructure.cache import safe_cache_data
 
 from config.data_paths import oku_event, oku_scada
+from loaders.column_resolver import resolve_wind_speed_col
 from loaders.metadata_loader import load_turbine_metadata, resolve_turbine_meta
+
+_TAG_COVERAGE_SCHEMA_VER = 2
 
 TURKISH_MONTHS = {
     1: "Ocak",
@@ -25,14 +28,49 @@ TURKISH_MONTHS = {
     12: "Aralık",
 }
 
-TAG_SPECS: List[Tuple[str, Tuple[str, ...], Tuple[str, ...]]] = [
-    ("Güç (Active Power)", ("active power", "aktif güç", "active_power", "total active power"), ("possible", "reactive", "reaktif", "limit")),
-    ("Rüzgâr (Wind Speed)", ("windspeed", "wind speed", "rüzgar hızı", "ruzgar hizi"), ("dir", "yön", "yon")),
-    ("Sıcaklık (Ambient Temp)", ("ambient temp", "dış ortam", "sicaklik", "temperature"), ("phase", "bearing", "gear", "gen")),
-    ("Power Limit", ("active power limit", "power limit", "power_limit"), ()),
-    ("Derate State", ("internalderatestate", "deratestate", "derate_state"), ()),
-    ("Derate Time", ("internalderatetime", "deratetime", "derate_time"), ()),
-    ("Run Hours", ("hourcounters average run", "run avg", "run_hours"), ()),
+TAG_SPECS: List[Tuple[str, Tuple[str, ...], Tuple[str, ...], Tuple[str, ...]]] = [
+    (
+        "Güç (Active Power)",
+        ("ActivePower_kW", "active_power_kw", "Production LatestAverage Total Active Power Avg."),
+        ("activepower", "active power", "aktif güç", "active_power", "total active power"),
+        ("possible", "reactive", "reaktif", "limit"),
+    ),
+    (
+        "Rüzgâr (Wind Speed)",
+        ("WindSpeed_ms", "wind_speed_ms", "Ambient WindSpeed Avg."),
+        ("windspeed", "wind speed", "wind_speed", "rüzgar hızı", "ruzgar hizi"),
+        ("dir", "yön", "yon", "std", "stddev", "std_dev", "deviation", "min", "max"),
+    ),
+    (
+        "Sıcaklık (Ambient Temp)",
+        ("AmbientTemp_C", "ambient_temp_c", "Ambient Temp. Avg."),
+        ("ambienttemp", "ambient temp", "dış ortam", "sicaklik", "temperature"),
+        ("phase", "bearing", "gear", "gen"),
+    ),
+    (
+        "Power Limit",
+        ("ActivePowerLimit_kW", "active_power_limit_kw"),
+        ("activepowerlimit", "active power limit", "power limit", "power_limit"),
+        (),
+    ),
+    (
+        "Derate State",
+        ("Grid Production Power InternalDerateState",),
+        ("internalderatestate", "deratestate", "derate_state"),
+        (),
+    ),
+    (
+        "Derate Time",
+        ("Grid Production Power InternalDerateTime",),
+        ("internalderatetime", "deratetime", "derate_time"),
+        (),
+    ),
+    (
+        "Run Hours",
+        ("HourCounters Average Run Avg.",),
+        ("hourcounters average run", "run avg", "run_hours"),
+        (),
+    ),
 ]
 
 
@@ -44,15 +82,21 @@ def _file_sig(path: str) -> Tuple[float, int]:
 
 
 def _match_tag_columns(schema_names: List[str]) -> Dict[str, Optional[str]]:
-    """Parquet semasindan kanonik SCADA tag sutunlarini eslestirir."""
+    """Parquet şemasından kanonik SCADA tag sütunlarını deterministik eşleştirir."""
     matched: Dict[str, Optional[str]] = {}
-    for label, inc_keys, exc_keys in TAG_SPECS:
-        found = None
-        for col in schema_names:
-            cl = str(col).lower()
-            if any(k in cl for k in inc_keys) and not any(ex in cl for ex in exc_keys):
-                found = col
-                break
+    lower_map = {col: str(col).lower() for col in schema_names}
+    for label, canon_exact, inc_keys, exc_keys in TAG_SPECS:
+        if label == "Rüzgâr (Wind Speed)":
+            matched[label] = resolve_wind_speed_col(schema_names)
+            continue
+
+        found = next((c for c in canon_exact if c in schema_names), None)
+        if found is None:
+            for col in schema_names:
+                cl = lower_map[col]
+                if any(k in cl for k in inc_keys) and not any(ex in cl for ex in exc_keys):
+                    found = col
+                    break
         matched[label] = found
     return matched
 
@@ -78,15 +122,42 @@ def _fmt_event_cell(ev_cnt: int, ev_turbs: int) -> str:
     return f"✅ {ev_cnt:,} ({ev_turbs}t)"
 
 
-def _oem_turbine_counts(plant_meta: Dict[str, Any]) -> Dict[str, int]:
-    counts: Dict[str, int] = {}
+def _split_oems_by_model(plant_meta: Dict[str, Any]) -> Dict[str, bool]:
+    """Aynı üretici altında birden fazla türbin modeli varsa (ör. Bandırma V90/V112) True döner."""
+    oem_models: Dict[str, set] = {}
     if not isinstance(plant_meta, dict):
-        return counts
+        return {}
     for v in plant_meta.values():
         if not isinstance(v, dict):
             continue
         oem = str(v.get("oem") or v.get("manufacturer") or "Diğer").strip() or "Diğer"
-        counts[oem] = counts.get(oem, 0) + 1
+        mdl = str(v.get("model") or "").strip()
+        if mdl:
+            oem_models.setdefault(oem, set()).add(mdl)
+    return {oem: len(mdls) > 1 for oem, mdls in oem_models.items()}
+
+
+def _group_label_for_entry(entry: Optional[Dict[str, Any]], split_oems: Dict[str, bool], fallback: str = "Genel") -> str:
+    if not isinstance(entry, dict):
+        return fallback
+    oem = str(entry.get("oem") or entry.get("manufacturer") or "").strip() or fallback
+    mdl = str(entry.get("model") or "").strip()
+    if split_oems.get(oem) and mdl:
+        return f"{oem} — {mdl}"
+    return oem
+
+
+def _oem_turbine_counts(plant_meta: Dict[str, Any]) -> Dict[str, int]:
+    """Türbin sayılarını OEM (çoklu model varsa 'OEM — Model') bazında döner."""
+    counts: Dict[str, int] = {}
+    if not isinstance(plant_meta, dict):
+        return counts
+    split_oems = _split_oems_by_model(plant_meta)
+    for v in plant_meta.values():
+        if not isinstance(v, dict):
+            continue
+        grp = _group_label_for_entry(v, split_oems, fallback="Diğer")
+        counts[grp] = counts.get(grp, 0) + 1
     return dict(sorted(counts.items()))
 
 
@@ -95,9 +166,12 @@ def _compute_plant_tag_coverage_cached(
     plant_name: str,
     scada_sig: Tuple[float, int],
     event_sig: Tuple[float, int],
+    schema_ver: int = _TAG_COVERAGE_SCHEMA_VER,
 ) -> Dict[str, Any]:
+    del schema_ver
     meta_all = load_turbine_metadata()
     plant_meta = meta_all.get(plant_name, {})
+    split_oems = _split_oems_by_model(plant_meta)
     oem_counts = _oem_turbine_counts(plant_meta)
     if not oem_counts:
         oem_counts = {"Genel": 0}
@@ -108,7 +182,7 @@ def _compute_plant_tag_coverage_cached(
     has_scada = scada_sig[1] > 0 and os.path.isfile(scada_path)
     has_event = event_sig[1] > 0 and os.path.isfile(event_path)
 
-    tag_cols: Dict[str, Optional[str]] = {lbl: None for lbl, _, _ in TAG_SPECS}
+    tag_cols: Dict[str, Optional[str]] = {lbl: None for lbl, _, _, _ in TAG_SPECS}
     sc_df = pd.DataFrame()
     if has_scada:
         schema_names = pq.read_schema(scada_path).names
@@ -133,27 +207,25 @@ def _compute_plant_tag_coverage_cached(
             ev_df["Time to"] = pd.to_datetime(ev_df["Time to"], errors="coerce")
             ev_df = ev_df.dropna(subset=["Time from", "Time to"])
 
-    # Turbin -> OEM eslestirmesi
+    # Türbin -> OEM/Model grup eşleştirmesi
     all_turbs = set()
     if not sc_df.empty and "Turbine" in sc_df.columns:
         all_turbs |= set(sc_df["Turbine"].dropna().astype(str).unique())
     if not ev_df.empty and "Turbine" in ev_df.columns:
         all_turbs |= set(ev_df["Turbine"].dropna().astype(str).unique())
 
-    turb_to_oem: Dict[str, str] = {}
+    fallback_grp = next(iter(oem_counts.keys()))
+    turb_to_group: Dict[str, str] = {}
     for t in all_turbs:
         entry = resolve_turbine_meta(plant_meta, t)
-        oem = str((entry or {}).get("oem") or (entry or {}).get("manufacturer") or "").strip()
-        if not oem:
-            oem = next(iter(oem_counts.keys()))
-        turb_to_oem[t] = oem
+        turb_to_group[t] = _group_label_for_entry(entry, split_oems, fallback=fallback_grp)
 
     if not sc_df.empty and "Turbine" in sc_df.columns:
-        sc_df["OEM"] = sc_df["Turbine"].astype(str).map(turb_to_oem)
+        sc_df["OEM"] = sc_df["Turbine"].astype(str).map(turb_to_group)
     if not ev_df.empty and "Turbine" in ev_df.columns:
-        ev_df["OEM"] = ev_df["Turbine"].astype(str).map(turb_to_oem)
+        ev_df["OEM"] = ev_df["Turbine"].astype(str).map(turb_to_group)
 
-    # Tum gozlenen aylar (santral genelinde)
+    # Tüm gözlenen aylar (santral genelinde)
     periods = set()
     if not sc_df.empty and "YM" in sc_df.columns:
         periods |= set(sc_df["YM"].dropna().unique())
@@ -175,9 +247,8 @@ def _compute_plant_tag_coverage_cached(
         sc_o = sc_df[sc_df["OEM"] == oem] if (not sc_df.empty and "OEM" in sc_df.columns) else pd.DataFrame()
         ev_o = ev_df[ev_df["OEM"] == oem] if (not ev_df.empty and "OEM" in ev_df.columns) else pd.DataFrame()
 
-        # Vektorel aylik non-null sayimlari + gun araligi
         tag_month_counts: Dict[str, Dict[Any, int]] = {}
-        for lbl, _, _ in TAG_SPECS:
+        for lbl, _, _, _ in TAG_SPECS:
             col = tag_cols.get(lbl)
             if col and not sc_o.empty and col in sc_o.columns:
                 cnt_s = sc_o[col].notna().groupby(sc_o["YM"]).sum()
@@ -195,8 +266,8 @@ def _compute_plant_tag_coverage_cached(
             for p_k, r_v in sp_g.iterrows():
                 month_span_map[p_k] = f"{int(r_v['d_min']):02d}–{int(r_v['d_max']):02d} ({int(r_v['n_t'])}t)"
 
-        present_tags = [lbl for lbl, _, _ in TAG_SPECS if tag_cols.get(lbl) is not None]
-        missing_tags = [lbl for lbl, _, _ in TAG_SPECS if tag_cols.get(lbl) is None]
+        present_tags = [lbl for lbl, _, _, _ in TAG_SPECS if tag_cols.get(lbl) is not None]
+        missing_tags = [lbl for lbl, _, _, _ in TAG_SPECS if tag_cols.get(lbl) is None]
 
         rows = []
         ev_months = 0
@@ -224,7 +295,7 @@ def _compute_plant_tag_coverage_cached(
                 "Event Log": _fmt_event_cell(ev_cnt, ev_t),
             }
             month_has_scada = False
-            for lbl, _, _ in TAG_SPECS:
+            for lbl, _, _, _ in TAG_SPECS:
                 col_exists = tag_cols.get(lbl) is not None
                 nn = tag_month_counts[lbl].get(p, 0)
                 if nn > 0:
@@ -257,10 +328,10 @@ def _compute_plant_tag_coverage_cached(
 
 
 def get_plant_monthly_tag_coverage(plant_name: str) -> Dict[str, Any]:
-    """Santralin aylik SCADA tag ve Event Log kapsamasini (cache'li) dondurur."""
+    """Santralin aylık SCADA tag ve Event Log kapsamasını (cache'li) döndürür."""
     scada_sig = _file_sig(str(oku_scada(plant_name)))
     event_sig = _file_sig(str(oku_event(plant_name)))
-    return _compute_plant_tag_coverage_cached(plant_name, scada_sig, event_sig)
+    return _compute_plant_tag_coverage_cached(plant_name, scada_sig, event_sig, _TAG_COVERAGE_SCHEMA_VER)
 
 
 @safe_cache_data(show_spinner=False, ttl=3600)
@@ -269,14 +340,17 @@ def _compute_month_drilldown_cached(
     ym_str: str,
     oem_filter: Optional[str],
     scada_sig: Tuple[float, int],
+    schema_ver: int = _TAG_COVERAGE_SCHEMA_VER,
 ) -> Dict[str, pd.DataFrame]:
-    """Secili ay icin Tag bazli tarih araligi ve Turbin bazli doluluk tablosu uretir."""
+    """Seçili ay için Tag bazlı tarih aralığı ve Türbin bazlı doluluk tablosu üretir."""
+    del schema_ver
     scada_path = str(oku_scada(plant_name))
     if scada_sig[1] <= 0 or not os.path.isfile(scada_path):
         return {"df_tags": pd.DataFrame(), "df_turbines": pd.DataFrame()}
 
     meta_all = load_turbine_metadata()
     plant_meta = meta_all.get(plant_name, {})
+    split_oems = _split_oems_by_model(plant_meta)
     oem_counts = _oem_turbine_counts(plant_meta)
 
     schema_names = pq.read_schema(scada_path).names
@@ -296,7 +370,7 @@ def _compute_month_drilldown_cached(
 
     if oem_filter and "Turbine" in df.columns:
         df = df[df["Turbine"].astype(str).map(
-            lambda t: str((resolve_turbine_meta(plant_meta, t) or {}).get("oem") or (resolve_turbine_meta(plant_meta, t) or {}).get("manufacturer") or "")
+            lambda t: _group_label_for_entry(resolve_turbine_meta(plant_meta, t), split_oems, fallback="")
         ) == oem_filter]
 
     nturb = oem_counts.get(oem_filter, 0) if oem_filter else sum(oem_counts.values())
@@ -305,9 +379,8 @@ def _compute_month_drilldown_cached(
     exp_per_turb = ms.days_in_month * 144
     exp_total = nturb * exp_per_turb
 
-    # 1. Tag bazli tarih araligi
     tag_rows = []
-    for lbl, _, _ in TAG_SPECS:
+    for lbl, _, _, _ in TAG_SPECS:
         col = tag_cols.get(lbl)
         if not col or col not in df.columns or df.empty:
             tag_rows.append({"Etiket": lbl, "Dolu": "0", "Doluluk": "❌ Yok" if not col else "❌ %0", "İlk Veri": "—", "Son Veri": "—"})
@@ -323,7 +396,6 @@ def _compute_month_drilldown_cached(
             "Son Veri": valid.max().strftime("%d.%m %H:%M") if nn > 0 else "—",
         })
 
-    # 2. Turbin bazli doluluk
     turb_rows = []
     if not df.empty and "Turbine" in df.columns:
         present_tag_items = [(lbl, c) for lbl, c in tag_cols.items() if c and c in df.columns]
@@ -355,6 +427,6 @@ def get_plant_month_drilldown(
     ym_str: str,
     oem_filter: Optional[str] = None,
 ) -> Dict[str, pd.DataFrame]:
-    """Secili santral + ay (+ istege bagli OEM) icin eksik veri kaynagi detayini dondurur."""
+    """Seçili santral + ay (+ isteğe bağlı OEM/Model) için eksik veri kaynağı detayını döndürür."""
     scada_sig = _file_sig(str(oku_scada(plant_name)))
-    return _compute_month_drilldown_cached(plant_name, ym_str, oem_filter, scada_sig)
+    return _compute_month_drilldown_cached(plant_name, ym_str, oem_filter, scada_sig, _TAG_COVERAGE_SCHEMA_VER)

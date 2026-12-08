@@ -60,21 +60,23 @@ def resolve_date_range(df_event, _df_scada):
 
 
 def render_downtime_kpis(df_event, dur_col, loss_col, has_loss, turb_col, g_start, g_end, _df_scada,
-                       daily_toplam_durus=None, daily_kayip_mwh=None, kayip_subtitle=None):
+                       daily_toplam_durus=None, daily_kayip_mwh=None, kayip_subtitle=None,
+                       durus_subtitle=None, kayip_title="Arıza Kaybı",
+                       total_possible_farm_hours_override=None):
     """Toplam duruş, kayıp MWh, olay sayısı ve MTBF/MTTR KPI kartlarını render eder."""
     if daily_toplam_durus is not None:
         # Yönetici Özeti mantığı: günlük özet tablosunun Down_Hours toplamı
         toplam_durus = float(daily_toplam_durus)
-        durus_subtitle = "Günlük özet bazlı (Yönetici Özeti ile aynı)"
+        _durus_sub = durus_subtitle or "Günlük özet bazlı"
     else:
         toplam_durus = df_event[dur_col].sum() / 60.0 if dur_col in df_event.columns else 0.0
-        durus_subtitle = "OEM olay logu bazlı (pencereye taşanlar dahil)"
+        _durus_sub = durus_subtitle or "OEM olay logu bazlı (pencereye taşanlar dahil)"
     if daily_kayip_mwh is not None:
         toplam_kayip_mwh = float(daily_kayip_mwh)
         kayip_sub = kayip_subtitle or "Kaynak: SCADA (günlük özet)"
     else:
         toplam_kayip_mwh = (df_event[loss_col].sum() / 1000.0) if has_loss and loss_col in df_event.columns else 0.0
-        kayip_sub = "Olay süresi × teorik güç"
+        kayip_sub = kayip_subtitle or "Olay süresi × teorik güç"
     n_events = len(df_event)
 
     try:
@@ -83,9 +85,12 @@ def render_downtime_kpis(df_event, dur_col, loss_col, has_loss, turb_col, g_star
         total_days = 1
     period_hours_single = float(total_days * 24.0)
 
-    _p_meta_turbs = (st.session_state.get('turbine_metadata', {}) or {}).get(st.session_state.get('selected_plant', ''), {}).get('turbines', [])
-    n_turbines_total = len(_p_meta_turbs) if _p_meta_turbs else (_df_scada['Turbine'].nunique() if (_df_scada is not None and not _df_scada.empty and 'Turbine' in _df_scada.columns) else (df_event[turb_col].nunique() if turb_col in df_event.columns else 1))
-    total_farm_possible_hours = period_hours_single * max(1, n_turbines_total)
+    if total_possible_farm_hours_override is not None and float(total_possible_farm_hours_override) > 0:
+        total_farm_possible_hours = float(total_possible_farm_hours_override)
+    else:
+        _p_meta_turbs = (st.session_state.get('turbine_metadata', {}) or {}).get(st.session_state.get('selected_plant', ''), {}).get('turbines', [])
+        n_turbines_total = len(_p_meta_turbs) if _p_meta_turbs else (_df_scada['Turbine'].nunique() if (_df_scada is not None and not _df_scada.empty and 'Turbine' in _df_scada.columns) else (df_event[turb_col].nunique() if turb_col in df_event.columns else 1))
+        total_farm_possible_hours = period_hours_single * max(1, n_turbines_total)
     total_running_hours = max(0.0, total_farm_possible_hours - toplam_durus)
 
     farm_mtbf = (total_running_hours / n_events) if n_events > 0 else 0.0
@@ -93,9 +98,9 @@ def render_downtime_kpis(df_event, dur_col, loss_col, has_loss, turb_col, g_star
 
     col_d1, col_d2, col_d3, col_d4, col_d5, col_d6 = st.columns(6)
     with col_d1:
-        render_metric_card("Toplam Duruş Süresi", format_duration_hms(toplam_durus), "", "red", subtitle=durus_subtitle)
+        render_metric_card("Toplam Duruş Süresi", format_duration_hms(toplam_durus), "", "red", subtitle=_durus_sub)
     with col_d2:
-        render_metric_card("Arıza Kaybı", f"{toplam_kayip_mwh:,.1f}", "MWh", "purple", subtitle=kayip_sub)
+        render_metric_card(kayip_title, f"{toplam_kayip_mwh:,.1f}", "MWh", "purple", subtitle=kayip_sub)
     with col_d3:
         render_metric_card("Toplam Olay", f"{n_events:,}", "adet", "orange")
     with col_d4:
@@ -108,16 +113,27 @@ def render_downtime_kpis(df_event, dur_col, loss_col, has_loss, turb_col, g_star
 
 
 def render_category_distribution(df_event, dur_col, loss_col, has_loss):
-    """Kategorilere göre duruş süreleri ve pasta grafiğini oluşturur."""
+    """Kategorilere göre duruş süreleri ve pasta grafiğini oluşturur.
+
+    `Utility` altındaki YAT/RCS talimatları ile gerçek şebeke/diğer `Utility` olayları
+    pasta grafiğinde ayrı dilimler (`Utility` ve `YAT / RCS (Talimat)`) olarak gösterilir.
+    """
     if 'Category' not in df_event.columns or dur_col not in df_event.columns:
         return
     render_section_header("📊 Kategorilere Göre Duruş Süreleri ve Üretim Kaybı")
 
+    from domain.enums import split_utility_and_yat_categories
+    _cat_series = split_utility_and_yat_categories(df_event)
+    _df_pie = pd.DataFrame({
+        'PieCategory': _cat_series.values,
+        dur_col: pd.to_numeric(df_event[dur_col], errors='coerce').fillna(0.0).values,
+    })
     agg_rules = {dur_col: 'sum'}
     if has_loss and loss_col in df_event.columns:
+        _df_pie[loss_col] = pd.to_numeric(df_event[loss_col], errors='coerce').fillna(0.0).values
         agg_rules[loss_col] = 'sum'
 
-    cat_dur = df_event.groupby('Category').agg(agg_rules).reset_index()
+    cat_dur = _df_pie.groupby('PieCategory').agg(agg_rules).reset_index().rename(columns={'PieCategory': 'Category'})
     cat_dur['Duration (Hours)'] = cat_dur[dur_col] / 60.0
 
     if has_loss and loss_col in cat_dur.columns:
@@ -128,10 +144,11 @@ def render_category_distribution(df_event, dur_col, loss_col, has_loss):
         fig1 = px.pie(cat_dur, values='Duration (Hours)', names='Category', title="Duruş Nedenleri Dağılımı")
 
     st.plotly_chart(fig1, width="stretch")
-    st.caption("Yöntem: Olay Penceresi (Calculated) — her olayın süresi × güç eğrisi karşılığı. Yönetici Özeti'ndeki Dilim (SCADA) kaybından farklıdır.")
+    st.caption("ℹ️ Kategori kırılımı olay penceresi (Calculated Lost kWh — olay süresi × güç eğrisi) dağılımını gösterir; üstteki KPI kartı Yönetici Özeti ile birebir aynı SCADA dilim bazlı net arıza kaybıdır.")
 
 
-def render_turbine_downtime_and_loss(df_event, turb_col, dur_col, loss_col, has_loss, g_start, g_end):
+def render_turbine_downtime_and_loss(df_event, turb_col, dur_col, loss_col, has_loss, g_start, g_end,
+                                     turbine_period_hours_map=None):
     """Türbin bazlı duruş ve üretim kaybı grafikleri ile güvenilirlik matrisini render eder."""
     if turb_col not in df_event.columns or dur_col not in df_event.columns:
         return
@@ -200,7 +217,7 @@ def render_turbine_downtime_and_loss(df_event, turb_col, dur_col, loss_col, has_
             margin=dict(t=50, b=30, l=40, r=20)
         )
         st.plotly_chart(fig_loss, width="stretch")
-        st.caption("Yöntem: Olay Penceresi (Calculated) — her olayın süresi × güç eğrisi karşılığı.")
+        st.caption("ℹ️ Türbin bazlı kırılım olay penceresi (Calculated Lost kWh — olay süresi × güç eğrisi) değerleridir; üstteki santral toplamı Yönetici Özeti ile birebir aynı SCADA dilim bazlı net kayıptır.")
     else:
         fig2 = px.bar(turb_dur, x=turb_col, y='Duration (Hours)', title="<b>Türbinlere Göre Toplam Duruş (Saat)</b>", color=turb_col)
         st.plotly_chart(fig2, width="stretch")
@@ -210,10 +227,15 @@ def render_turbine_downtime_and_loss(df_event, turb_col, dur_col, loss_col, has_
         ev_counts = df_event.groupby(turb_col).size().to_dict()
         df_rel = turb_dur.copy()
         df_rel['Event_Count'] = df_rel[turb_col].map(ev_counts).fillna(0).astype(int)
-        df_rel['Running_Hours'] = np.maximum(0.0, period_hours_single - df_rel['Duration (Hours)'])
-        df_rel['MTBF_Hours'] = np.where(df_rel['Event_Count'] > 0, df_rel['Running_Hours'] / df_rel['Event_Count'], period_hours_single)
+        if turbine_period_hours_map:
+            t_per_hrs = df_rel[turb_col].astype(str).map(turbine_period_hours_map).fillna(period_hours_single).to_numpy(dtype=float)
+            t_per_hrs = np.maximum(1e-6, t_per_hrs)
+        else:
+            t_per_hrs = np.full(len(df_rel), max(1e-6, period_hours_single), dtype=float)
+        df_rel['Running_Hours'] = np.maximum(0.0, t_per_hrs - df_rel['Duration (Hours)'].to_numpy(dtype=float))
+        df_rel['MTBF_Hours'] = np.where(df_rel['Event_Count'] > 0, df_rel['Running_Hours'] / df_rel['Event_Count'], t_per_hrs)
         df_rel['MTTR_Hours'] = np.where(df_rel['Event_Count'] > 0, df_rel['Duration (Hours)'] / df_rel['Event_Count'], 0.0)
-        df_rel['Availability_Pct'] = np.clip((1.0 - (df_rel['Duration (Hours)'] / period_hours_single)) * 100.0, 0, 100)
+        df_rel['Availability_Pct'] = np.clip((1.0 - (df_rel['Duration (Hours)'].to_numpy(dtype=float) / t_per_hrs)) * 100.0, 0, 100)
 
         df_rel = df_rel.sort_values(by='Lost (MWh)' if (has_loss and 'Lost (MWh)' in df_rel.columns) else 'Duration (Hours)', ascending=False).reset_index(drop=True)
 
@@ -483,30 +505,92 @@ Bu sayfadaki arıza analizi, Pareto grafikleri ve güvenilirlik metrikleri aşa�
 * **Kayıp Enerji:** $E_{\text{kayıp}} = \sum \text{PowerCurve}(v_{\text{norm}}(t)) \times \left(\frac{10}{60 \times 1000}\right) \quad [\text{MWh}]$
 * **MTBF:** $\frac{\sum T_{\text{çalışma}}}{N_{\text{arıza}}} \quad [\text{Saat / Arıza}]$
 * **MTTR:** $\frac{\sum T_{\text{duruş}}}{N_{\text{arıza}}} \quad [\text{Saat / Arıza}]$
-* **Üstteki KPI kartları:** Duruş süresi günlük özetin `Down_Hours` toplamıdır (Yönetici Özeti ile aynı; olay süreleri günlere bölünerek dağıtılır). Arıza Kaybı olay bazlı `Calculated Lost kWh` toplamıdır (pasta ile aynı). Aynı pencerede kart süreleri ile grafik süreleri tutarlıdır.
+* **Üstteki KPI kartları (Yönetici Özeti ile Birebir Tutarlılık):**
+  * Varsayılan görünümde **YAT / Şebeke (`Utility / RCS / TEİAŞ`)** duruşları hariç tutulur (bunlar Yönetici Özeti'ndeki *YAT / Curtailment Kaybı* kartında izlenir).
+  * **Toplam Duruş Süresi** günlük özetin `Down_Hours` toplamıdır; **Arıza Kaybı** günlük özetin `Down_Loss_MWh` (`Majör Hasar + Türbin Arızası`) toplamıdır.
+  * *YAT / Şebeke Duruşlarını Dahil Et* anahtarı açıldığında harici şebeke olayları (`External_Grid_Hours` ve `Curtail_Down_Loss_MWh`) toplamlara ve kırılım grafiklerine eklenir.
+  * Alt grafiklerdeki kategori/türbin bazlı MWh dağılımı olay penceresi (`Calculated Lost kWh`) kırılımını gösterir (SCADA dilim içi kısmi üretim ve çakışan olay farkları nedeniyle ham olay toplamı dilim bazlı net toplamdan bir miktar farklı olabilir).
 """)
+
+
+def _render_open_meteo_notice(placeholder, df_event, dur_col="Duration (Min)"):
+    """Rüzgar verisi eksik olduğu için Open-Meteo ile tamamlanan olayları sağ üst boşlukta vurgular."""
+    if df_event is None or getattr(df_event, "empty", True) or "Veri Durumu" not in df_event.columns:
+        return
+    om_mask = df_event["Veri Durumu"].fillna("").astype(str).str.contains("Open-Meteo", case=False, na=False)
+    n_om = int(om_mask.sum())
+    if n_om <= 0:
+        return
+    h_om = (
+        float(pd.to_numeric(df_event.loc[om_mask, dur_col], errors="coerce").fillna(0.0).sum() / 60.0)
+        if dur_col in df_event.columns else 0.0
+    )
+    placeholder.markdown(
+        f"<div style='background:#fffbeb; border:1px solid #fde68a; border-left:4px solid #f59e0b; "
+        f"border-radius:8px; padding:6px 12px; color:#92400e; font-size:12.5px; line-height:1.35;'>"
+        f"🌦️ <b>Rüzgar verisi eksik olduğu için</b> <b>{n_om:,} olay</b> (<b>{h_om:,.1f} saatlik dilim</b>) "
+        f"Open-Meteo uydu verisiyle tamamlanmıştır."
+        f"</div>",
+        unsafe_allow_html=True,
+    )
 
 
 def main():
     inject_corporate_css()
     render_page_header_with_plant("Arıza ve Duruş Analizi", "Duruş süreleri, arıza kodları ve kök neden analizi", "🔧")
 
-    is_fleet_mode = st.toggle(
-        "🌐 Tüm Santraller (Filo Modu)",
-        value=st.session_state.get("downtime_fleet_mode", False),
-        key="downtime_fleet_mode",
-        help="Tüm RES santrallerinin arıza ve majör duruş kayıtlarını tek ekranda birleştirir (4 GB RAM dostu).",
+    from utils.role_manager import has_all_plants_access
+    _uobj_dt = st.session_state.get("user") or {}
+    _can_fleet_dt = has_all_plants_access(_uobj_dt.get("role", ""), _uobj_dt.get("plant", "Tümü"))
+
+    _tcol1, _tcol2, _tcol3 = st.columns([0.95, 1.35, 2.2])
+    with _tcol1:
+        if _can_fleet_dt:
+            is_fleet_mode = st.toggle(
+                "🌐 Tüm Santraller (Filo Modu)",
+                value=st.session_state.get("downtime_fleet_mode", False),
+                key="downtime_fleet_mode",
+                help="Tüm RES santrallerinin arıza ve majör duruş kayıtlarını tek ekranda birleştirir (4 GB RAM dostu).",
+            )
+        else:
+            is_fleet_mode = False
+    with _tcol2:
+        include_external_grid = st.toggle(
+            "⚡ YAT / RCS (Talimat) Duruşlarını Dahil Et",
+            value=st.session_state.get("downtime_include_external_grid_v2", True),
+            key="downtime_include_external_grid_v2",
+            help=(
+                "Varsayılan olarak YAT / RCS talimat duruşları dahildir ve pasta grafiğinde Utility'den ayrı gösterilir. "
+                "Kapatıldığında YAT / RCS talimat duruşları hariç tutulur; YAT dışı şebeke/diğer Utility duruşları ise dahildir."
+            ),
+        )
+    om_notice_slot = _tcol3.empty()
+
+    from services.kpi_engine import (
+        compute_fleet_kpis,
+        compute_fleet_turbine_kpis,
+        compute_plant_kpis,
+        filter_external_grid_events,
+        resolve_calculated_event_loss_col,
     )
 
     if is_fleet_mode:
-        from views.components.fleet_mode_loader import load_fleet_events_cached, load_fleet_daily_summary_cached
-        import datetime as _dt
+        from views.components.fleet_mode_loader import (
+            list_fleet_wind_plants,
+            load_fleet_events_cached,
+            load_fleet_daily_summary_by_plant_cached,
+        )
         g_start, g_end = resolve_date_range(pd.DataFrame(), st.session_state.get('df_scada'))
         use_density = st.session_state.get('use_air_density_correction', True)
         s_iso = g_start.isoformat() if hasattr(g_start, "isoformat") else str(g_start)[:10]
         e_iso = g_end.isoformat() if hasattr(g_end, "isoformat") else str(g_end)[:10]
-        df_event, covered_plants, missing_plants = load_fleet_events_cached(s_iso, e_iso, use_density=use_density)
-        df_daily_fleet, _, _ = load_fleet_daily_summary_cached(s_iso, e_iso)
+        auth_plants = tuple(list_fleet_wind_plants(apply_auth=True))
+        df_event, covered_plants, missing_plants = load_fleet_events_cached(
+            s_iso, e_iso, use_density=use_density, plants_tuple=auth_plants
+        )
+        plant_daily_map, _, _ = load_fleet_daily_summary_by_plant_cached(
+            s_iso, e_iso, plants_tuple=auth_plants
+        )
 
         st.info(f"🌐 **Filo Arıza & Duruş Modu Aktif** · Kapsam: **{len(covered_plants)} Santral** · Dönem: **{pd.to_datetime(s_iso):%d.%m.%Y} – {pd.to_datetime(e_iso):%d.%m.%Y}**")
         if missing_plants:
@@ -518,12 +602,68 @@ def main():
         dur_col = 'Duration (Min)'
         turb_col = 'Turbine'
         fault_col = 'Event text' if 'Event text' in df_event.columns else 'Category'
-        from services.kpi_engine import resolve_calculated_event_loss_col
-        loss_col = resolve_calculated_event_loss_col(df_event)
+        loss_col = resolve_calculated_event_loss_col(df_event, use_density=use_density)
         has_loss = loss_col is not None
 
-        daily_dur = float(df_daily_fleet['Down_Hours'].sum()) if (not df_daily_fleet.empty and 'Down_Hours' in df_daily_fleet.columns) else None
-        ev_loss_mwh = float(pd.to_numeric(df_event[loss_col], errors='coerce').fillna(0).sum() / 1000.0) if has_loss else 0.0
+        df_event, grid_stats = filter_external_grid_events(
+            df_event,
+            include_external_grid=include_external_grid,
+            loss_col=loss_col,
+            dur_col=dur_col,
+        )
+        _render_open_meteo_notice(om_notice_slot, df_event, dur_col=dur_col)
+        if not include_external_grid and grid_stats["grid_count"] > 0:
+            st.caption(
+                f"ℹ️ YAT / RCS (Talimat) hariç: **{grid_stats['grid_count']:,}** olay "
+                f"(**{grid_stats['grid_hours']:,.1f} saat**) *YAT / Curtailment Kaybı* kapsamında ayrıştırıldı; "
+                "YAT dışı şebeke/diğer `Utility` duruşları Toplam Duruş ve grafiklere dahildir."
+            )
+
+        daily_dur = None
+        daily_kayip_mwh = None
+        durus_sub = None
+        kayip_sub = None
+        kayip_title = "Arıza Kaybı"
+        fleet_poss_hours = None
+        turb_period_map = None
+        if plant_daily_map:
+            fleet_k = compute_fleet_kpis(plant_daily_map, use_density=use_density)
+            fleet_poss_hours = float(fleet_k.get("total_possible_farm_hours") or 0.0) or None
+            _ft_df = compute_fleet_turbine_kpis(plant_daily_map, use_density=use_density)
+            if not _ft_df.empty and "Period_Hours" in _ft_df.columns:
+                turb_period_map = dict(zip(_ft_df["Turbine"].astype(str), _ft_df["Period_Hours"].astype(float)))
+            _cov = fleet_k.get("coverage_summary") or {}
+            if _cov.get("has_unequal_coverage"):
+                st.caption(
+                    f"ℹ️ **Filo Veri Kapsamı Notu:** Santrallerin kapsanan gün sayıları "
+                    f"**{_cov.get('min_covered_days')} – {_cov.get('max_covered_days')} gün** arasında değişmektedir; "
+                    f"MTBF ve türbin güvenilirlik matrisi her santralin kendi gerçek çalışma saatine göre hesaplanmıştır."
+                )
+
+            _down_h = float(fleet_k.get("down_hours") or 0.0)
+            _ext_h = float(fleet_k.get("external_grid_hours") or 0.0)
+            _down_mwh = float(fleet_k.get("down_loss_mwh") or 0.0)
+            _curt_down_mwh = float(fleet_k.get("curtail_down_loss_mwh") or 0.0)
+
+            if include_external_grid:
+                daily_dur = _down_h + _ext_h
+                durus_sub = f"Arıza: {_down_h:,.1f} + YAT/RCS: {_ext_h:,.1f} sa (Günlük Özet)"
+                daily_kayip_mwh = _down_mwh + _curt_down_mwh
+                kayip_title = "Toplam Duruş Kaybı (Arıza + YAT/RCS)"
+                kayip_sub = f"Arıza: {_down_mwh:,.1f} + YAT/RCS Duruş: {_curt_down_mwh:,.1f} MWh (Tüm Filo)"
+            else:
+                daily_dur = _down_h
+                durus_sub = "YAT/RCS hariç"
+                daily_kayip_mwh = _down_mwh
+                _maj_mwh_f = float(fleet_k.get("major_down_loss_mwh") or 0.0)
+                _rut_mwh_f = float(fleet_k.get("routine_down_loss_mwh") or 0.0)
+                if _maj_mwh_f > 0:
+                    kayip_sub = f"Majör: {_maj_mwh_f:,.1f} + Türbin Arızası: {_rut_mwh_f:,.1f} MWh (Tüm Filo)"
+                else:
+                    kayip_sub = "Tüm Filo Majör + Türbin Arızası"
+        elif has_loss:
+            daily_kayip_mwh = float(pd.to_numeric(df_event[loss_col], errors='coerce').fillna(0).sum() / 1000.0)
+            kayip_sub = "Kaynak: Tüm Filo Olay + Majör Duruş Kayıtları"
 
         tab_options = ["📊 Filo Genel Bakış", "🏆 Detaylı Arıza Analizi (Top 5)"]
         active_fleet_tab = render_horizontal_tabs(tab_options, key="ariza_fleet_active_tab")
@@ -533,8 +673,9 @@ def main():
             render_downtime_kpis(
                 df_event, dur_col, loss_col, has_loss, turb_col,
                 pd.to_datetime(s_iso).date(), pd.to_datetime(e_iso).date(), None,
-                daily_toplam_durus=daily_dur, daily_kayip_mwh=ev_loss_mwh,
-                kayip_subtitle="Kaynak: Tüm Filo Olay + Majör Duruş Kayıtları",
+                daily_toplam_durus=daily_dur, daily_kayip_mwh=daily_kayip_mwh,
+                kayip_subtitle=kayip_sub, durus_subtitle=durus_sub, kayip_title=kayip_title,
+                total_possible_farm_hours_override=fleet_poss_hours,
             )
             render_category_distribution(df_event, dur_col, loss_col, has_loss)
 
@@ -558,7 +699,8 @@ def main():
             # İlk 25 Türbin (okunaklılık ve tarayıcı RAM koruması)
             top25_turbs = df_event.groupby(turb_col)[dur_col].sum().nlargest(25).index.tolist()
             render_turbine_downtime_and_loss(
-                df_event[df_event[turb_col].isin(top25_turbs)], turb_col, dur_col, loss_col, has_loss, g_start, g_end
+                df_event[df_event[turb_col].isin(top25_turbs)], turb_col, dur_col, loss_col, has_loss, g_start, g_end,
+                turbine_period_hours_map=turb_period_map,
             )
 
             render_section_header("📋 Filo Olay Kayıtları (En Uzun İlk 500 Kayıt)")
@@ -602,11 +744,30 @@ def main():
         logger.debug("Majör duruş override atlandı: %s", _ex_maj)
     df_event = filter_and_clip_event_data(df_event, g_start, g_end, df_scada=None, mapping=_pc_mapping, curves=_pc_curves, use_density=use_density)
 
-    # Yönetici Özeti ile aynı mantık: KPI kartları günlük özet tablosundan beslenir.
-    # Down_Hours = gün+türbin bazında olay süreleri; Down_Loss_MWh = SCADA bazlı fiziki kayıp.
+    ev_loss_col = resolve_calculated_event_loss_col(df_event, use_density=use_density)
+    df_event, grid_stats = filter_external_grid_events(
+        df_event,
+        include_external_grid=include_external_grid,
+        loss_col=ev_loss_col,
+        dur_col='Duration (Min)',
+    )
+    _render_open_meteo_notice(om_notice_slot, df_event, dur_col='Duration (Min)')
+    if not include_external_grid and grid_stats["grid_count"] > 0:
+        st.caption(
+            f"ℹ️ YAT / RCS (Talimat) hariç: **{grid_stats['grid_count']:,}** olay "
+            f"(**{grid_stats['grid_hours']:,.1f} saat**) *YAT / Curtailment Kaybı* kapsamında ayrıştırıldı; "
+            "YAT dışı şebeke/diğer `Utility` duruşları Toplam Duruş ve grafiklere dahildir."
+        )
+
+    # Yönetici Özeti ile birebir aynı SSOT motoru (`compute_plant_kpis`):
+    # - Varsayılan (YAT/RCS hariç): Down_Hours ve Down_Loss_MWh (Majör Hasar + Rutin Arıza Duruş Kaybı).
+    # - YAT/RCS dahil: Down_Hours + External_Grid_Hours ve Down_Loss_MWh + Curtail_Down_Loss_MWh.
     meta_all = st.session_state.get('turbine_metadata', {})
     plant_meta = meta_all.get(active_plant, {})
     daily_toplam_durus, daily_kayip_mwh = None, None
+    durus_sub, kayip_sub = None, None
+    single_poss_hours = None
+    kayip_title = "Arıza Kaybı"
     try:
         df_daily_all = get_or_load_daily_summary(
             active_plant,
@@ -618,24 +779,47 @@ def main():
             use_curtailment=False
         )
         if df_daily_all is not None and not df_daily_all.empty and 'Date' in df_daily_all.columns:
-            df_daily_sub = df_daily_all[(df_daily_all['Date'] >= g_start) & (df_daily_all['Date'] <= g_end)].copy()
-            if not df_daily_sub.empty and 'Down_Hours' in df_daily_sub.columns:
-                daily_toplam_durus = float(df_daily_sub['Down_Hours'].sum())
-                loss_col_name = 'Down_Loss_MWh_IEC' if use_density else 'Down_Loss_MWh_Standart'
-                if loss_col_name not in df_daily_sub.columns:
-                    loss_col_name = 'Down_Loss_MWh'
-                daily_kayip_mwh = float(df_daily_sub[loss_col_name].sum()) if loss_col_name in df_daily_sub.columns else 0.0
-    except Exception:
+            _d_dates = pd.to_datetime(df_daily_all['Date'], errors='coerce').dt.date
+            df_daily_sub = df_daily_all[(_d_dates >= g_start) & (_d_dates <= g_end)].copy()
+            if not df_daily_sub.empty:
+                kpi_ssot = compute_plant_kpis(active_plant, df_daily_sub, use_density=use_density)
+                single_poss_hours = float(kpi_ssot.get("total_possible_farm_hours") or 0.0) or None
+                if include_external_grid:
+                    _ext_h = kpi_ssot.get("external_grid_hours", 0.0)
+                    daily_toplam_durus = kpi_ssot["down_hours"] + _ext_h
+                    durus_sub = f"Arıza: {kpi_ssot['down_hours']:,.1f} + YAT/RCS: {_ext_h:,.1f} sa (Günlük Özet)"
+                    daily_kayip_mwh = kpi_ssot["down_loss_mwh"] + kpi_ssot["curtail_down_loss_mwh"]
+                    kayip_title = "Toplam Duruş Kaybı (Arıza + YAT/RCS)"
+                    kayip_sub = (
+                        f"Arıza: {kpi_ssot['down_loss_mwh']:,.1f} + "
+                        f"YAT/RCS Duruş: {kpi_ssot['curtail_down_loss_mwh']:,.1f} MWh (SCADA)"
+                    )
+                else:
+                    daily_toplam_durus = kpi_ssot["down_hours"]
+                    durus_sub = "YAT/RCS hariç"
+                    daily_kayip_mwh = kpi_ssot["down_loss_mwh"]
+                    if kpi_ssot.get("major_down_loss_mwh", 0.0) > 0:
+                        kayip_sub = (
+                            f"Majör: {kpi_ssot['major_down_loss_mwh']:,.1f} + "
+                            f"Türbin Arızası: {kpi_ssot['routine_down_loss_mwh']:,.1f} MWh"
+                        )
+                    else:
+                        kayip_sub = "YAT/RCS hariç"
+    except Exception as _ex_kpi:
+        logger.debug("Günlük özet KPI hesabı atlandı: %s", _ex_kpi)
         daily_toplam_durus, daily_kayip_mwh = None, None
 
-    # Arıza Kaybı kartı olay bazlı Calculated'dan gelir (pasta ile aynı):
-    # her olayın [Time from → Time to] penceresindeki rüzgarın güç eğrisi karşılığı.
-    from services.kpi_engine import resolve_calculated_event_loss_col
-    kayip_sub = None
-    ev_loss_col = resolve_calculated_event_loss_col(df_event, use_density=st.session_state.get('use_air_density', True))
-    if ev_loss_col is not None:
-        daily_kayip_mwh = float(pd.to_numeric(df_event[ev_loss_col], errors='coerce').fillna(0).sum() / 1000.0)
-        kayip_sub = "Yöntem: Olay Penceresi (Calculated) — olay süresi × güç eğrisi"
+    # Günlük özet bulunamazsa veya SCADA rüzgarı eksik olduğu için daily_summary=0 dönmüşse
+    # olay bazlı fiziksel hesaba (Open-Meteo × Güç Eğrisi) düş (ham Lost kWh asla kullanılmaz).
+    if (daily_kayip_mwh is None or daily_kayip_mwh <= 0.05) and ev_loss_col is not None and not df_event.empty:
+        _ev_fb_mwh = float(pd.to_numeric(df_event[ev_loss_col], errors='coerce').fillna(0).sum() / 1000.0)
+        if _ev_fb_mwh > 0.05:
+            daily_kayip_mwh = _ev_fb_mwh
+            _has_om = (
+                "Veri Durumu" in df_event.columns
+                and df_event["Veri Durumu"].fillna("").astype(str).str.contains("Open-Meteo", case=False, na=False).any()
+            )
+            kayip_sub = "Olay Bazlı (Open-Meteo × Güç Eğrisi)" if _has_om else "Yöntem: Olay Penceresi (Calculated)"
 
     if df_event.empty:
         if st.session_state.get('active_filter_mode') == '24h':
@@ -659,9 +843,12 @@ def main():
 
     if active_ariza_tab == tab_options[0]:
         if dur_col in df_event.columns:
-            render_downtime_kpis(df_event, dur_col, loss_col, has_loss, turb_col, g_start, g_end, _df_scada,
-                                 daily_toplam_durus=daily_toplam_durus, daily_kayip_mwh=daily_kayip_mwh,
-                                 kayip_subtitle=kayip_sub)
+            render_downtime_kpis(
+                df_event, dur_col, loss_col, has_loss, turb_col, g_start, g_end, _df_scada,
+                daily_toplam_durus=daily_toplam_durus, daily_kayip_mwh=daily_kayip_mwh,
+                kayip_subtitle=kayip_sub, durus_subtitle=durus_sub, kayip_title=kayip_title,
+                total_possible_farm_hours_override=single_poss_hours,
+            )
         render_category_distribution(df_event, dur_col, loss_col, has_loss)
         render_turbine_downtime_and_loss(df_event, turb_col, dur_col, loss_col, has_loss, g_start, g_end)
 

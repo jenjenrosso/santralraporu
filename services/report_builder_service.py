@@ -89,25 +89,9 @@ def _plant_capacity_mw(plant_id: str) -> float:
 
 
 def discover_report_plants() -> List[str]:
-    """Raporlanabilir RES santrallerinin klasör adlarını düzenli sırada döner."""
-    santraller_root = os.path.join("data", "santraller")
-    if not os.path.isdir(santraller_root):
-        return []
-    items = []
-    for name in sorted(os.listdir(santraller_root)):
-        pdir = os.path.join(santraller_root, name)
-        if not os.path.isdir(pdir):
-            continue
-        nl = name.lower()
-        if nl in ("tümü", "tumu", "all") or "hpp" in nl or "hes" in nl:
-            continue
-        items.append(name)
-
-    def _sort_key(x: str):
-        m = re.match(r"^(\d+)\s*-", x)
-        return (0, int(m.group(1)), x) if m else (1, 999, x)
-
-    return sorted(items, key=_sort_key)
+    """Raporlanabilir RES santrallerinin klasör adlarını düzenli sırada döner (test klasörleri hariç)."""
+    from views.components.fleet_mode_loader import list_fleet_wind_plants
+    return list_fleet_wind_plants(apply_auth=False)
 
 
 def _safe_sum(df: pd.DataFrame, col: str) -> float:
@@ -144,20 +128,8 @@ def _load_event_slice(plant_id: str, start_date: datetime.date, end_date: dateti
     if not os.path.exists(fp):
         return pd.DataFrame()
     try:
-        from loaders.parquet_loader import load_parquet_cached
-        df = load_parquet_cached(fp, start_date=start_date.isoformat(), end_date=end_date.isoformat(), copy=False)
-        if df.empty:
-            return pd.DataFrame()
-        t_col = next((c for c in ("Time from", "StartTime", "Start Time", "Timestamp") if c in df.columns), None)
-        if not t_col:
-            return pd.DataFrame()
-        df[t_col] = pd.to_datetime(df[t_col], errors="coerce")
-        s_ts = pd.Timestamp(start_date)
-        e_ts = pd.Timestamp(end_date) + pd.Timedelta(days=1) - pd.Timedelta(seconds=1)
-        sub = df[(df[t_col] >= s_ts) & (df[t_col] <= e_ts)].copy()
-        if t_col != "Time from":
-            sub["Time from"] = sub[t_col]
-        return sub
+        from services.kpi_engine import load_clipped_event_window
+        return load_clipped_event_window(plant_id, start_date, end_date, use_density=True)
     except Exception as exc:
         logger.warning("event.parquet okunamadı (%s): %s", plant_id, exc)
         return pd.DataFrame()
@@ -357,21 +329,21 @@ def build_report_bundle(
         })
 
     # ------------------------------------------------------------------
-    # GRUP 2: PERFORMANS & ÜRETİM ÖZETİ
+    # GRUP 2: PERFORMANS & ÜRETİM ÖZETİ (SSOT Filo Motoru ile birebir ağırlıklı)
     # ------------------------------------------------------------------
     if kpi_by_plant:
-        tot_possible = sum(k["possible_mwh"] for k in kpi_by_plant.values())
-        tot_prod = sum(k["prod_mwh"] for k in kpi_by_plant.values())
-        tot_down = sum(k["down_loss_mwh"] for k in kpi_by_plant.values())
-        tot_curt = sum(k["curtail_loss_mwh"] for k in kpi_by_plant.values())
-        tot_derate = sum(k["derate_loss_mwh"] for k in kpi_by_plant.values())
-        tot_under = sum(k["underperf_loss_mwh"] for k in kpi_by_plant.values())
-        tot_over = sum(k["overperf_mwh"] for k in kpi_by_plant.values())
-        tot_cap = sum(k["capacity_mw"] for k in kpi_by_plant.values())
-        avg_days = float(np.mean([k["days_covered"] for k in kpi_by_plant.values() if k["days_covered"] > 0] or [period_days]))
-        agg_cf = min(100.0, (tot_prod / max(1.0, tot_cap * avg_days * 24.0)) * 100.0)
-        agg_avail = float(np.mean([k["avail_pct"] for k in kpi_by_plant.values() if k["days_covered"] > 0] or [0.0]))
-        agg_wind = float(np.mean([k["wind_mean"] for k in kpi_by_plant.values() if k["wind_mean"] > 0] or [0.0]))
+        from services.kpi_engine import compute_fleet_kpis
+        fk = compute_fleet_kpis(ds_by_plant, requested_days=period_days, use_density=True)
+        tot_possible = round(fk["theo_mwh"], 1) if fk["theo_mwh"] > 0 else round(fk["prod_mwh"] + fk["total_loss_mwh"], 1)
+        tot_prod = round(fk["prod_mwh"], 1)
+        tot_down = round(fk["down_loss_mwh"], 1)
+        tot_curt = round(fk["curtail_loss_mwh"], 1)
+        tot_derate = round(fk["derate_loss_mwh"], 1)
+        tot_under = round(fk["underperf_loss_mwh"], 1)
+        tot_over = round(fk["overperf_mwh"], 1)
+        agg_cf = round(fk["cf_pct"], 2)
+        agg_avail = round(fk["availability_pct"], 2)
+        agg_wind = round(fk["wind_mean"], 2)
 
         if "perf_kpi_summary" in sel_set:
             sections.append({
@@ -431,8 +403,9 @@ def build_report_bundle(
         tmp = df_ds_all.copy()
         tmp["Ay"] = tmp["Date"].dt.strftime("%Y-%m")
         theo_col = "Theo_MWh_IEC" if "Theo_MWh_IEC" in tmp.columns else "Theo_MWh"
+        prod_col = "Prod_Clip_MWh" if "Prod_Clip_MWh" in tmp.columns else "Prod_MWh"
         agg_m = tmp.groupby("Ay", as_index=False).agg(
-            Net_MWh=("Prod_MWh", "sum"),
+            Net_MWh=(prod_col, "sum"),
             Theo_MWh=(theo_col, "sum"),
             Wind=("Wind_Mean", "mean"),
         ).sort_values("Ay")
@@ -460,9 +433,10 @@ def build_report_bundle(
     if ("perf_turbine_ranking" in sel_set or "tech_power_curve_dev" in sel_set) and not df_ds_all.empty:
         theo_col = "Theo_MWh_IEC" if "Theo_MWh_IEC" in df_ds_all.columns else "Theo_MWh"
         und_col = "Underperf_MWh_IEC" if "Underperf_MWh_IEC" in df_ds_all.columns else "Underperf_MWh"
+        prod_col_t = "Prod_Clip_MWh" if "Prod_Clip_MWh" in df_ds_all.columns else "Prod_MWh"
         t_lbl = df_ds_all["Plant"] + " - " + df_ds_all["Turbine"].astype(str) if len(plants) > 1 else df_ds_all["Turbine"].astype(str)
         df_t = df_ds_all.assign(_T=t_lbl).groupby("_T", as_index=False).agg(
-            Prod_MWh=("Prod_MWh", "sum"),
+            Prod_MWh=(prod_col_t, "sum"),
             Theo_MWh=(theo_col, "sum"),
             Underperf_MWh=(und_col, "sum"),
             Wind=("Wind_Mean", "mean"),

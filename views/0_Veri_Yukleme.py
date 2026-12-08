@@ -115,6 +115,28 @@ is_editor_authorized = (
     is_authorized_trial_email(user_email)
 )
 
+from utils.role_manager import filter_authorized_plants as _flt_auth_plants
+_UPLOAD_COMMIT_ROLES = {
+    'Sistem Yöneticisi',
+    'Enerji Santralleri Genel Müdür Yardımcısı',
+    'Santraller İşletme Müdürü',
+    'Santraller İş Zekası ve Bölge Müdürü',
+    'Santraller Elektrik Altyapı ve Bölge Müdürü',
+    'Santral Yöneticisi',
+    'Mühendis',
+    'Şef Teknisyen',
+    'Saha Teknisyeni',
+    'Teknisyen',
+    'Operatör',
+}
+can_commit_active_plant = bool(
+    is_editor_authorized
+    or (
+        user_role in _UPLOAD_COMMIT_ROLES
+        and active_plant in _flt_auth_plants([active_plant], role=user_role, user_plant=user_data.get('plant', ''))
+    )
+)
+
 # ---------- SAYFA İÇİ SEKMELER (LAZY NAVİGASYON) ----------
 if is_editor_authorized:
     yukleme_tab_options = [
@@ -150,26 +172,55 @@ if active_yukleme_tab == "📊 Tüm Santraller Veri Matrisi":
 
 elif active_yukleme_tab == "📥 Veri Yükleme & Saha Özeti":
     render_section_header(f"📤 '{active_plant}' Veri Yükleme Merkezi")
-    _upload_widget.render_upload_center(active_plant, safe_plant, is_editor_authorized=is_editor_authorized)
+    _upload_widget.render_upload_center(active_plant, safe_plant, is_editor_authorized=can_commit_active_plant)
     st.markdown("<hr style='margin: 18px 0; border-color: #e2e8f0;'>", unsafe_allow_html=True)
 
-    # ---------- DURUM KARTLARI ----------
+    # ---------- DURUM KARTLARI (Diskteki gerçek Parquet dosyalarından dinamik okuma) ----------
     render_section_header(f"📋 '{active_plant}' Sisteme Yüklü Veri Durumu")
     col1, col2, col3 = st.columns(3)
 
-    has_scada = 'df_scada' in st.session_state and st.session_state['df_scada'] is not None and not st.session_state['df_scada'].empty
-    has_event = 'df_event' in st.session_state and st.session_state['df_event'] is not None and not st.session_state['df_event'].empty
+    from config.data_paths import oku_scada as _dp_scada_v, oku_event as _dp_event_v
+    from loaders.parquet_loader import get_parquet_date_bounds
+    import pyarrow.parquet as _pq_v
+
+    _scada_fp = str(_dp_scada_v(active_plant))
+    _event_fp = str(_dp_event_v(active_plant))
+
+    scada_disk_rows = 0
+    scada_min_d = scada_max_d = None
+    scada_cols = []
+    if os.path.exists(_scada_fp):
+        try:
+            _pf_s = _pq_v.ParquetFile(_scada_fp)
+            scada_disk_rows = int(_pf_s.metadata.num_rows)
+            scada_cols = list(_pf_s.schema_arrow.names)
+            scada_min_d, scada_max_d = get_parquet_date_bounds(_scada_fp)
+        except Exception:
+            pass
+
+    event_disk_rows = 0
+    event_min_d = event_max_d = None
+    if os.path.exists(_event_fp):
+        try:
+            _pf_e = _pq_v.ParquetFile(_event_fp)
+            event_disk_rows = int(_pf_e.metadata.num_rows)
+            event_min_d, event_max_d = get_parquet_date_bounds(_event_fp)
+        except Exception:
+            pass
+
+    has_scada = scada_disk_rows > 0
+    has_event = event_disk_rows > 0
     has_pc = 'pc_curves' in st.session_state and st.session_state['pc_curves'] is not None
 
     with col1:
         if has_scada:
-            render_metric_card("SCADA Verisi", f"{len(st.session_state['df_scada']):,}", "satır", "blue")
+            render_metric_card("SCADA Verisi", f"{scada_disk_rows:,}", "satır", "blue")
         else:
             st.warning(f"'{active_plant}' için SCADA verisi henüz yüklenmedi.")
 
     with col2:
         if has_event:
-            render_metric_card("Event Log Verisi", f"{len(st.session_state['df_event']):,}", "kayıt", "orange")
+            render_metric_card("Event Log Verisi", f"{event_disk_rows:,}", "kayıt", "orange")
         else:
             st.warning(f"'{active_plant}' için Event Log verisi henüz yüklenmedi.")
             
@@ -197,119 +248,15 @@ elif active_yukleme_tab == "📥 Veri Yükleme & Saha Özeti":
     st.markdown("<br>", unsafe_allow_html=True)
     render_section_header(f"📅 '{active_plant}' Yüklü Verilerin Tarih Aralığı ve Detayları")
 
-    if not has_scada and not has_event:
-        st.info(f"ℹ️ **'{active_plant}'** sahası için kayıtlı SCADA veya Event Log verisi bulunmuyor. Yukarıdaki Veri Yükleme Merkezinden 10 dk SCADA dosyasını ve ham OEM arıza logunu yükleyebilirsiniz.")
-    else:
-        col_d1, col_d2 = st.columns(2)
-
-        with col_d1:
-            if has_scada:
-                df_s = st.session_state['df_scada']
-                time_col = next((c for c in df_s.columns if pd.api.types.is_datetime64_any_dtype(df_s[c])), df_s.columns[0])
-                min_date = df_s[time_col].min()
-                max_date = df_s[time_col].max()
-                turbine_count = df_s['Turbine'].nunique() if 'Turbine' in df_s.columns else "?"
-                turbine_list = sorted(df_s['Turbine'].unique().tolist()) if 'Turbine' in df_s.columns else []
-                
-                # Çekilen tag'ler (metrik sütunları)
-                exclude_cols = {time_col, 'Turbine'}
-                tag_list = sorted([col for col in df_s.columns if col not in exclude_cols])
-                tag_count = len(tag_list)
-                tag_html = ""
-                for i, tag in enumerate(tag_list):
-                    num = i + 1
-                    tag_html += f"<span style='display:inline-block;background:rgba(0,123,192,0.2);border:1px solid rgba(0,195,255,0.3);border-radius:6px;padding:3px 8px;margin:2px 3px;font-size:11px;color:#00c3ff;'>{num}. {tag}</span>"
-                
-                st.markdown(f"""
-        <div style='background: linear-gradient(135deg, #0c1e3c, #163a6a); border-radius: 12px; padding: 20px; border-left: 4px solid #007BC0;'>
-        <h4 style='color: #ffffff; margin: 0 0 12px 0;'>📊 10 Dakikalık SCADA Verileri</h4>
-        <table style='width: 100%; color: #e2e8f0; font-size: 14px;'>
-        <tr><td style='padding: 5px 0; color: #94a3b8;'>Başlangıç Tarihi:</td><td style='text-align: right; font-weight: 600;'>{min_date.strftime('%d.%m.%Y %H:%M')}</td></tr>
-        <tr><td style='padding: 5px 0; color: #94a3b8;'>Bitiş Tarihi:</td><td style='text-align: right; font-weight: 600;'>{max_date.strftime('%d.%m.%Y %H:%M')}</td></tr>
-        <tr><td style='padding: 5px 0; color: #94a3b8;'>Toplam Satır:</td><td style='text-align: right; font-weight: 600;'>{len(df_s):,}</td></tr>
-        <tr><td style='padding: 5px 0; color: #94a3b8;'>Türbin Sayısı:</td><td style='text-align: right; font-weight: 600;'>{turbine_count}</td></tr>
-        <tr><td style='padding: 5px 0; color: #94a3b8;'>Türbinler:</td><td style='text-align: right; font-weight: 600; font-size: 12px;'>{', '.join(turbine_list)}</td></tr>
-        <tr><td style='padding: 5px 0; color: #94a3b8;'>Çekilen Tag Sayısı:</td><td style='text-align: right; font-weight: 600;'>{tag_count}</td></tr>
-        </table>
-        <div style='margin-top: 10px; padding-top: 10px; border-top: 1px solid rgba(0,195,255,0.15);'>
-        <p style='color: #94a3b8; font-size: 12px; margin-bottom: 6px;'>📡 Çekilen Tag Listesi:</p>
-        {tag_html}
-        </div>
-        </div>
-        """, unsafe_allow_html=True)
-            else:
-                st.info(f"'{active_plant}' için SCADA verisi henüz yüklenmedi.")
-
-        with col_d2:
-            if has_event:
-                df_e = st.session_state['df_event']
-                min_ev = df_e['Time from'].min() if 'Time from' in df_e.columns else None
-                max_ev = df_e['Time to'].max() if 'Time to' in df_e.columns else None
-                ev_turbine_count = df_e['Turbine'].nunique() if 'Turbine' in df_e.columns else "?"
-                ev_turbine_list = sorted(df_e['Turbine'].unique().tolist()) if 'Turbine' in df_e.columns else []
-                
-                min_str = min_ev.strftime('%d.%m.%Y %H:%M') if min_ev is not None and pd.notna(min_ev) else "—"
-                max_str = max_ev.strftime('%d.%m.%Y %H:%M') if max_ev is not None and pd.notna(max_ev) else "—"
-                
-                st.markdown(f"""
-        <div style='background: linear-gradient(135deg, #2d1a08, #5c3a11); border-radius: 12px; padding: 20px; border-left: 4px solid #F47B20;'>
-        <h4 style='color: #ffffff; margin: 0 0 12px 0;'>📋 Event Log (Olay Kayıtları)</h4>
-        <table style='width: 100%; color: #e2e8f0; font-size: 14px;'>
-        <tr><td style='padding: 5px 0; color: #94a3b8;'>Başlangıç Tarihi:</td><td style='text-align: right; font-weight: 600;'>{min_str}</td></tr>
-        <tr><td style='padding: 5px 0; color: #94a3b8;'>Bitiş Tarihi:</td><td style='text-align: right; font-weight: 600;'>{max_str}</td></tr>
-        <tr><td style='padding: 5px 0; color: #94a3b8;'>Toplam Kayıt:</td><td style='text-align: right; font-weight: 600;'>{len(df_e):,}</td></tr>
-        <tr><td style='padding: 5px 0; color: #94a3b8;'>Türbin Sayısı:</td><td style='text-align: right; font-weight: 600;'>{ev_turbine_count}</td></tr>
-        <tr><td style='padding: 5px 0; color: #94a3b8;'>Türbinler:</td><td style='text-align: right; font-weight: 600; font-size: 12px;'>{', '.join(ev_turbine_list)}</td></tr>
-        </table>
-        </div>
-        """, unsafe_allow_html=True)
-            else:
-                st.info(f"'{active_plant}' için Event Log verisi henüz yüklenmedi.")
-
-            # ---------- POWER CURVE EŞLEŞME DURUMU ----------
-            st.markdown("<br>", unsafe_allow_html=True)
-            try:
-                _pc_all = st.session_state.get('pc_mapping_all') or {}
-                _pc_curves = st.session_state.get('pc_curves') or {}
-                _pc_map = _pc_all.get(active_plant, {}) if isinstance(_pc_all, dict) else {}
-                if not _pc_map:
-                    from loaders.metadata_loader import load_power_curve_master as _lpcm
-                    _m_all, _c_all = _lpcm()
-                    _pc_map = _m_all.get(active_plant, {})
-                    if not _pc_curves:
-                        _pc_curves = _c_all or {}
-                _norm_map = {re.sub(r'^(WTG|T)\s*(\d+)$', r'WTG\2', str(k).upper().replace(' ', ''))
-                             if re.match(r'^(WTG|T)\s*\d+$', str(k).upper().replace(' ', '')) else str(k).upper().replace(' ', ''): v
-                             for k, v in (_pc_map or {}).items()}
-                _scope = list(turbine_list) if has_scada else sorted((_pc_map or {}).keys())
-                _ok_n = 0
-                _pc_html = ""
-                for _t in _scope:
-                    _tn = str(_t).upper().replace(' ', '')
-                    _tn = re.sub(r'^(WTG|T)\s*(\d+)$', r'WTG\2', _tn) if re.match(r'^(WTG|T)\s*\d+$', _tn) else _tn
-                    _pc = _norm_map.get(_tn)
-                    if _pc:
-                        _ok_n += 1
-                        _curve_ok = (not _pc_curves) or (str(_pc) in _pc_curves)
-                        _icon = "✅" if _curve_ok else "⚠️"
-                        _pc_html += f"<span style='display:inline-block;background:rgba(34,197,94,0.15);border:1px solid rgba(34,197,94,0.4);border-radius:6px;padding:3px 8px;margin:2px 3px;font-size:11px;color:#4ade80;'>{_icon} {_t} → {_pc}</span>"
-                    else:
-                        _pc_html += f"<span style='display:inline-block;background:rgba(239,68,68,0.15);border:1px solid rgba(239,68,68,0.4);border-radius:6px;padding:3px 8px;margin:2px 3px;font-size:11px;color:#f87171;'>❌ {_t} → eşleşme yok</span>"
-                if not _scope:
-                    _pc_html = "<p style='color: #94a3b8; font-size: 12px;'>Bu saha için türbin bulunamadı.</p>"
-                st.markdown(f"""
-        <div style='background: linear-gradient(135deg, #052e1b, #0b5c36); border-radius: 12px; padding: 20px; border-left: 4px solid #22C55E;'>
-        <h4 style='color: #ffffff; margin: 0 0 12px 0;'>📈 Power Curve Eşleşmesi</h4>
-        <table style='width: 100%; color: #e2e8f0; font-size: 14px;'>
-        <tr><td style='padding: 5px 0; color: #94a3b8;'>Eşleşen Türbin:</td><td style='text-align: right; font-weight: 600;'>{_ok_n}/{len(_scope)}</td></tr>
-        </table>
-        <div style='margin-top: 10px; padding-top: 10px; border-top: 1px solid rgba(34,197,94,0.2);'>
-        {_pc_html}
-        </div>
-        </div>
-        """, unsafe_allow_html=True)
-            except Exception as _ex_pc:
-                st.warning(f"Power Curve eşleşmesi okunamadı: {_ex_pc}")
+    from views.components.plant_data_summary_cards import render_plant_data_summary_section
+    render_plant_data_summary_section(
+        active_plant=active_plant,
+        safe_plant=safe_plant,
+        scada_fp=_scada_fp,
+        event_fp=_event_fp,
+        has_scada=has_scada,
+        has_event=has_event,
+    )
 
     # ---------- VERİ DENETİMİ (BEKLENEN vs GELEN SATIR) ----------
     st.markdown("<br>", unsafe_allow_html=True)

@@ -49,7 +49,19 @@ def _find_xminutals_header_row(rows: List[tuple]) -> Optional[int]:
             continue
         has_date = any(v == "date" or v.startswith("date") or "tarih" in v for v in vals)
         has_metric = any(
-            ("active power" in v or "wind speed" in v or "ambient temp" in v)
+            any(
+                k in v
+                for k in (
+                    "active power",
+                    "wind speed",
+                    "ambient temp",
+                    "nacelle position",
+                    "pitch angle",
+                    "pitch position",
+                    "reactive power",
+                    "wind dir",
+                )
+            )
             for v in vals
         )
         if has_date and has_metric:
@@ -88,6 +100,17 @@ def is_gamesa_xminutals_excel(file_source: Any) -> bool:
     return False
 
 
+# Gamesa XMinutals opsiyonel ek metrik kolonları -> sistem kanonik kolon adları
+_OPTIONAL_METRIC_CANONICAL = (
+    ("wind_dir", "WindDir_deg"),
+    ("pitch", "Blades PitchAngle Avg."),
+    ("wind_std", "Ambient WindSpeed StdDev"),
+    ("reactive", "Production LatestAverage Total Reactive Power Avg."),
+    ("power_limit", "ActivePowerLimit_kW"),
+    ("wind_dir_rel", "Ambient WindDir Relative Avg."),
+)
+
+
 def _map_columns(header: tuple) -> dict:
     cols = {}
     for idx, name in enumerate(header):
@@ -98,14 +121,30 @@ def _map_columns(header: tuple) -> dict:
             cols.setdefault("date", idx)
         elif "device" in cn or "turbine" in cn or "türbin" in cn:
             cols.setdefault("device", idx)
-        elif "active power" in cn and "limit" not in cn and "reactive" not in cn:
+        elif "active power" in cn and "limit" not in cn and "reactive" not in cn and "bit" not in cn:
             cols.setdefault("power", idx)
+        elif "reactive power" in cn:
+            cols.setdefault("reactive", idx)
+        elif ("power limit" in cn or "active power limit" in cn) and "bit" not in cn and "limited by" not in cn:
+            cols.setdefault("power_limit", idx)
         elif ("ambient temp" in cn or "dış ortam" in cn or "temperature" in cn or "sıcaklık" in cn or "sicaklik" in cn) and not any(
-            ex in cn for ex in ("phase", "bearing", "gear", "gen")
+            ex in cn for ex in ("phase", "bearing", "gear", "gen", "oil", "nacelle", "hub", "transformer", "converter")
         ):
             cols.setdefault("temp", idx)
-        elif "wind speed" in cn or "rüzgar hız" in cn or "ruzgar hiz" in cn:
+        elif ("wind speed" in cn or "rüzgar hız" in cn or "ruzgar hiz" in cn) and any(
+            sk in cn for sk in ("std", "stddev", "dev.", "standart")
+        ):
+            cols.setdefault("wind_std", idx)
+        elif ("wind speed" in cn or "rüzgar hız" in cn or "ruzgar hiz" in cn) and not any(
+            ex in cn for ex in ("dir", "std", "min", "max")
+        ):
             cols.setdefault("wind", idx)
+        elif ("nacelle position" in cn or "wind dir" in cn or "rüzgar yön" in cn or "ruzgar yon" in cn) and "relative" not in cn and "std" not in cn:
+            cols.setdefault("wind_dir", idx)
+        elif ("relative" in cn and ("wind dir" in cn or "nacelle" in cn or "vane" in cn)) or "wind vane" in cn:
+            cols.setdefault("wind_dir_rel", idx)
+        elif ("pitch angle" in cn or "pitch position" in cn) and "std" not in cn and "ref" not in cn and "setpoint" not in cn:
+            cols.setdefault("pitch", idx)
     return cols
 
 
@@ -113,6 +152,9 @@ def parse_gamesa_xminutals_excel(file_source: Any) -> Tuple[pd.DataFrame, List[s
     """
     Tek bir Gamesa XMinutals Excel dosyasındaki tüm türbin sekmelerini (T01..Tn ve
     yatay devam sekmeleri T05 (2) vb.) okuyup (Turbine, PCTimeStamp) bazında birleştirir.
+    Temel metriklerin (Active Power, Wind Speed, Ambient Temp) yanı sıra dosyada
+    mevcutsa Nacelle Position (WindDir_deg), Pitch Angle (Blades PitchAngle Avg.),
+    Wind Speed StdDev, Reactive Power ve Power Limit kolonlarını da korur.
     """
     wb = _open_workbook(file_source)
     warnings_list: List[str] = []
@@ -154,11 +196,17 @@ def parse_gamesa_xminutals_excel(file_source: Any) -> Tuple[pd.DataFrame, List[s
             p_idx = cmap.get("power")
             t_idx = cmap.get("temp")
             w_idx = cmap.get("wind")
+            opt_indices = [
+                (canon_name, cmap[key])
+                for key, canon_name in _OPTIONAL_METRIC_CANONICAL
+                if key in cmap
+            ]
 
             dates = []
             p_vals = []
             t_vals = []
             w_vals = []
+            opt_vals = {canon_name: [] for canon_name, _ in opt_indices}
 
             for r in rows[h_idx + 1:]:
                 if len(r) <= date_idx or r[date_idx] is None:
@@ -170,19 +218,23 @@ def parse_gamesa_xminutals_excel(file_source: Any) -> Tuple[pd.DataFrame, List[s
                 p_vals.append(r[p_idx] if p_idx is not None and len(r) > p_idx else None)
                 t_vals.append(r[t_idx] if t_idx is not None and len(r) > t_idx else None)
                 w_vals.append(r[w_idx] if w_idx is not None and len(r) > w_idx else None)
+                for canon_name, o_idx in opt_indices:
+                    opt_vals[canon_name].append(r[o_idx] if len(r) > o_idx else None)
 
             if not dates:
                 continue
 
-            df_s = pd.DataFrame(
-                {
-                    "PCTimeStamp": pd.to_datetime(pd.Series(dates), dayfirst=True, errors="coerce"),
-                    "Turbine": turb_code,
-                    "Active Power": pd.to_numeric(pd.Series(p_vals), errors="coerce"),
-                    "Ambient Temp": pd.to_numeric(pd.Series(t_vals), errors="coerce"),
-                    "Wind Speed": pd.to_numeric(pd.Series(w_vals), errors="coerce"),
-                }
-            )
+            data_dict = {
+                "PCTimeStamp": pd.to_datetime(pd.Series(dates), dayfirst=True, errors="coerce"),
+                "Turbine": turb_code,
+                "Active Power": pd.to_numeric(pd.Series(p_vals), errors="coerce"),
+                "Ambient Temp": pd.to_numeric(pd.Series(t_vals), errors="coerce"),
+                "Wind Speed": pd.to_numeric(pd.Series(w_vals), errors="coerce"),
+            }
+            for canon_name, vals_list in opt_vals.items():
+                data_dict[canon_name] = pd.to_numeric(pd.Series(vals_list), errors="coerce")
+
+            df_s = pd.DataFrame(data_dict)
             df_s = df_s.dropna(subset=["PCTimeStamp"])
             if not df_s.empty:
                 frames.append(df_s)
@@ -201,8 +253,14 @@ def parse_gamesa_xminutals_excel(file_source: Any) -> Tuple[pd.DataFrame, List[s
         .sort_values(["Turbine", "PCTimeStamp"])
         .reset_index(drop=True)
     )
-    # Standart kolon sırası
-    df_merged = df_merged[["PCTimeStamp", "Turbine", "Active Power", "Wind Speed", "Ambient Temp"]]
+    # Standart kolon sırası + dosyada bulunan opsiyonel kanonik kolonlar
+    base_cols = ["PCTimeStamp", "Turbine", "Active Power", "Wind Speed", "Ambient Temp"]
+    extra_cols = [
+        canon_name
+        for _, canon_name in _OPTIONAL_METRIC_CANONICAL
+        if canon_name in df_merged.columns and df_merged[canon_name].notna().any()
+    ]
+    df_merged = df_merged[base_cols + extra_cols]
 
     if merged_split_sheets:
         warnings_list.append(

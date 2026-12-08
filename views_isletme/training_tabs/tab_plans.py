@@ -3,14 +3,10 @@ Tab 2: Eğitim & Yenileme Planlama Takvimi (Training Plans Tab)
 """
 import streamlit as st
 import pandas as pd
-import json
-import os
 import datetime
-from theme import render_section_header, render_metric_card, get_logo_base64
+from theme import render_section_header, render_metric_card
 from audit_logger import log_activity
-from config.settings import settings
 from services.training_service import save_training_plans
-from views_isletme.training_tabs.mail_helper import dispatch_training_email
 import logging
 logger = logging.getLogger(__name__)
 
@@ -264,139 +260,5 @@ def render_plan_tab(df_certs: pd.DataFrame, cert_data: list, plan_data: list) ->
                         etkilenen_alan=f"Eğitim Planı ({plan_pers})",
                         yeni_deger=f"{plan_title} ({p_start})"
                     )
-                    st.success(f"✅ **{plan_pers}** için **{plan_title}** eğitimi başarıyla planlandı ve otomatik 90 gün mailinden muaf tutuldu!")
+                    st.success(f"✅ **{plan_pers}** için **{plan_title}** eğitimi başarıyla planlandı!")
                     st.rerun()
-
-    st.markdown("<br>", unsafe_allow_html=True)
-
-    # 1 HAFTA KALA ŞEF TEKNİSYEN & BÖLGE MÜDÜRLERİNE HATIRLATMA MAİLİ GÖNDERME PANELİ
-    render_section_header("✉️ 1 Hafta Kala Yaklaşan Eğitimler İçin Şef Teknisyen & Bölge Yöneticilerine Hatırlatma")
-    with st.expander("📬 1 Hafta Kalan Eğitimlerin Hatırlatma E-Postasını Gönder & İncele", expanded=True):
-        try:
-            from config.data_paths import oku_ortak as _dp_ortak
-            users_file = str(_dp_ortak("users.json"))
-        except Exception:
-            users_file = "data/users.json"
-        all_users_map_t2 = {}
-        t2_to_emails = []
-        t2_cc_emails = []
-
-        if os.path.exists(users_file):
-            try:
-                with open(users_file, "r", encoding="utf-8") as f_u:
-                    u_data = json.load(f_u)
-                    for u_k, u_v in u_data.items():
-                        u_plant = u_v.get("plant", "")
-                        u_email = u_v.get("email", "")
-                        u_name = u_v.get("name", u_k)
-                        u_role = u_v.get("role", "Kullanıcı")
-                        if u_email and "@" in u_email:
-                            label = f"{u_name} ({u_role} - {u_plant}) — {u_email}"
-                            all_users_map_t2[label] = u_email
-                            if any(k in u_role.lower() for k in ["şef", "sef", "santral yöneticisi", "santral yoneticisi", "şef teknisyen"]):
-                                t2_to_emails.append(label)
-                            if any(k in u_role.lower() for k in ["müdür", "mudur", "sistem yöneticisi", "sistem yoneticisi"]) or u_plant == "Tümü":
-                                t2_cc_emails.append(label)
-            except Exception as e:
-                logger.debug("sessiz gecildi [Exception/gec] render_plan_tab: %s", e)
-
-        logged_user = st.session_state.get('user', {})
-        cur_name = logged_user.get('name', 'Sistem Yöneticisi')
-        cur_email = logged_user.get('email', settings.admin_email)
-        cur_role = logged_user.get('role', 'Sistem Yöneticisi')
-
-        c_m1, c_m2 = st.columns([3, 2])
-        with c_m1:
-            t2_sel_sender = st.selectbox("📤 Gönderici (From):", [f"{cur_name} ({cur_role}) — {cur_email}", "Borusan EnBW İSG & Eğitim Planlama — isg.egitim@borusanenbw.com.tr"], key="t2_sender_sel")
-            t2_sel_to = st.multiselect("📬 Kime (To) — İlgili Şef Teknisyenler:", options=list(all_users_map_t2.keys()), default=t2_to_emails if t2_to_emails else list(all_users_map_t2.keys())[:2], key="t2_to_sel")
-            t2_sel_cc = st.multiselect("📋 Bilgi (CC) — Santraller & Bölge Müdürleri:", options=list(all_users_map_t2.keys()), default=t2_cc_emails if t2_cc_emails else list(all_users_map_t2.keys())[2:5], key="t2_cc_sel")
-            t2_subject = st.text_input("📌 E-Posta Konusu:", value="[Borusan EnBW] 📅 [1 HAFTA KALDI] Yaklaşan Personel Eğitim & Yenileme Hatırlatması", key="t2_subj")
-            t2_notes = st.text_area("📝 Şef Teknisyen & Bölge Yöneticilerine Hazırlık Notu:", value="Sayın Şef Teknisyenlerimiz ve Bölge Müdürlerimiz,\nÖnümüzdeki 7 gün içerisinde başlayacak personel eğitimleri aşağıda listelenmiştir. Personellerin saha vardiya planlaması, ulaşım ve konaklama organizasyonlarının teyit edilmesi önemle rica olunur.", height=90, key="t2_notes")
-
-        active_reminder_plans = [p for p in plan_data if p.get("durum") == "📅 Planlandı"]
-        logo_b64 = get_logo_base64()
-        try:
-            from config.company import brand_text as _tpbt
-            _tpb = _tpbt()
-        except Exception:
-            _tpb = ""
-        logo_img = f"<img src='data:image/jpeg;base64,{logo_b64}' style='width: 170px; margin-bottom: 12px;' />" if logo_b64 else f"<h2 style='color:#007BC0; margin:0;'>{_tpb}</h2>"
-
-        rem_rows_html = ""
-        for p in active_reminder_plans:
-            st_d = pd.to_datetime(p['planlanan_baslangic']).strftime('%d.%m.%Y')
-            en_d = pd.to_datetime(p['planlanan_bitis']).strftime('%d.%m.%Y')
-            rem_rows_html += f"""
-            <tr style='border-bottom: 1px solid #e2e8f0; font-size: 12px;'>
-                <td style='padding: 9px 10px; font-weight: bold; color: #0f172a;'>{p['personel']}</td>
-                <td style='padding: 9px 10px; color: #475569;'>{p.get('saha', '-')}</td>
-                <td style='padding: 9px 10px; font-weight: 600; color: #1e40af;'>{p['egitim_adi']}</td>
-                <td style='padding: 9px 10px; font-weight: bold; color: #b45309;'>{st_d} — {en_d}</td>
-                <td style='padding: 9px 10px; color: #334155;'>{p.get('egitim_kurumu', '-')}, {p.get('egitim_yeri', '')}</td>
-                <td style='padding: 9px 10px;'><span style='background: #fef3c7; color: #92400e; border: 1px solid #fde68a; padding: 3px 8px; border-radius: 6px; font-weight: bold; font-size: 11px;'>1 Hafta Kaldı</span></td>
-            </tr>
-            """
-
-        reminder_html_email = f"""
-        <div style='font-family: Arial, sans-serif; background-color: #f8fafc; padding: 20px; color: #1e293b;'>
-            <div style='max-width: 950px; margin: auto; background: #ffffff; border-radius: 10px; border: 1px solid #cbd5e1; padding: 24px; box-shadow: 0 4px 12px rgba(0,0,0,0.05);'>
-                <div style='text-align: center; border-bottom: 2px solid #007BC0; padding-bottom: 14px; margin-bottom: 18px;'>
-                    {logo_img}
-                    <h3 style='color: #0f172a; margin: 4px 0 0 0; font-size: 18px;'>SANTRAL İŞLETME & İSG</h3>
-                    <p style='color: #64748b; font-size: 13px; margin: 4px 0 0 0;'>📅 1 Hafta Öncesi Personel Eğitim ve Sertifika Yenileme Hatırlatması</p>
-                </div>
-                <div style='background: #fffbeb; border-left: 4px solid #f59e0b; padding: 12px 16px; border-radius: 6px; margin-bottom: 18px;'>
-                    <div style='font-size: 13px; color: #78350f; line-height: 1.5;'>
-                        <strong>Bilgilendirme:</strong> Aşağıda listelenen personellerin onaylanmış eğitim başlangıç tarihine <strong>7 gün kalmıştır</strong>.
-                    </div>
-                </div>
-                <table style='width: 100%; border-collapse: collapse; margin-top: 10px; font-size: 12px;'>
-                    <thead>
-                        <tr style='background-color: #007BC0; color: #ffffff; text-align: left;'>
-                            <th style='padding: 8px 10px;'>Personel Adı</th>
-                            <th style='padding: 8px 10px;'>Saha</th>
-                            <th style='padding: 8px 10px;'>Planlanan Eğitim</th>
-                            <th style='padding: 8px 10px;'>Eğitim Tarihi</th>
-                            <th style='padding: 8px 10px;'>Eğitim Kurumu & Yeri</th>
-                            <th style='padding: 8px 10px;'>Durum</th>
-                        </tr>
-                    </thead>
-                    <tbody>{rem_rows_html}</tbody>
-                </table>
-                <div style='background: #f8fafc; border: 1px solid #e2e8f0; border-radius: 6px; padding: 14px; margin-top: 20px;'>
-                    <strong style='color: #0f172a; font-size: 13px;'>📌 Şef Teknisyen & Bölge Yöneticisi Aksiyon Notu:</strong>
-                    <p style='color: #334155; font-size: 12px; margin: 6px 0 0 0; line-height: 1.5;'>{t2_notes.replace(chr(10), '<br>')}</p>
-                </div>
-                <div style='margin-top: 22px; padding-top: 14px; border-top: 1px solid #e2e8f0; font-size: 12px; color: #475569;'>
-                    <strong>Bildirimi İleten Yetkili:</strong><br>{cur_name} · <em>{cur_role}</em><br>
-                    <span style='color: #007BC0;'>{cur_email}</span> · Borusan EnBW Enerji Santral İşletme Portalı
-                </div>
-            </div>
-        </div>
-        """
-
-        with c_m2:
-            st.markdown("##### 👁️ 1 Hafta Kala Hatırlatma E-Posta Önizlemesi")
-            st.components.v1.html(reminder_html_email, height=430, scrolling=True)
-
-        st.markdown("<br>", unsafe_allow_html=True)
-        t2_b1, t2_b2 = st.columns(2)
-        with t2_b1:
-            t2_send_btn = st.button("🚀 Outlook Üzerinden Şef Teknisyen & Müdürlere Hatırlatma Gönder", type="primary", width="stretch", key="t2_send_mail_btn")
-        with t2_b2:
-            t2_open_btn = st.button("📩 Outlook Penceresinde Aç & İncele", width="stretch", key="t2_open_mail_btn")
-
-        if t2_send_btn or t2_open_btn:
-            t2_to_list = [all_users_map_t2[lbl] for lbl in t2_sel_to if lbl in all_users_map_t2]
-            t2_cc_list = [all_users_map_t2[lbl] for lbl in t2_sel_cc if lbl in all_users_map_t2]
-            if not t2_to_list:
-                st.error("Lütfen en az bir alıcı (Şef Teknisyen) e-posta adresi seçiniz!")
-            else:
-                is_direct = bool(t2_send_btn)
-                with st.spinner("1 Hafta kala hatırlatma e-postası Outlook üzerinden gönderiliyor..."):
-                    success, msg = dispatch_training_email(t2_to_list, t2_cc_list, t2_subject, reminder_html_email, auto_send=is_direct)
-                    if success:
-                        st.success(f"✅ {msg}")
-                        st.balloons()
-                    else:
-                        st.error(f"❌ {msg}")

@@ -31,14 +31,17 @@ def render_forecast_v2_tab(
     mapping: dict,
     curves: dict,
     major_constraints: dict,
+    profile_df: pd.DataFrame | None = None,
+    icing_matrix_df: pd.DataFrame | None = None,
+    df_v2: pd.DataFrame | None = None,
 ) -> None:
     st.markdown(
         """
         <div style="background: rgba(244, 123, 32, 0.08); border-left: 4px solid #F47B20; padding: 11px 15px; border-radius: 6px; margin-bottom: 14px;">
             <span style="color: #9a3412; font-weight: 700; font-size: 13.5px;">⚡ Üretim Tahmini v2 — Saha Gerçekleşme &amp; Yüksek Rüzgâr Duruş Modeli</span><br>
             <span style="color: #475569; font-size: 12.5px;">
-                Katalog güç eğrisi yerine sahanın kendi geçmiş SCADA verisinden (YAT ve majör hasar hariç) 1 m/s dilimlerde hesaplanan
-                <b>fiili realizasyon çarpanını</b> uygular; özellikle <b>17–24 m/s</b> yüksek rüzgâr bandındaki fırtına/türbülans duruşlarını ve
+                Katalog güç eğrisi yerine sahanın kendi geçmiş SCADA verisinden (YAT, aktif güç kısıtları, majör hasar ve fırtına/SWDS dışı arıza-bakımlar hariç) 1 m/s dilimlerde hesaplanan
+                <b>fiili realizasyon çarpanını</b> uygular; özellikle <b>17–24 m/s</b> yüksek rüzgâr bandındaki fırtına/türbülans cut-out duruşlarını ve
                 cut-out üstü sıfırlamayı tahmine yansıtır.
             </span>
         </div>
@@ -50,15 +53,18 @@ def render_forecast_v2_tab(
     use_icing_cal = True
     min_samples = 36
 
-    with st.spinner("Geçmiş SCADA verisinden saha realizasyon profili ve buzlanma matrisi hesaplanıyor..."):
-        profile_df = compute_empirical_realization_profile(
-            plant_id=plant_id,
-            min_samples_per_bin=min_samples,
-        )
-        icing_matrix_df = compute_icing_realization_matrix(
-            plant_id=plant_id,
-            min_samples_per_cell=min_samples,
-        )
+    if profile_df is None or icing_matrix_df is None:
+        with st.spinner("Geçmiş SCADA verisinden saha realizasyon profili ve buzlanma matrisi hesaplanıyor..."):
+            if profile_df is None:
+                profile_df = compute_empirical_realization_profile(
+                    plant_id=plant_id,
+                    min_samples_per_bin=min_samples,
+                )
+            if icing_matrix_df is None:
+                icing_matrix_df = compute_icing_realization_matrix(
+                    plant_id=plant_id,
+                    min_samples_per_cell=min_samples,
+                )
 
     if profile_df.empty:
         st.warning(
@@ -75,18 +81,19 @@ def render_forecast_v2_tab(
                 f"(`≥ {int(min_samples)}` satır) bulunamadığı için bu hızlarda katalog eğrisi baz alınmıştır."
             )
 
-    df_v2, _ = apply_forecast_v2_realization(
-        df_fc=df_fc,
-        turbines=turbines,
-        turb_wind_dict=turb_wind_dict,
-        mapping=mapping,
-        curves=curves,
-        major_constraints=major_constraints,
-        profile_df=profile_df,
-        min_apply_wind=min_apply_wind,
-        icing_matrix_df=icing_matrix_df,
-        use_icing_calibration=bool(use_icing_cal),
-    )
+    if df_v2 is None:
+        df_v2, _ = apply_forecast_v2_realization(
+            df_fc=df_fc,
+            turbines=turbines,
+            turb_wind_dict=turb_wind_dict,
+            mapping=mapping,
+            curves=curves,
+            major_constraints=major_constraints,
+            profile_df=profile_df,
+            min_apply_wind=min_apply_wind,
+            icing_matrix_df=icing_matrix_df,
+            use_icing_calibration=bool(use_icing_cal),
+        )
 
     if use_icing_cal:
         fc_ice_hours = int((df_v2["icing_band"] > 0).sum()) if "icing_band" in df_v2.columns else 0

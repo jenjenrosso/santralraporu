@@ -356,46 +356,38 @@ def render_tab_pitch(
         st.markdown("##### 👁️ E-Posta Önizlemesi")
         st.components.v1.html(html_pitch_preview, height=380, scrolling=True)
 
-    p_btn1, p_btn2 = st.columns([1, 1])
-    with p_btn1:
-        send_btn_p = st.button("🚀 Outlook Üzerinden Doğrudan Gönder", type="primary", width="stretch", key="pitch_send_btn")
-    with p_btn2:
-        open_btn_p = st.button("📩 Outlook Penceresinde Aç & İncele", width="stretch", key="pitch_open_btn")
+    send_btn_p = st.button("📌 Açık Aksiyon Kaydı Oluştur", type="primary", width="stretch", key="pitch_send_btn")
 
-    if send_btn_p or open_btn_p:
-        if not recipient_email_list_p:
-            st.error("Lütfen en az bir alıcı e-posta adresi seçiniz!")
-        else:
-            is_auto_p = bool(send_btn_p)
-            with st.spinner("E-posta işleniyor..."):
-                pitch_turbine_details = []
-                for r_p in anom_pitch_list:
-                    pitch_turbine_details.append({
-                        "turbine": str(r_p['Turbine']),
-                        "impact_mwh": float(r_p.get('Est_Loss_MWh', 0.0) or (tot_pitch_loss_val / len(anom_pitch_list) if len(anom_pitch_list) > 0 else 0.0)),
-                        "offset_deg": float(r_p.get('Model_Offset_Deg', 0.0)),
-                        "base_pitch": float(r_p.get('Base_Pitch_Deg', 0.0)),
-                        "action": str(r_p.get('Action', ''))
-                    })
+    if send_btn_p:
+        with st.spinner("Açık aksiyon kaydı oluşturuluyor..."):
+            pitch_turbine_details = []
+            for r_p in anom_pitch_list:
+                pitch_turbine_details.append({
+                    "turbine": str(r_p['Turbine']),
+                    "impact_mwh": float(r_p.get('Est_Loss_MWh', 0.0) or (tot_pitch_loss_val / len(anom_pitch_list) if len(anom_pitch_list) > 0 else 0.0)),
+                    "offset_deg": float(r_p.get('Model_Offset_Deg', 0.0)),
+                    "base_pitch": float(r_p.get('Base_Pitch_Deg', 0.0)),
+                    "action": str(r_p.get('Action', ''))
+                })
 
-                success_p, msg_p = dispatch_outlook_mail(
-                    recipient_email_list_p, cc_email_list_p, email_subject_p, html_pitch_preview, auto_send=is_auto_p,
-                    action_metadata={
-                        "plant": active_plant,
-                        "turbines": anom_pitch_turbs,
-                        "anomaly_type": "Blade Pitch / Kanat Açısı Hatası",
-                        "impact_mwh": float(tot_pitch_loss_val),
-                        "analysis_period": date_str_pitch,
-                        "deviation_desc": f"Erken Kanat Kapanması / Pitch 0 Hatası ({pitch_count} türbin: {anom_pitch_str}, {date_str_pitch})",
-                        "notes": additional_notes_p,
-                        "split_by_turbine": True,
-                        "per_turbine_details": pitch_turbine_details
-                    }
-                )
-                if success_p:
-                    st.markdown(f"<div style='background:#f0fdf4; border:1px solid #bbf7d0; border-radius:8px; padding:15px; margin:15px 0; font-size:13.5px; color:#166534;'>{msg_p}</div>", unsafe_allow_html=True)
-                    st.balloons()
-                else:
-                    st.error(f"❌ {msg_p}")
+            success_p, msg_p = dispatch_outlook_mail(
+                recipient_email_list_p, cc_email_list_p, email_subject_p, html_pitch_preview, auto_send=True,
+                action_metadata={
+                    "plant": active_plant,
+                    "turbines": anom_pitch_turbs,
+                    "anomaly_type": "Blade Pitch / Kanat Açısı Hatası",
+                    "impact_mwh": float(tot_pitch_loss_val),
+                    "analysis_period": date_str_pitch,
+                    "deviation_desc": f"Erken Kanat Kapanması / Pitch 0 Hatası ({pitch_count} türbin: {anom_pitch_str}, {date_str_pitch})",
+                    "notes": additional_notes_p,
+                    "split_by_turbine": True,
+                    "per_turbine_details": pitch_turbine_details
+                }
+            )
+            if success_p:
+                st.markdown(f"<div style='background:#f0fdf4; border:1px solid #bbf7d0; border-radius:8px; padding:15px; margin:15px 0; font-size:13.5px; color:#166534;'>{msg_p}</div>", unsafe_allow_html=True)
+                st.balloons()
+            else:
+                st.error(f"❌ {msg_p}")
 
 

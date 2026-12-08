@@ -100,7 +100,7 @@ def render_module_hub():
         render_html(f"""
         <div style='text-align: center; margin-top: 5px; margin-bottom: 14px;'>
             <img src='data:image/jpeg;base64,{logo_b64}' style='height: 64px; max-width: 90%; object-fit: contain; mix-blend-mode: multiply; margin-bottom: 6px;' />
-            <h2 style='color: #0f172a; margin: 4px 0 2px 0; font-size: 20px; font-weight: 800;'>Rüzgar Santrali Yönetim Portalı</h2>
+            <h2 style='color: #0f172a; margin: 4px 0 2px 0; font-size: 20px; font-weight: 800;'>Rüzgar Santrali Yönetim Dashboardı</h2>
             <p style='color: #64748b; font-size: 13px; margin: 0;'>Lütfen çalışmak istediğiniz operasyonel veya teknik analiz modülünü seçiniz</p>
         </div>
         """)
@@ -113,7 +113,7 @@ def render_module_hub():
         render_html(f"""
         <div style='text-align: center; margin-top: 5px; margin-bottom: 14px;'>
             <h1 style='color: #0f172a; margin: 0; font-size: 24px;'>{_rname}</h1>
-            <h2 style='color: #0f172a; margin: 6px 0 2px 0; font-size: 20px; font-weight: 800;'>Rüzgar Santrali Yönetim Portalı</h2>
+            <h2 style='color: #0f172a; margin: 6px 0 2px 0; font-size: 20px; font-weight: 800;'>Rüzgar Santrali Yönetim Dashboardı</h2>
             <p style='color: #64748b; font-size: 13px; margin: 0;'>Lütfen çalışmak istediğiniz operasyonel veya teknik analiz modülünü seçiniz</p>
         </div>
         """)

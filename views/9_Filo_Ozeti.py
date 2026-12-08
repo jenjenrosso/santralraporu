@@ -31,7 +31,19 @@ render_page_header(
     "🌍",
 )
 
-_DAILY_COLS = ['Date', 'Turbine', 'Prod_MWh', 'Run_Hours', 'Has_Run_Counter', 'Down_Hours', 'Wind_Mean']
+_DAILY_COLS = [
+    'Date', 'Turbine', 'Prod_MWh', 'Prod_Clip_MWh', 'Internal_Cons_MWh', 'Scada_Count',
+    'Run_Hours', 'Has_Run_Counter', 'External_Grid_Hours', 'Down_Hours', 'Fault_Count',
+    'Wind_Mean', 'Theo_MWh', 'Theo_MWh_IEC', 'OEM_Poss_MWh',
+    'Down_Loss_MWh', 'Down_Loss_MWh_IEC', 'Down_Loss_MWh_Standart',
+    'Micro_Down_Loss_MWh', 'Micro_Down_Loss_MWh_IEC',
+    'Curtail_Loss_MWh', 'Curtail_Loss_MWh_IEC',
+    'Curtail_Down_Loss_MWh', 'Curtail_Down_Loss_MWh_IEC',
+    'Curtail_Derate_Loss_MWh', 'Curtail_Derate_Loss_MWh_IEC',
+    'Derate_Loss_MWh', 'Derate_Loss_MWh_IEC',
+    'Underperf_MWh', 'Underperf_MWh_IEC',
+    'Overperf_MWh', 'Overperf_MWh_IEC',
+]
 
 
 def _safe_plant(plant: str) -> str:
@@ -60,7 +72,7 @@ def _plant_capacity_mw(plant_meta: dict):
 
 
 @st.cache_data(show_spinner=False, ttl=600, max_entries=6)
-def _load_fleet_rows(start_iso=None, end_iso=None):
+def _load_fleet_rows(start_iso=None, end_iso=None, use_density=True):
     """Her saha için özet satırı üretir (günlük özet öncelikli, SCADA yedeği).
     Tarih aralığı verilirse (ISO 'YYYY-MM-DD') satırlar o aralığa kırpılır."""
     mapping_all, _curves, site_list = get_power_curve_metadata()
@@ -88,17 +100,8 @@ def _load_fleet_rows(start_iso=None, end_iso=None):
 
         if os.path.exists(d_path) or os.path.exists(s_path):
             try:
-                from config.data_paths import oku_event as _oku_ev, oku_ortak as _oku_ort
-                from loaders.event_processor import get_or_load_daily_summary
-                _ev_p = str(_oku_ev(plant))
-                _deps = [
-                    s_path, _ev_p,
-                    str(_oku_ort("power_curves.parquet")),
-                    str(_oku_ort("pc_mapping.parquet")),
-                    str(_oku_ort("turbine_metadata.json")),
-                ]
-                _dep_m = max([os.path.getmtime(p) for p in _deps if os.path.exists(p)] or [0])
-                _is_fresh = os.path.exists(d_path) and os.path.getmtime(d_path) >= _dep_m
+                from loaders.daily_summary_builder import is_daily_summary_cache_fresh, get_or_load_daily_summary
+                _is_fresh = is_daily_summary_cache_fresh(plant)
                 if _is_fresh:
                     import pyarrow.parquet as pq
                     _avail_cols = set(pq.ParquetFile(d_path).schema_arrow.names)
@@ -115,18 +118,24 @@ def _load_fleet_rows(start_iso=None, end_iso=None):
                     if d.empty:
                         rows.append(dict(row, **{'Veri': False}))
                         continue
-                    from services.kpi_engine import compute_plant_kpis
-                    k = compute_plant_kpis(plant, d, use_density=True, capacity_mw_override=cap_mw or None)
+                    from services.kpi_engine import compute_plant_kpis, strip_boundary_tail_days
+                    k = compute_plant_kpis(plant, d, use_density=use_density, capacity_mw_override=cap_mw or None)
+                    d_clean, _ = strip_boundary_tail_days(d)
                     row.update({
                         'Veri': True,
+                        'Kapasite_MW': k['capacity_mw'] or cap_mw or None,
                         'Üretim_MWh': round(k['prod_mwh'], 1),
+                        'Üretim_MWh_Exact': float(k['prod_mwh']),
                         'CF': round(k['cf_pct'], 2) if k['capacity_mw'] and k['period_hours'] else None,
                         'Availability': round(k['availability_pct'], 2) if k['turbine_count'] and k['period_hours'] else None,
                         'Duruş_Saati': round(k['down_hours'], 1),
                         'Türbin': k['turbine_count'],
+                        'Gün': k['covered_days'],
                         'Saat': k['period_hours'],
+                        'MW_Saat': float(k.get('total_possible_mw_hours') or (k['capacity_mw'] * k['period_hours'])),
+                        'Turbin_Saat': float(k.get('total_possible_farm_hours') or (k['turbine_count'] * k['period_hours'])),
                         'Run_Saati': k['eff_avail_hours'],
-                        'Dönem': f"{d['Date'].min().date():%d.%m.%Y} – {d['Date'].max().date():%d.%m.%Y}",
+                        'Dönem': f"{d_clean['Date'].min().date():%d.%m.%Y} – {d_clean['Date'].max().date():%d.%m.%Y}",
                     })
             except Exception as ex:
                 logger.debug(f"Filo özeti günlük okuma atlandı ({plant}): {ex}")
@@ -180,9 +189,11 @@ if _f_gs and _f_ge:
         _fleet_range_txt = f" · Seçili aralık: {pd.to_datetime(_f_gs):%d.%m.%Y} – {pd.to_datetime(_f_ge):%d.%m.%Y}"
     except Exception as e:
         logger.debug("sessiz gecildi [Exception/gec] <modul>: %s", e)
+_use_dens_fleet = bool(st.session_state.get('use_air_density_correction', True))
 fleet_rows = _load_fleet_rows(
     start_iso=str(_f_gs) if _f_gs else None,
     end_iso=str(_f_ge) if _f_ge else None,
+    use_density=_use_dens_fleet,
 )
 with_data = [r for r in fleet_rows if r.get('Veri')]
 
@@ -193,15 +204,22 @@ if _fleet_range_txt:
 if not with_data:
     st.info("Henüz hiçbir sahaya SCADA verisi yüklenmemiş. Veri Yükleme sayfasından başlayın.")
 else:
-    tot_prod = sum(r['Üretim_MWh'] for r in with_data)
+    tot_prod = sum(float(r.get('Üretim_MWh_Exact', r['Üretim_MWh'])) for r in with_data)
     tot_cap = sum((r['Kapasite_MW'] or 0) for r in with_data)
     # Filo CF = toplam üretim / toplam (kapasite × saat): dönemleri farklı
     # sahalarda bile doğru kapanan enerji oranı. CF'lerin ortalaması DEĞİL.
-    _den_cf = sum((r['Kapasite_MW'] or 0) * (r.get('Saat') or 0) for r in with_data)
+    _den_cf = sum(float(r.get('MW_Saat') or ((r['Kapasite_MW'] or 0) * (r.get('Saat') or 0))) for r in with_data)
     fleet_cf = (100.0 * tot_prod / _den_cf) if _den_cf else None
     _run = sum((r.get('Run_Saati') or 0) for r in with_data if r.get('Run_Saati') is not None)
-    _den_av = sum((r.get('Türbin') or 0) * (r.get('Saat') or 0) for r in with_data if r.get('Run_Saati') is not None)
+    _den_av = sum(float(r.get('Turbin_Saat') or ((r.get('Türbin') or 0) * (r.get('Saat') or 0))) for r in with_data if r.get('Run_Saati') is not None)
     fleet_av = (100.0 * _run / _den_av) if _den_av else None
+
+    _days_vals = [int(r['Gün']) for r in with_data if r.get('Gün')]
+    if len(_days_vals) >= 2 and min(_days_vals) != max(_days_vals):
+        st.caption(
+            f"ℹ️ Santral veri kapsamları farklılık göstermektedir ({min(_days_vals)} – {max(_days_vals)} gün); "
+            "Filo Kapasite Faktörü MW-saat, Filo Availability ise türbin-saat ağırlıklı hesaplanmıştır."
+        )
 
     k1, k2, k3 = st.columns(3)
     with k1:

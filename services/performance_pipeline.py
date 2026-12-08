@@ -54,6 +54,8 @@ class FleetPerformanceSnapshot:
     curtailment_intervals_count: int = 0
     removed_curtailment_rows: int = 0
     removed_abnormal_rows: int = 0
+    suspected_curtailment_intervals_count: int = 0
+    removed_suspected_curtailment_rows: int = 0
 
 
 def _get_streamlit_session_state():
@@ -150,16 +152,8 @@ def apply_pure_normal_filter(
         (c for c in df.columns if any(k in str(c).lower() for k in ['run avg', 'run_hours', 'hourcounters average run'])),
         None
     )
-    alarm_col = next(
-        (c for c in df.columns if any(k in str(c).lower() for k in ['alarmactive', 'alarm_hours', 'hourcounters average alarmactive'])),
-        None
-    )
     limit_col = next(
         (c for c in df.columns if any(k in str(c).lower() for k in ['activepowerlimit', 'active power limit', 'power limit', 'power_limit'])),
-        None
-    )
-    poss_col = next(
-        (c for c in df.columns if any(k in str(c).lower() for k in ['possiblepower', 'possible_power', 'possible power', 'oem_poss'])),
         None
     )
 
@@ -167,22 +161,118 @@ def apply_pure_normal_filter(
     if run_col:
         run_num = pd.to_numeric(df[run_col], errors='coerce')
         mask &= (run_num >= min_run_seconds) | run_num.isna()
-    if alarm_col:
-        alm_num = pd.to_numeric(df[alarm_col], errors='coerce')
-        mask &= (alm_num == 0.0) | alm_num.isna()
     if limit_col:
         lim_num = pd.to_numeric(df[limit_col], errors='coerce')
-        if poss_col:
-            poss_num = pd.to_numeric(df[poss_col], errors='coerce')
-            mask &= (lim_num >= poss_num - 20.0) | lim_num.isna()
-        else:
-            max_lim = lim_num.max()
-            mask &= (lim_num >= max_lim - 50.0) | lim_num.isna()
+        max_lim = lim_num.max()
+        mask &= (lim_num >= max_lim - 50.0) | lim_num.isna()
 
     df_pure = df[mask]
     if not df_pure.empty:
         return df_pure.copy(), int(n_before - len(df_pure))
     return df, 0
+
+
+def _filter_suspected_fleet_curtailment(
+    df_clean: pd.DataFrame,
+    time_col: Optional[str],
+    wind_col: str,
+    power_col: str,
+    temp_col: Optional[str],
+    pc_mapping: Dict[str, str],
+    pc_curves: Dict[str, pd.DataFrame],
+    plant_meta: Dict[str, dict],
+    use_density: bool,
+    plant_name: str = "",
+) -> Tuple[pd.DataFrame, int, int]:
+    """Power Curve görünümünden etiketsiz filo-çaplı kısıntı düşüşlerini temizler."""
+    if (
+        df_clean is None
+        or df_clean.empty
+        or not time_col
+        or time_col not in df_clean.columns
+        or "Turbine" not in df_clean.columns
+        or not pc_mapping
+        or not pc_curves
+        or wind_col not in df_clean.columns
+        or power_col not in df_clean.columns
+    ):
+        return df_clean, 0, 0
+
+    import numpy as np
+    from services.fleet_curtailment_detector import (
+        curtailment_intervals_to_mask,
+        detect_fleet_curtailment_intervals,
+    )
+
+    rated_map: Dict[str, float] = {}
+    for t, pc_name in pc_mapping.items():
+        if pc_name in pc_curves:
+            cp = pd.to_numeric(pc_curves[pc_name].iloc[:, 1], errors="coerce")
+            rmax = float(np.nanmax(cp.values)) if len(cp) else 0.0
+            if rmax > 0:
+                rated_map[t] = rmax
+
+    if len(rated_map) < 2:
+        return df_clean, 0, 0
+
+    df_det = df_clean[[time_col, "Turbine", wind_col, power_col]].copy()
+    df_det["Theo_kW"] = np.nan
+
+    has_temp = bool(use_density and temp_col and temp_col in df_clean.columns)
+    if has_temp:
+        from calculators.atmospheric import normalize_wind_speed_iec
+        from domain.operational_limits import resolve_reference_density
+        from loaders.meteo_service import fill_missing_temp_from_local_cache
+        from loaders.metadata_loader import resolve_turbine_meta
+        temp_filled = pd.Series(
+            fill_missing_temp_from_local_cache(
+                df_clean[time_col].values,
+                df_clean[temp_col].values,
+                plant_name=plant_name,
+                fallback_c=15.0,
+            ),
+            index=df_clean.index,
+        )
+
+    for t, pc_name in pc_mapping.items():
+        if pc_name not in pc_curves:
+            continue
+        t_mask = df_det["Turbine"] == t
+        if not bool(t_mask.any()):
+            continue
+        c_df = pc_curves[pc_name]
+        cw = pd.to_numeric(c_df.iloc[:, 0], errors="coerce").values
+        cp = pd.to_numeric(c_df.iloc[:, 1], errors="coerce").values
+        s_idx = np.argsort(cw)
+        w_vals = pd.to_numeric(df_det.loc[t_mask, wind_col], errors="coerce").values
+        if has_temp:
+            t_entry = resolve_turbine_meta(plant_meta, t)
+            h_alt = float(t_entry.get("total_hub_altitude_m", 550.0))
+            rho_ref = resolve_reference_density(t_entry)
+            t_vals = temp_filled.loc[t_mask].values
+            w_vals = normalize_wind_speed_iec(w_vals, t_vals, hub_altitude_m=h_alt, rho_ref=rho_ref)
+        df_det.loc[t_mask, "Theo_kW"] = np.interp(w_vals, cw[s_idx], cp[s_idx], left=0.0, right=0.0)
+
+    intervals = detect_fleet_curtailment_intervals(
+        df_det,
+        time_col=time_col,
+        turbine_col="Turbine",
+        actual_col=power_col,
+        expected_col="Theo_kW",
+        rated_by_turbine=rated_map,
+    )
+    if not intervals:
+        return df_clean, 0, 0
+
+    mask = curtailment_intervals_to_mask(df_clean[time_col], intervals)
+    n_flagged = int(mask.sum())
+    if n_flagged == 0:
+        return df_clean, 0, 0
+
+    df_out = df_clean[~mask].copy()
+    if df_out.empty:
+        return df_clean, 0, 0
+    return df_out, len(intervals), n_flagged
 
 
 def build_fleet_performance_snapshot(
@@ -274,6 +364,24 @@ def build_fleet_performance_snapshot(
     df_before_pure = df_work
     df_clean, removed_abnormal_rows = apply_pure_normal_filter(df_work, enabled=bool(use_pure_normal))
 
+    suspected_curtailment_intervals_count = 0
+    removed_suspected_curtailment_rows = 0
+    if use_curtailment and time_col is not None:
+        df_clean, suspected_curtailment_intervals_count, removed_suspected_curtailment_rows = (
+            _filter_suspected_fleet_curtailment(
+                df_clean=df_clean,
+                time_col=time_col,
+                wind_col=wind_col,
+                power_col=power_col,
+                temp_col=temp_col,
+                pc_mapping=pc_mapping,
+                pc_curves=pc_curves,
+                plant_meta=plant_meta,
+                use_density=bool(use_density),
+                plant_name=active_plant,
+            )
+        )
+
     turb_dev_map, model_champions, model_turb_map, all_champions, turb_knee_dev_map = (
         calculate_plant_deviations_and_champions(
             _df_scada_filtered=df_clean,
@@ -320,6 +428,8 @@ def build_fleet_performance_snapshot(
         curtailment_intervals_count=curtailment_intervals_count,
         removed_curtailment_rows=removed_curtailment_rows,
         removed_abnormal_rows=removed_abnormal_rows,
+        suspected_curtailment_intervals_count=suspected_curtailment_intervals_count,
+        removed_suspected_curtailment_rows=removed_suspected_curtailment_rows,
     )
     if _cache_key is not None:
         try:

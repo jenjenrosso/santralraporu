@@ -116,3 +116,63 @@ def test_ge_windscada_real_saros_file():
 
     df_proc = process_scada_data(df_std)
     assert len(df_proc) == len(df_std)
+
+
+def test_ge_new_november_tag_schema_temp_nacelle_and_split_limits():
+    """Yeni GE formatındaki 'Temp. Ambient(°C)', 'Nacelle position(°)', Internal/External limitler okunmalı."""
+    wb = openpyxl.Workbook()
+    ws = wb.active
+    ws.title = "MeterReading_OperationalData_Wi"
+    ws.cell(2, 1, "Meter Reading\\Operational Data - Wind Turbines")
+    headers = [
+        "System Name",
+        "Time Stamp",
+        "Power(kW)",
+        "Wind speed(m/s)",
+        "Nacelle position(°)",
+        "Temp. Ambient(°C)",
+        "Internal generated power limit(kW)",
+        "External generated power limit(kW)",
+    ]
+    for c_i, h in enumerate(headers, start=1):
+        ws.cell(11, c_i, h)
+    rows = [
+        ("T12", "2026-11-01 00:00:00", 2500.0, 10.0, 105.71, 9.7, 5530.0, 2500.0),
+        (None,  "2026-11-01 00:10:00", 3500.0, 10.0, 109.92, 9.75, 3500.0, 6636.0),
+    ]
+    for r_i, r in enumerate(rows, start=12):
+        for c_i, v in enumerate(r, start=1):
+            ws.cell(r_i, c_i, v)
+    buf = io.BytesIO()
+    wb.save(buf)
+
+    df_std, warns = parse_ge_windscada_excel(buf.getvalue())
+    assert len(df_std) == 2
+    assert list(df_std["Turbine"]) == ["WTG12", "WTG12"]
+    assert "Ambient Temp" in df_std.columns
+    assert "WindDir_deg" in df_std.columns
+    assert "Internal Power Limit" in df_std.columns
+    assert "External Power Limit" in df_std.columns
+    assert "Active Power Limit" in df_std.columns
+    assert pytest.approx(float(df_std["Ambient Temp"].iloc[0]), rel=1e-4) == 9.7
+    assert pytest.approx(float(df_std["WindDir_deg"].iloc[0]), rel=1e-4) == 105.71
+    assert list(df_std["External Power Limit"]) == [2500.0, 6636.0]
+    assert list(df_std["Internal Power Limit"]) == [5530.0, 3500.0]
+    assert list(df_std["Active Power Limit"]) == [2500.0, 3500.0]
+    assert not any("sabit 0" in w for w in warns)
+
+
+def test_ge_real_saros_november_file_if_present():
+    fp = Path(r"C:\Users\mskaraoglu\Downloads\geçici\santral raporu final hedef\tüm sahalar data\Saros\kasım\MeterReading_OperationalData_WindTurbine (4).xlsx")
+    if not fp.exists():
+        pytest.skip("Gerçek Saros Kasım GE dosyası bulunamadı.")
+    assert is_ge_windscada_excel(str(fp)) is True
+    df_std, warns = parse_ge_windscada_excel(str(fp))
+    assert len(df_std) > 50000
+    assert df_std["Turbine"].nunique() == 27
+    assert "Ambient Temp" in df_std.columns and df_std["Ambient Temp"].notna().all()
+    assert "WindDir_deg" in df_std.columns and df_std["WindDir_deg"].notna().all()
+    assert "Internal Power Limit" in df_std.columns
+    assert "External Power Limit" in df_std.columns
+    assert "Active Power Limit" in df_std.columns
+    assert not any("sabit 0" in w for w in warns)

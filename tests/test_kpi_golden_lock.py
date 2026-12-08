@@ -23,6 +23,16 @@ Kilit ATMASI DURUMUNDA yapılacaklar (sırayla):
    Missing_Power_Count=0. Yeni yetkili verinin Ağustos değerleri referans alındı:
    Prod 31700.5, Down_Loss 947.2, Derate 127.5, Underperf 1196.9,
    Overperf 1009.4, Down_Hours 779.2. Theo_MWh ve Run_Hours değişmedi.
+7. Güncelleme (02.12.2026, kullanıcı onaylı): Event text bazlı YAT/Utility ayrımı
+   (`domain.enums.is_yat_dispatch_event_mask`) ile YAT/RCS dışı şebeke/gerilim
+   `Utility` olayları Toplam Duruş (`Down_Hours`) ve `Down_Loss_MWh` kapsamına alındı.
+   Ağustos 2026'da WTG06 üzerindeki 2 adet `Grid volt above stop lim` olayı (+1.0 sa,
+   +0.1 MWh) nedeniyle Down_Hours 779.2 -> 780.2, Down_Loss_MWh 947.2 -> 947.3 oldu;
+   diğer tüm kilitler değişmedi.
+8. Güncelleme (09.12.2026, kullanıcı onaylı): Split ActivePowerLimit çözümü
+   (harici + dahili limitin ayrı okunup minimumunun alınması) sonrası Ağustos
+   Derate 127.5 -> 208.2, Underperf 1196.3 -> 1115.6 oldu (80.7 MWh sıfır
+   toplamlı yeniden sınıflandırma; toplam kayıp ve enerji dengesi değişmedi).
 """
 import datetime
 import pandas as pd
@@ -37,16 +47,16 @@ LOCK = {
     "days": 30,
     "turbines": 29,
     "Prod_MWh": 31700.5,
-    "Theo_MWh": 32981.2,
-    "Down_Loss_MWh": 947.2,
+    "Theo_MWh": 32980.7,
+    "Down_Loss_MWh": 947.3,
     "Micro_Down_Loss_MWh": 0.0,
     "Event_Curtail_Loss_MWh": 0.0,
     "Curtail_Derate_Loss_MWh": 0.0,
-    "Derate_Loss_MWh": 127.5,
-    "Underperf_MWh": 1196.9,
+    "Derate_Loss_MWh": 208.2,
+    "Underperf_MWh": 1115.6,
     "Overperf_MWh": 1009.4,
     "Run_Hours": 20105.0,
-    "Down_Hours": 779.2,
+    "Down_Hours": 780.2,
     "CF_pct": 48.36,
 }
 

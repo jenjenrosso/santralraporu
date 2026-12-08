@@ -13,6 +13,7 @@ from views.yonetici_ozeti_core import (
     calculate_air_density,
     render_page_header,
     check_scada_coverage,
+    calculate_fleet_summary_kpis,
     calculate_summary_kpis,
     render_executive_overview_widgets,
     render_kpi_cards,
@@ -57,26 +58,41 @@ def main():
         render_page_header("Yönetici Özeti", f"Santral Performansının Özeti — Seçili Dönem: {date_str}", "📊")
     with _h2:
         from navigation.sidebar import render_header_plant_selector
+        from utils.role_manager import has_all_plants_access
         render_header_plant_selector()
-        is_fleet_mode = st.toggle(
-            "🌐 Tüm Santraller (Filo Modu)",
-            value=st.session_state.get("perf_summary_fleet_mode", False),
-            key="perf_summary_fleet_mode",
-            help="Ağır SCADA yüklemeden tüm RES santrallerinin günlük özetlerini birleştirerek filo performansını gösterir.",
-        )
+        _uobj = st.session_state.get("user") or {}
+        _can_fleet = has_all_plants_access(_uobj.get("role", ""), _uobj.get("plant", "Tümü"))
+        if _can_fleet:
+            is_fleet_mode = st.toggle(
+                "🌐 Tüm Santraller (Filo Modu)",
+                value=st.session_state.get("perf_summary_fleet_mode", False),
+                key="perf_summary_fleet_mode",
+                help="Ağır SCADA yüklemeden tüm RES santrallerinin günlük özetlerini santral bazında ağırlıklandırarak filo performansını gösterir.",
+            )
+        else:
+            is_fleet_mode = False
 
     if is_fleet_mode:
         from views.components.fleet_mode_loader import (
-            load_fleet_daily_summary_cached,
-            load_fleet_events_cached,
-            get_fleet_total_capacity_mw,
+            list_fleet_wind_plants,
+            load_fleet_daily_summary_by_plant_cached,
+            _short_plant,
         )
+        from services.kpi_engine import (
+            compute_fleet_monthly_kpis,
+            compute_fleet_turbine_kpis,
+            strip_boundary_tail_days,
+        )
+        import datetime as _dt
         import pandas as pd
 
         s_iso = start_date.isoformat() if hasattr(start_date, "isoformat") else str(start_date)[:10]
         e_iso = end_date.isoformat() if hasattr(end_date, "isoformat") else str(end_date)[:10]
-        df_daily_sub, covered_plants, missing_plants = load_fleet_daily_summary_cached(s_iso, e_iso)
-        df_event, _, _ = load_fleet_events_cached(s_iso, e_iso, use_density=use_density)
+        auth_plants = tuple(list_fleet_wind_plants(apply_auth=True))
+        plant_daily_map, covered_plants, missing_plants = load_fleet_daily_summary_by_plant_cached(
+            s_iso, e_iso, plants_tuple=auth_plants
+        )
+        df_event = pd.DataFrame()
         df_scada = pd.DataFrame()
         active_plant_disp = f"Tüm Filo ({len(covered_plants)} Santral)"
 
@@ -89,34 +105,101 @@ def main():
         )
         if missing_plants:
             st.info(f"ℹ️ Seçili dönemde günlük özet verisi bulunmayan santraller: {', '.join(missing_plants)}")
-        if df_daily_sub.empty:
+        if not plant_daily_map:
             st.warning("Seçilen tarih aralığında filo düzeyinde günlük özet verisi bulunamadı.")
             return
 
+        kpi_metrics = calculate_fleet_summary_kpis(plant_daily_map, use_density, total_days)
+        fleet_monthly_df = compute_fleet_monthly_kpis(plant_daily_map)
+        fleet_turbine_df = compute_fleet_turbine_kpis(plant_daily_map, use_density=use_density)
+
+        # Eşit olmayan veri kapsamı uyarısı + Ortak Dönem / 2026 kısayolları
+        cov = kpi_metrics.get("coverage_summary") or {}
+        if cov.get("has_unequal_coverage"):
+            c_min_d = cov.get("min_covered_days", 0)
+            c_max_d = cov.get("max_covered_days", 0)
+            c_s = cov.get("common_start_date")
+            c_e = cov.get("common_end_date")
+            st.info(
+                f"ℹ️ **Filo Veri Kapsamı Notu:** Seçili aralıkta santrallerin kapsanan gün sayıları "
+                f"**{c_min_d} – {c_max_d} gün** arasında değişmektedir. Kapasite Faktörü (MW-saat ağırlıklı) "
+                f"ve Emre Amadelik (türbin-saat ağırlıklı) her santralin kendi gerçek gün sayısıyla "
+                f"hesaplanmıştır; toplam MWh değerleri mevcut verilerin toplamıdır."
+            )
+            _btn_cols = st.columns([2.2, 2.2, 5.6])
+            if c_s and c_e and (c_s != start_date or c_e != end_date):
+                with _btn_cols[0]:
+                    if st.button(
+                        f"📅 Ortak Döneme Kırp ({c_s:%d.%m.%Y}–{c_e:%d.%m.%Y})",
+                        key="fleet_yo_common_period_btn",
+                        width="stretch",
+                    ):
+                        st.session_state["_pending_global_date_range"] = (c_s, c_e, "custom")
+                        st.rerun()
+            if start_date < _dt.date(2026, 1, 1) and end_date >= _dt.date(2026, 1, 1):
+                with _btn_cols[1]:
+                    if st.button(
+                        f"📅 2026 Filo Dönemi (01.01.2026–{end_date:%d.%m.%Y})",
+                        key="fleet_yo_2026_btn",
+                        width="stretch",
+                    ):
+                        st.session_state["_pending_global_date_range"] = (_dt.date(2026, 1, 1), end_date, "custom")
+                        st.rerun()
+            per_r = cov.get("per_plant_ranges") or []
+            if per_r:
+                with st.expander("📋 Santral Bazlı Tarih Kapsamı ve Gün Sayıları", expanded=False):
+                    _cov_df = pd.DataFrame([
+                        {
+                            "Santral": r["plant_short"],
+                            "Başlangıç": r["min_date"].strftime("%d.%m.%Y") if r.get("min_date") else "—",
+                            "Bitiş": r["max_date"].strftime("%d.%m.%Y") if r.get("max_date") else "—",
+                            "Kapsanan Gün": r["covered_days"],
+                            "Türbin": r["turbine_count"],
+                            "Kurulu Güç (MW)": round(r["capacity_mw"], 2),
+                        }
+                        for r in per_r
+                    ])
+                    st.dataframe(_cov_df, width="stretch", hide_index=True)
+
+        dropped_tails = kpi_metrics.get("dropped_tail_days") or []
+        if dropped_tails:
+            _t_txt = ", ".join(
+                f"{t['plant_short']} ({t['date']}, {t['max_slices']} dilim)"
+                for t in dropped_tails
+            )
+            st.caption(f"ℹ️ Komşu aya taşan ≤1 saatlik sınır sızıntıları hesaplama dışı bırakıldı: {_t_txt}.")
+
+        # Enerji dengesi tablosu için sınır kuyrukları temizlenmiş birleşik çerçeve
+        _bal_frames = []
+        for _pid, _dfp in plant_daily_map.items():
+            _dfc, _ = strip_boundary_tail_days(_dfp)
+            _sp = _short_plant(_pid)
+            _dfc = _dfc.copy()
+            _dfc["Plant"] = _sp
+            _dfc["Turbine"] = _sp + " - " + _dfc["Turbine"].astype(str)
+            _bal_frames.append(_dfc)
+        df_daily_sub = pd.concat(_bal_frames, ignore_index=True) if _bal_frames else pd.DataFrame()
+
         dur_col = 'Duration (Min)'
-        loss_col = 'Calculated Lost kWh (Selected)' if (not df_event.empty and 'Calculated Lost kWh (Selected)' in df_event.columns) else 'Lost kWh'
-        kpi_metrics = calculate_summary_kpis(
-            df_daily_sub, df_scada, df_event, use_density, total_days,
-            time_col, p_col, dur_col, loss_col
-        )
         turbine_count = kpi_metrics['turbine_count']
         period_hours_single = kpi_metrics['period_hours_single']
-        farm_rated_mw = get_fleet_total_capacity_mw(covered_plants)
-        tot_rated_energy = farm_rated_mw * period_hours_single
-        kpi_metrics['capacity_factor_pct'] = min(100.0, max(0.0, (kpi_metrics['total_production_mwh'] / tot_rated_energy) * 100.0)) if tot_rated_energy > 0 else 0.0
-        kpi_metrics['farm_rated_mw'] = farm_rated_mw
+        farm_rated_mw = kpi_metrics['farm_rated_mw']
 
         render_executive_overview_widgets(
             kpi_metrics, df_daily_sub, df_scada, df_event, period_hours_single,
-            {}, {}
+            {}, {}, fleet_turbine_df=fleet_turbine_df,
         )
         render_kpi_cards(kpi_metrics)
         render_energy_waterfall(kpi_metrics)
         render_monthly_table(
             df_daily_sub, df_scada, df_event, time_col, p_col, w_col,
-            ev_time_col, dur_col, turbine_count, farm_rated_mw, kpi_metrics['availability_pct']
+            ev_time_col, dur_col, turbine_count, farm_rated_mw, kpi_metrics['availability_pct'],
+            fleet_monthly_df=fleet_monthly_df,
         )
-        render_turbine_ranking(df_daily_sub, df_scada, df_event, p_col, dur_col, period_hours_single)
+        render_turbine_ranking(
+            df_daily_sub, df_scada, df_event, p_col, dur_col, period_hours_single,
+            fleet_turbine_df=fleet_turbine_df,
+        )
         render_energy_balance_table(df_daily_sub, use_density)
         render_methodology_guide(active_plant_disp, date_str, kpi_metrics)
         return
@@ -214,7 +297,7 @@ def main():
         ev_time_col, dur_col, turbine_count, farm_rated_mw, kpi_metrics['availability_pct']
     )
 
-    df_t_loss = calculate_turbine_losses(df_daily_sub, use_density, plant_meta, pc_mapping)
+    df_t_loss = calculate_turbine_losses(df_daily_sub, use_density, plant_meta, pc_mapping, plant_name=active_plant)
     if not df_t_loss.empty:
         render_loss_breakdown(df_t_loss)
 

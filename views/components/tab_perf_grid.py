@@ -167,11 +167,14 @@ def render(**kwargs):
                             'Display_Label': f"{_tc} - {_active_short}",
                             'Availability_Pct': float(_r['Availability_Pct']),
                             'Downtime_Hours': float(_r['Downtime_Hours']),
+                            'Effective_Avail_Hours': float(_r.get('Effective_Avail_Hours', 0.0)),
+                            'Period_Hours': float(_r.get('Period_Hours', float(_r.get('Covered_Days', 1)) * 24.0)),
                             'Capacity_Factor_Pct': float(_r['Capacity_Factor_Pct']),
                             'Production_MWh': float(_r['Production_MWh']),
                             'Mean_Wind': float(_r['Mean_Wind']),
                             'Fault_Count': int(_r['Fault_Count']),
                             'Rated_MW': float(_r['Rated_MW']),
+                            'Covered_Days': int(_r.get('Covered_Days', 1)),
                         })
             else:
                 # Fallback: SCADA ve Event verisi üzerinden hesaplama (curtailment filtresiz dönem SCADA'sı tercih edilir)
@@ -268,11 +271,30 @@ def render(**kwargs):
         if sel_plants_port:
             df_perf_summary = df_perf_summary[df_perf_summary['Plant_Short'].isin(sel_plants_port)].copy()
 
-    # Santral / Portföy Geneli Metrik Kartları
+    # Santral / Portföy Geneli Metrik Kartları (SSOT ağırlıklı: MW-saat CF, türbin-saat Availability)
     farm_prod_tot = float(df_perf_summary['Production_MWh'].sum())
-    farm_avail_avg = float(df_perf_summary['Availability_Pct'].mean())
-    farm_cf_avg = float(df_perf_summary['Capacity_Factor_Pct'].mean())
     farm_down_tot = float(df_perf_summary['Downtime_Hours'].sum())
+
+    if 'Period_Hours' in df_perf_summary.columns:
+        _p_hrs_vec = pd.to_numeric(df_perf_summary['Period_Hours'], errors='coerce').fillna(0.0)
+    elif 'Covered_Days' in df_perf_summary.columns:
+        _p_hrs_vec = pd.to_numeric(df_perf_summary['Covered_Days'], errors='coerce').fillna(0.0) * 24.0
+    else:
+        _p_hrs_vec = pd.Series(float(period_hours or 24.0), index=df_perf_summary.index)
+
+    _tot_t_hrs = float(_p_hrs_vec.sum())
+    if _tot_t_hrs > 0 and 'Effective_Avail_Hours' in df_perf_summary.columns and float(pd.to_numeric(df_perf_summary['Effective_Avail_Hours'], errors='coerce').fillna(0.0).sum()) > 0:
+        farm_avail_avg = max(0.0, min(100.0, (float(pd.to_numeric(df_perf_summary['Effective_Avail_Hours'], errors='coerce').fillna(0.0).sum()) / _tot_t_hrs) * 100.0))
+    elif _tot_t_hrs > 0:
+        farm_avail_avg = max(0.0, min(100.0, float((pd.to_numeric(df_perf_summary['Availability_Pct'], errors='coerce').fillna(0.0) * _p_hrs_vec).sum() / _tot_t_hrs)))
+    else:
+        farm_avail_avg = float(df_perf_summary['Availability_Pct'].mean())
+
+    _mw_hrs_den = float((pd.to_numeric(df_perf_summary.get('Rated_MW', 0.0), errors='coerce').fillna(0.0) * _p_hrs_vec).sum())
+    if _mw_hrs_den > 0:
+        farm_cf_avg = max(0.0, min(100.0, (farm_prod_tot / _mw_hrs_den) * 100.0))
+    else:
+        farm_cf_avg = float(df_perf_summary['Capacity_Factor_Pct'].mean())
 
     col_k1, col_k2, col_k3, col_k4 = st.columns(4)
     with col_k1:

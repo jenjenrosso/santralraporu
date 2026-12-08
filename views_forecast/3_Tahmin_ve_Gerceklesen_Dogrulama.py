@@ -5,7 +5,7 @@ import numpy as np
 import plotly.graph_objects as go
 import logging
 from config.plant_registry import get_default_plant_id
-from loaders.column_resolver import resolve_wind_speed_col
+from loaders.column_resolver import resolve_scada_columns
 logger = logging.getLogger(__name__)
 
 try:
@@ -26,6 +26,17 @@ def render(**kwargs):
     plant_id = st.session_state.get('selected_plant') or get_default_plant_id()
     if plant_id == "Tümü":
         st.warning("Lütfen analiz için spesifik bir santral seçiniz.")
+        return
+
+    from theme import render_horizontal_tabs
+    val_tabs = [
+        "⏱️ 4 Saatlik Sabit Tahmin Karnesi (24s)",
+        "📈 Sürekli Log Doğrulama (İrtifa & Saatlik)",
+    ]
+    active_val_tab = render_horizontal_tabs(val_tabs, key="fc_val_active_tab")
+    if active_val_tab == val_tabs[0]:
+        from views_forecast.components.tab_snapshot_verification import render_6slot_snapshot_verification_tab
+        render_6slot_snapshot_verification_tab(plant_id=plant_id)
         return
         
     if not os.path.exists(LOGS_FILE):
@@ -95,20 +106,26 @@ def render(**kwargs):
             try:
                 import pyarrow.parquet as pq
                 scada_file = pq.ParquetFile(scada_path)
-                tc = scada_file.schema.names[0]
-                pc = next((c for c in scada_file.schema.names if 'active power' in c.lower() or 'aktif güç' in c.lower() or 'active_power' in c.lower()), None)
-                wc = resolve_wind_speed_col(scada_file.schema.names)
+                schema_names = scada_file.schema.names
+                schema = resolve_scada_columns(schema_names, plant_id=plant_id)
+                tc = schema.time_col or schema_names[0]
+                pc = schema.power_col
+                wc = schema.wind_col
                 read_cols = [tc]
-                if pc: read_cols.append(pc)
-                if wc: read_cols.append(wc)
-                
+                if pc and pc not in read_cols:
+                    read_cols.append(pc)
+                if wc and wc not in read_cols:
+                    read_cols.append(wc)
+                if "Gap_Filled" in schema_names and "Gap_Filled" not in read_cols:
+                    read_cols.append("Gap_Filled")
+
                 # Yalnızca doğrulanan tahminlerin tarih aralığını yükle (RAM tasarrufu)
                 filters = None
                 if not df_eval_logs.empty and "Target_Time" in df_eval_logs.columns:
                     min_dt = pd.to_datetime(df_eval_logs["Target_Time"].min()) - pd.Timedelta(hours=2)
                     max_dt = pd.to_datetime(df_eval_logs["Target_Time"].max()) + pd.Timedelta(hours=2)
                     filters = [(tc, '>=', min_dt), (tc, '<=', max_dt)]
-                
+
                 table = pq.read_table(scada_path, columns=read_cols, filters=filters)
                 df_scada = table.to_pandas()
                 del table
@@ -119,23 +136,33 @@ def render(**kwargs):
     df_merged = pd.DataFrame()
 
     if df_scada is not None and not df_scada.empty:
-        time_col = df_scada.columns[0]
-        p_col = next((c for c in df_scada.columns if 'active power' in c.lower() or 'aktif güç' in c.lower() or 'active_power' in c.lower()), None)
-        w_col = resolve_wind_speed_col(df_scada.columns)
-        
+        df_schema = resolve_scada_columns(list(df_scada.columns), plant_id=plant_id)
+        time_col = df_schema.time_col or df_scada.columns[0]
+        p_col = df_schema.power_col
+        w_col = df_schema.wind_col
+
         if p_col:
+            df_src = df_scada
+            if "Gap_Filled" in df_src.columns:
+                df_src = df_src.loc[~df_src["Gap_Filled"].fillna(False).astype(bool)]
             needed_scada_cols = [time_col, p_col] + ([w_col] if w_col else [])
-            df_scada_hourly = df_scada[needed_scada_cols].copy()
-            df_scada_hourly["Hourly_Time"] = pd.to_datetime(df_scada_hourly[time_col]).dt.floor("h")
-            
+            df_scada_hourly = df_src[needed_scada_cols].copy()
+            df_scada_hourly["Hourly_Time"] = pd.to_datetime(df_scada_hourly[time_col], errors="coerce").dt.floor("h")
+            df_scada_hourly[p_col] = pd.to_numeric(df_scada_hourly[p_col], errors="coerce")
+            if w_col:
+                df_scada_hourly[w_col] = pd.to_numeric(df_scada_hourly[w_col], errors="coerce")
+
             scada_agg_dict = {p_col: "sum"}
             if w_col:
                 scada_agg_dict[w_col] = "mean"
-                
+
             df_actual_hourly = df_scada_hourly.groupby("Hourly_Time", as_index=False).agg(scada_agg_dict)
             df_actual_hourly[p_col] = df_actual_hourly[p_col] * (10.0 / 60.0) / 1000.0
-            df_actual_hourly.rename(columns={p_col: "Actual_Power_MWh", w_col: "Actual_Wind_Speed"}, inplace=True)
-            
+            rename_map = {p_col: "Actual_Power_MWh"}
+            if w_col:
+                rename_map[w_col] = "Actual_Wind_Speed"
+            df_actual_hourly.rename(columns=rename_map, inplace=True)
+
             df_merged = pd.merge(df_eval_logs, df_actual_hourly, left_on="Target_Time", right_on="Hourly_Time", how="inner")
             if not df_merged.empty:
                 df_merged = df_merged.sort_values(by="Target_Time").reset_index(drop=True)
@@ -175,11 +202,14 @@ def render(**kwargs):
         mae = df_merged["Abs_Error_MWh"].mean()
         rmse = np.sqrt((df_merged["Error_MWh"] ** 2).mean())
         total_act = df_merged["Actual_Power_MWh"].sum()
-        mape = (df_merged["Abs_Error_MWh"].sum() / total_act * 100.0) if total_act > 0 else 0.0
-        accuracy_pct = max(0.0, 100.0 - mape)
-        
+        if total_act > 0:
+            mape = df_merged["Abs_Error_MWh"].sum() / total_act * 100.0
+            accuracy_str = f"%{max(0.0, 100.0 - mape):.1f}"
+        else:
+            accuracy_str = "—"
+
         m1, m2, m3, m4 = st.columns(4)
-        m1.metric("Tahmin Doğruluk Skoru (100 - MAPE)", f"%{accuracy_pct:.1f}")
+        m1.metric("Tahmin Doğruluk Skoru (100 - MAPE)", accuracy_str)
         m2.metric("Ortalama Mutlak Hata (MAE)", f"{mae:.2f} MWh")
         m3.metric("Karekök Hata (RMSE)", f"{rmse:.2f} MWh")
         m4.metric("Doğrulanan Saat Sayısı", f"{len(df_merged)} Saat")
@@ -205,55 +235,6 @@ def render(**kwargs):
             legend=dict(orientation="h", yanchor="bottom", y=1.02, xanchor="center", x=0.5)
         )
         st.plotly_chart(fig, width="stretch")
-
-    # 2D MOS Bias Calibration Matrix Section
-    st.markdown("---")
-    st.markdown("### 🧠 Otomatik Öğrenilen 2D İstatistiksel Düzeltme (MOS) Matrisi")
-    st.markdown("Sistem, her rüzgar yönü (16 pusula sektörü) ve her rüzgar hızı aralığı (0-24 m/s) için gerçekleşen SCADA sapmasını hafızasında tutar. Gelecek tahminler bu matris üzerinden **kullanıcı hiçbir manuel seçim yapmadan** otomatik kalibre edilir.")
-    
-    from views_forecast.forecast_service import get_or_create_bias_matrix
-    
-    col_btn, col_info = st.columns([2, 4])
-    with col_btn:
-        if st.button("🔄 Kalibrasyon Matrisini SCADA Verileriyle Yeniden Güncelle", width="stretch"):
-            with st.spinner("SCADA gerçekleşmeleri taranıyor ve 2D sapma matrisi güncelleniyor..."):
-                get_or_create_bias_matrix(plant_id, df_scada=df_scada, force_recalc=True)
-            st.success("✅ 2D Sapma Matrisi SCADA verileriyle başarıyla güncellendi!")
-    with col_info:
-        st.info("⚡ **Otomatik Öğrenme Aktif:** Yeni SCADA verisi sisteme yüklendiğinde matris arka planda otomatik güncellenir. Bu buton dilediğiniz an manuel yeniden hesaplama yapmak için kullanılabilir.")
-            
-    matrix = get_or_create_bias_matrix(plant_id)
-    
-    sector_labels = [
-        "K (N)", "K-KD (NNE)", "KD (NE - Poyraz)", "D-KD (ENE)",
-        "D (E)", "G-GD (ESE)", "GD (SE)", "G-GD (SSE)",
-        "G (S)", "G-GB (SSW)", "GB (SW - Lodos)", "B-GB (WSW)",
-        "B (W)", "B-KB (WNW)", "KB (NW - Karayel)", "K-KB (NNW)"
-    ]
-    speed_labels = [f"{b} m/s" for b in range(25)]
-    
-    pct_matrix = (matrix - 1.0) * 100.0
-    
-    fig_heat = go.Figure(data=go.Heatmap(
-        z=pct_matrix,
-        x=speed_labels,
-        y=sector_labels,
-        colorscale="RdBu_r",
-        zmid=0.0,
-        text=[[f"%{pct_matrix[r][c]:+.1f}" for c in range(25)] for r in range(16)],
-        texttemplate="%{text}",
-        textfont={"size": 10},
-        colorbar=dict(title="Düzeltme (%)")
-    ))
-    fig_heat.update_layout(
-        title="2D İstatistiksel Rüzgar Sapma Katsayıları (% Düzeltme)",
-        xaxis_title="Açık Hava Tahmini Rüzgar Hızı Bini (m/s)",
-        yaxis_title="Rüzgar Yön Sektörü",
-        height=550,
-        template="plotly_dark",
-        margin=dict(l=50, r=50, t=50, b=50)
-    )
-    st.plotly_chart(fig_heat, width="stretch")
 
     # Bellek optimizasyonu: geçici çerçeveleri serbest bırak ve OS RAM'ini geri ver
     import gc

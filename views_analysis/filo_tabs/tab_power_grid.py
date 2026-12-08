@@ -116,7 +116,6 @@ def render_power_grid(
             df_t = _turb_groups.get(t_name)
             t_model = _mapping.get(t_name, "PC")
             dev_val = turb_dev_map.get(t_name, 0.0)
-            knee_val = turb_knee_dev_map.get(t_name, 0.0)
             net_val = (turb_net_map or {}).get(t_name, None)
 
             # Net Sapma (Fiili - Teorik): + kazanç, - kayıp
@@ -178,7 +177,12 @@ def render_power_grid(
                         hovertemplate="%{x:.1f} m/s: <b>%{y:.0f} kW</b>"
                     ))
                 y_title = "Güç (kW)"
-                y_range = [0, 3200]
+                _emp_max = float(pd.to_numeric(emp_curve[p_col], errors='coerce').max()) if not emp_curve.empty else 0.0
+                _theo_max = float(pd.to_numeric(d_pc[d_pc.columns[1]], errors='coerce').max()) if has_theo else 0.0
+                _rated_g = float(((plant_meta or {}).get(t_name, {}) or {}).get('capacity_kw') or 0.0)
+                _peak_kw = max(_emp_max if np.isfinite(_emp_max) else 0.0, _theo_max if np.isfinite(_theo_max) else 0.0, _rated_g, 1000.0)
+                _y_top = float(np.ceil((_peak_kw * 1.12) / 200.0) * 200.0)
+                y_range = [0, _y_top]
             else:
                 # Cp (Güç Katsayısı) Hesabı - Model Bazlı Rotor Çapı & Süpürme Alanı
                 t_meta = plant_meta.get(t_name, {})
@@ -200,9 +204,12 @@ def render_power_grid(
                 area_m2 = np.pi * ((rotor_d / 2.0) ** 2)
                 
                 h_alt = float(t_meta.get('total_hub_altitude_m', 550.0))
-                if temp_col and temp_col[0] in df_t.columns:
-                    rho_calc = calculate_air_density(df_t[temp_col[0]].mean(), hub_altitude_m=h_alt)
+                if df_t is not None and not df_t.empty and temp_col and temp_col[0] in df_t.columns:
+                    _t_mean_cp = pd.to_numeric(df_t[temp_col[0]], errors='coerce').mean()
+                    rho_calc = float(calculate_air_density(_t_mean_cp, hub_altitude_m=h_alt)) if pd.notna(_t_mean_cp) else float(calculate_air_density(15.0, hub_altitude_m=h_alt))
                 else:
+                    rho_calc = float(calculate_air_density(15.0, hub_altitude_m=h_alt))
+                if not np.isfinite(rho_calc) or rho_calc <= 0:
                     rho_calc = 1.225
                 
                 # Cp = P_watt / (0.5 * rho * A * v^3)
@@ -269,7 +276,7 @@ def render_power_grid(
                 showlegend=True,
                 legend=dict(orientation="h", yanchor="bottom", y=1.02, xanchor="right", x=1.0, font=dict(size=9.5)),
                 xaxis=dict(showgrid=True, autorange=True, title="Rüzgar (m/s)"),
-                yaxis=dict(showgrid=True, title=y_title, autorange=True),
+                yaxis=dict(showgrid=True, title=y_title, range=y_range),
                 hovermode="x unified"
             )
             

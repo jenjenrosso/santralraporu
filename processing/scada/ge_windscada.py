@@ -59,10 +59,14 @@ def is_ge_windscada_excel(file_source: Any) -> bool:
         return False
 
 
-def _find_col(cols: List[str], keywords: Tuple[str, ...]) -> Optional[str]:
+def _find_col(
+    cols: List[str],
+    keywords: Tuple[str, ...],
+    exclude: Tuple[str, ...] = (),
+) -> Optional[str]:
     for c in cols:
         cl = str(c).lower()
-        if all(k in cl for k in keywords):
+        if all(k in cl for k in keywords) and not any(ex in cl for ex in exclude):
             return c
     return None
 
@@ -106,10 +110,20 @@ def parse_ge_windscada_excel(file_source: Any) -> Tuple[pd.DataFrame, List[str]]
 
     warnings_list: List[str] = []
 
-    p_col = _find_col(cols, ("power(kw)",)) or _find_col(cols, ("power",))
+    p_col = _find_col(cols, ("power(kw)",), exclude=("limit", "setpoint", "reactive")) or _find_col(
+        cols, ("power",), exclude=("limit", "setpoint", "reactive")
+    )
     sp_col = _find_col(cols, ("setpoint",))
-    w_col = _find_col(cols, ("wind speed",))
-    t_col = _find_col(cols, ("temperature",))
+    w_col = _find_col(cols, ("wind speed",), exclude=("std", "dir", "min", "max"))
+    dir_col = _find_col(cols, ("nacelle", "position"), exclude=("relative", "std")) or _find_col(
+        cols, ("wind dir",), exclude=("relative", "std")
+    )
+    pitch_col = _find_col(cols, ("pitch",), exclude=("std", "ref", "setpoint"))
+    t_col = (
+        _find_col(cols, ("temp.", "ambient"), exclude=("phase", "bearing", "gear", "gen"))
+        or _find_col(cols, ("ambient", "temp"), exclude=("phase", "bearing", "gear", "gen"))
+        or _find_col(cols, ("temperature",), exclude=("phase", "bearing", "gear", "gen", "oil", "nacelle"))
+    )
     int_lim_col = _find_col(cols, ("internal", "limit"))
     ext_lim_col = _find_col(cols, ("external", "limit"))
     ok_col = _find_col(cols, ("lifetime", "ok"))
@@ -131,6 +145,12 @@ def parse_ge_windscada_excel(file_source: Any) -> Tuple[pd.DataFrame, List[str]]
     if w_col:
         df_out["Wind Speed"] = pd.to_numeric(df_raw[w_col], errors="coerce")
 
+    if dir_col:
+        df_out["WindDir_deg"] = pd.to_numeric(df_raw[dir_col], errors="coerce")
+
+    if pitch_col:
+        df_out["Blades PitchAngle Avg."] = pd.to_numeric(df_raw[pitch_col], errors="coerce")
+
     # Sıcaklık Koruması: Sabit 0 geliyorsa sensör yok kabul edilir, 0°C ile sahte yoğunluk hesaplanmaz
     if t_col:
         t_vals = pd.to_numeric(df_raw[t_col], errors="coerce")
@@ -143,7 +163,10 @@ def parse_ge_windscada_excel(file_source: Any) -> Tuple[pd.DataFrame, List[str]]
         else:
             df_out["Ambient Temp"] = t_vals
 
-    # Güç limitleri
+    # Güç limitleri:
+    # - External Power Limit: Dış kaynaklı YAT / Curtailment setleri
+    # - Internal Power Limit: Türbinin kendi dahili kısması (Internal Derate)
+    # - Active Power Limit: Etkin tavan = min(External, Internal) (Is_Pure_Normal ve genel tüketiciler için)
     if int_lim_col or ext_lim_col:
         lim_cols = []
         if int_lim_col:

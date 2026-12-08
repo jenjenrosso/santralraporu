@@ -78,6 +78,7 @@ STANDARD_ROLES = [
     'Santraller İş Zekası ve Bölge Müdürü',
     'Santraller Elektrik Altyapı ve Bölge Müdürü',
     'Santral Yöneticisi',
+    'Baş Mühendis - Elektromekanik Mühendislik',
     'Mühendis',
     'Şef Teknisyen',
     'Saha Teknisyeni',
@@ -86,6 +87,12 @@ STANDARD_ROLES = [
 ]
 
 MASTER_ASSET_EDIT_PERMISSION = '✏️ Varlık & Ana Veri Düzenleme Yetkisi'
+
+# Tüm hesaplarda İşletme & Operasyon modülü altında görünür olması gereken zorunlu temel listeler
+UNIVERSAL_OPERATIONS_PAGES = (
+    '🛑 Majör Duruş Listesi',
+    '⚡ Şalt Arıza Bakım ve Duruş Listesi',
+)
 
 def _inventory_view_pages():
     return [p for p in ALL_MODULES['inventory']['pages'] if p != MASTER_ASSET_EDIT_PERMISSION]
@@ -140,6 +147,18 @@ def get_default_permissions():
         'modules': ['turbine', 'analysis', 'operations', 'inventory', 'forecast'],
         'pages': {k: v[:] for k, v in eng_pages.items()}
     }
+
+    chief_eng_pages = {
+        'turbine': ['Veri Yükleme', '📈 Performans & Üretim Özeti', '🚨 Anomali & Arıza Teşhisi', '🛠️ Aksiyon Takibi', 'Arıza ve Duruş Analizi', 'Otomatik Raporlama'],
+        'operations': [p for p in ALL_MODULES['operations']['pages'] if 'Denetim' not in p],
+        'analysis': ALL_MODULES['analysis']['pages'][:],
+        'inventory': _inventory_view_pages(),
+        'forecast': ALL_MODULES['forecast']['pages'][:]
+    }
+    defaults['Baş Mühendis - Elektromekanik Mühendislik'] = {
+        'modules': ['turbine', 'analysis', 'operations', 'inventory', 'forecast'],
+        'pages': {k: v[:] for k, v in chief_eng_pages.items()}
+    }
     
     sef_pages = {
         'turbine': ['Veri Yükleme', '🚨 Anomali & Arıza Teşhisi', '🛠️ Aksiyon Takibi', 'Arıza ve Duruş Analizi'],
@@ -155,7 +174,12 @@ def get_default_permissions():
     
     tech_pages = {
         'turbine': ['Veri Yükleme'],
-        'operations': ['📝 İşlem Kaydı [Test Aşamasında]', '⏱️ Periyodik Muayene & Termin Takibi [Test Aşamasında]'],
+        'operations': [
+            '📝 İşlem Kaydı [Test Aşamasında]',
+            '🛑 Majör Duruş Listesi',
+            '⚡ Şalt Arıza Bakım ve Duruş Listesi',
+            '⏱️ Periyodik Muayene & Termin Takibi [Test Aşamasında]',
+        ],
         'analysis': [],
         'inventory': _inventory_view_pages(),
         'forecast': []
@@ -168,7 +192,12 @@ def get_default_permissions():
         
     op_pages = {
         'turbine': ['Veri Yükleme', 'Arıza ve Duruş Analizi'],
-        'operations': ['📝 İşlem Kaydı [Test Aşamasında]', '🔬 DGA Yağ Analizi [Demo]'],
+        'operations': [
+            '📝 İşlem Kaydı [Test Aşamasında]',
+            '🛑 Majör Duruş Listesi',
+            '⚡ Şalt Arıza Bakım ve Duruş Listesi',
+            '🔬 DGA Yağ Analizi [Demo]',
+        ],
         'analysis': [],
         'inventory': _inventory_view_pages(),
         'forecast': ['Tüm Hava ve Üretim Tahmin Analizleri']
@@ -199,6 +228,34 @@ def _normalize_legacy_inventory_pages(data: dict) -> dict:
     return data
 
 
+def _ensure_universal_operations_pages(data: dict) -> dict:
+    """İşletme & Operasyon modülüne erişimi olan her rol/kullanıcıda temel duruş listelerinin görünürlüğünü garanti eder."""
+    def _patch_cfg(cfg: dict) -> None:
+        if not isinstance(cfg, dict):
+            return
+        mods = cfg.get('modules')
+        if not isinstance(mods, list) or 'operations' not in mods:
+            return
+        pages_map = cfg.setdefault('pages', {})
+        op_pages = pages_map.setdefault('operations', [])
+        if not isinstance(op_pages, list):
+            op_pages = list(op_pages) if op_pages else []
+            pages_map['operations'] = op_pages
+        for req_page in UNIVERSAL_OPERATIONS_PAGES:
+            if req_page not in op_pages:
+                op_pages.append(req_page)
+
+    for key, val in list(data.items()):
+        if key == 'Sistem Yöneticisi' or not isinstance(val, dict):
+            continue
+        if key == '_user_overrides':
+            for _u, ucfg in val.items():
+                _patch_cfg(ucfg)
+        else:
+            _patch_cfg(val)
+    return data
+
+
 def load_role_permissions():
     if os.path.exists(ROLE_PERMISSIONS_FILE):
         try:
@@ -206,6 +263,7 @@ def load_role_permissions():
                 data = json.load(f)
                 if isinstance(data, dict) and data:
                     data = _normalize_legacy_inventory_pages(data)
+                    data = _ensure_universal_operations_pages(data)
                     data['Sistem Yöneticisi'] = {
                         'modules': list(ALL_MODULES.keys()),
                         'pages': {mod: ALL_MODULES[mod]['pages'][:] for mod in ALL_MODULES.keys()}
@@ -282,7 +340,33 @@ def can_access_module(role, module_id, username=None):
     allowed_modules = role_perm.get('modules', [])
     return module_id in allowed_modules
 
+# Yalnızca mskaraoglu kullanıcısına özel sayfalar ve bileşenler
+OWNER_USERNAME = "mskaraoglu"
+OWNER_ONLY_PAGES = (
+    "🌐 NVIDIA FourCastNet (AI Global Tahmin)",
+    "🗺️ ERA5 İklim & Rüzgar Sapma Haritası",
+)
+
+
+def is_owner_user(username=None) -> bool:
+    """Yalnızca `mskaraoglu` oturumu için True döner (diğer roller ve adminler dahil gizler)."""
+    if username is None:
+        try:
+            import streamlit as _st
+
+            user_obj = _st.session_state.get("user")
+            username = _st.session_state.get("username") or (
+                user_obj.get("username") if isinstance(user_obj, dict) else ""
+            )
+        except Exception:
+            username = ""
+    return str(username or "").strip().lower() == OWNER_USERNAME
+
+
 def can_access_page(role, module_id, page_name, username=None):
+    uname_norm = str(username or "").strip().lower()
+    if any(p == page_name or p in page_name or page_name in p for p in OWNER_ONLY_PAGES):
+        return uname_norm == OWNER_USERNAME
     if role == 'Sistem Yöneticisi':
         return True
     if not can_access_module(role, module_id, username=username):

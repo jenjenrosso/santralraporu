@@ -112,3 +112,34 @@ def clamp_date_range(
     if session is not None and widget_key and widget_key in session:
         session[widget_key] = _norm(session[widget_key])
     return clamped
+
+
+def resolve_plant_switch_range(
+    session: Dict[str, Any],
+    presets_by_mode: Dict[str, Tuple[Any, Any]],
+    min_date: Any,
+    max_date: Any,
+    default_mode: str = "30d",
+) -> Tuple[Any, Any]:
+    """Saha değişiminde seçili aktif filtre modunu ('all', '30d', '7d', '24h', 'custom')
+    koruyarak yeni sahanın tarih sınırlarına göre aralığı günceller."""
+    mode = session.get("active_filter_mode")
+    if mode in presets_by_mode:
+        s, e = presets_by_mode[mode]
+        return set_global_range(session, s, e, mode)
+    if mode == "custom":
+        cur = session.get("global_date_picker") or session.get("_prev_date_picker_for_switch")
+        if isinstance(cur, (tuple, list)) and len(cur) >= 2 and cur[0] is not None and cur[1] is not None:
+            if not (cur[1] < min_date or cur[0] > max_date):
+                s, e = clamp_date_range(cur, min_date, max_date)
+                session.pop("_prev_date_picker_for_switch", None)
+                return set_global_range(session, s, e, "custom")
+    session.pop("_prev_date_picker_for_switch", None)
+    fallback = presets_by_mode.get(default_mode, (min_date, max_date))
+    return set_global_range(
+        session,
+        fallback[0],
+        fallback[1],
+        default_mode if default_mode in presets_by_mode else "all",
+    )
+

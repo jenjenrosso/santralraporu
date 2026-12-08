@@ -8,13 +8,25 @@ SILME NOTU: kaldirma = 1_Performans dalini eski bilgi mesajina dondurmek.
 Filo kaynagina dokunulmaz.
 """
 import streamlit as st
+from utils.role_manager import is_owner_user
+
+PC_UNIFIED_FLEET_ALERT_OPT = "🚨 Toplu Bozulma & OEM Müdahale Tespiti"
 
 PC_UNIFIED_OPTS = [
     "🗂️ Filo Güç Eğrisi & Verim Izgarası",
     "📈 Tekil Power Curve Analizi",
     "🔄 Müdahale Öncesi / Sonrası Karşılaştırması",
     "📅 Çoklu Dönem Power Curve Karşılaştırması",
+    "📉 Bozulma & İyileşme Tarihi Tespiti",
 ]
+
+
+def _get_visible_pc_opts() -> list:
+    """mskaraoglu oturumunda toplu bozulma / OEM müdahale sayfasını açılır listeye ekler."""
+    opts = list(PC_UNIFIED_OPTS)
+    if is_owner_user():
+        opts.append(PC_UNIFIED_FLEET_ALERT_OPT)
+    return opts
 
 
 def _sorted_turbines(turb_list, sort_mode_str, turb_dev_map):
@@ -26,24 +38,25 @@ def _sorted_turbines(turb_list, sort_mode_str, turb_dev_map):
 
 
 def render(**ctx):
+    visible_opts = _get_visible_pc_opts()
     _pending_view = st.session_state.pop("_pending_unified_pc_view_sel", None)
-    if _pending_view in PC_UNIFIED_OPTS:
+    if _pending_view in visible_opts:
         st.session_state["_saved_unified_pc_view"] = _pending_view
         st.session_state["unified_pc_view_sel"] = _pending_view
     _saved_view = st.session_state.get("_saved_unified_pc_view")
-    if _saved_view not in PC_UNIFIED_OPTS:
+    if _saved_view not in visible_opts:
         _w_val = st.session_state.get("unified_pc_view_sel")
-        _saved_view = _w_val if _w_val in PC_UNIFIED_OPTS else PC_UNIFIED_OPTS[0]
+        _saved_view = _w_val if _w_val in visible_opts else visible_opts[0]
         st.session_state["_saved_unified_pc_view"] = _saved_view
     if st.session_state.get("unified_pc_view_sel") != _saved_view:
         st.session_state["unified_pc_view_sel"] = _saved_view
 
     def _on_unified_pc_change():
         _v = st.session_state.get("unified_pc_view_sel")
-        if _v in PC_UNIFIED_OPTS:
+        if _v in visible_opts:
             st.session_state["_saved_unified_pc_view"] = _v
 
-    _sel_idx = PC_UNIFIED_OPTS.index(_saved_view)
+    _sel_idx = visible_opts.index(_saved_view)
     st.markdown("""
     <style>
     div.st-key-unified_pc_view_sel label p {
@@ -66,7 +79,7 @@ def render(**ctx):
     with c_sel:
         sel = st.selectbox(
             "🔎 Güç Eğrisi Analizi Seçimi:",
-            PC_UNIFIED_OPTS,
+            visible_opts,
             index=_sel_idx,
             key="unified_pc_view_sel",
             on_change=_on_unified_pc_change,
@@ -116,3 +129,11 @@ def render(**ctx):
     elif sel == PC_UNIFIED_OPTS[3]:
         from views.components.tab_period_compare_pc import render as render_period_cmp
         render_period_cmp(**ctx)
+    elif sel == PC_UNIFIED_OPTS[4]:
+        from views.components.tab_changepoint_pc import render_changepoint_pc_tab
+        _plant_id_cp = ctx.get("active_plant") or st.session_state.get("selected_plant", "")
+        render_changepoint_pc_tab(plant_id=_plant_id_cp, turbines=ctx["turbines"])
+    elif sel == PC_UNIFIED_FLEET_ALERT_OPT and is_owner_user():
+        from views.components.tab_fleet_changepoint_alerts import render_fleet_changepoint_alerts_tab
+        _plant_id_fa = ctx.get("active_plant") or st.session_state.get("selected_plant", "")
+        render_fleet_changepoint_alerts_tab(plant_id=_plant_id_fa, turbines=ctx["turbines"])

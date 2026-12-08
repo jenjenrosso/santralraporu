@@ -139,3 +139,40 @@ def test_ingest_gecerli_turbinlerde_erken_durdurmaz(monkeypatch):
         "2 - Bandirma WPP",
         expected_turbines=["WTG01", "WTG02"],
     )
+
+
+def test_wide_object_sentinel_ve_virgullu_hucreler_pivot_cokertmez():
+    """Object tipindeki '-', 'N/A', '#N/A' ve ondalık virgüllü hücreler mean pivot'unu çökertmemeli."""
+    df = pd.DataFrame({
+        "PCTimeStamp": ["2026-10-01 00:00", "2026-10-01 00:10", "2026-10-01 00:20"],
+        "WTG01_Active Power": ["1.234,5", "-", "1500.0"],
+        "WTG01_Wind Speed": ["7,5", "N/A", "8.2"],
+        "WTG02_Active Power": ["No Data", "950,25", "#VALUE!"],
+        "WTG02_Wind Speed": [6.5, "7,1", "6.8"],
+    })
+    out = process_scada_data(df)
+    assert set(out["Turbine"]) == {"WTG01", "WTG02"}
+    w1_t0 = out[(out["Turbine"] == "WTG01") & (out["PCTimeStamp"] == pd.Timestamp("2026-10-01 00:00"))]
+    assert pytest.approx(float(w1_t0["Active Power"].iloc[0]), rel=1e-4) == 1234.5
+    assert pytest.approx(float(w1_t0["Wind Speed"].iloc[0]), rel=1e-4) == 7.5
+    w2_t1 = out[(out["Turbine"] == "WTG02") & (out["PCTimeStamp"] == pd.Timestamp("2026-10-01 00:10"))]
+    assert pytest.approx(float(w2_t1["Active Power"].iloc[0]), rel=1e-4) == 950.25
+    assert pytest.approx(float(w2_t1["Wind Speed"].iloc[0]), rel=1e-4) == 7.1
+
+
+def test_wide_metin_status_kolonu_sayisal_pivotu_bozmaz():
+    """Tamamen metin olan durum kolonları sayısal kolonları object'e düşürmemeli."""
+    df = pd.DataFrame({
+        "PCTimeStamp": ["2026-10-01 00:00", "2026-10-01 00:10"],
+        "WTG01_Active Power": [1000.0, 1100.0],
+        "WTG01_Status": ["RUN", "STOP"],
+        "WTG02_Active Power": [900.0, 950.0],
+        "WTG02_Status": ["RUN", "RUN"],
+    })
+    out = process_scada_data(df)
+    assert set(out["Turbine"]) == {"WTG01", "WTG02"}
+    assert "Active Power" in out.columns
+    assert "Status" in out.columns
+    assert pd.api.types.is_numeric_dtype(out["Active Power"])
+    w1_s = out.loc[out["Turbine"] == "WTG01"].sort_values("PCTimeStamp")["Status"].tolist()
+    assert w1_s == ["RUN", "STOP"]

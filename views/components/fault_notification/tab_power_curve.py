@@ -622,69 +622,59 @@ def render_tab_power_curve(
             st.components.v1.html(html_email_preview, height=530, scrolling=True)
 
         st.markdown("<br>", unsafe_allow_html=True)
-        btn_col1, btn_col2 = st.columns([1, 1])
-        
-        with btn_col1:
-            send_btn = st.button("🚀 Outlook Üzerinden Doğrudan Gönder", type="primary", width="stretch", key="pc_send_btn")
-        with btn_col2:
-            open_outlook_btn = st.button("📩 Outlook Penceresinde Aç & İncele", width="stretch", key="pc_open_btn")
-            
-        if send_btn or open_outlook_btn:
-            if not recipient_email_list:
-                st.error("Lütfen en az bir alıcı (Kime) e-posta adresi seçiniz!")
-            else:
-                is_auto = bool(send_btn)
-                action_text = "E-posta Outlook üzerinden gönderiliyor..." if is_auto else "E-posta Outlook uygulamasında açılıyor..."
-                with st.spinner(action_text):
-                    pc_turbine_details = []
-                    if not df_anomalies.empty:
-                        for r_a in df_anomalies.itertuples():
-                            r_d = r_a._asdict()
-                            pc_turbine_details.append({
-                                "turbine": str(r_d['Turbine']),
-                                "impact_mwh": float(r_d.get('Underperf_Loss_MWh', 0.0)),
-                                "deviation_pct": float(r_d.get('Deviation_Pct', 0.0)),
-                                "action": str(r_d.get('Action_Note', ''))
-                            })
-                    
-                    if not df_sub_threshold.empty and active_plot_subtab == plot_subtab_options[1]:
-                        for r_s in df_sub_threshold.head(5).itertuples():
-                            r_sd = r_s._asdict()
-                            if not any(x['turbine'] == str(r_sd['Turbine']) for x in pc_turbine_details):
-                                pc_turbine_details.append({
-                                    "turbine": str(r_sd['Turbine']),
-                                    "impact_mwh": float(r_sd.get('Underperf_Loss_MWh', 0.0)),
-                                    "deviation_pct": float(r_sd.get('Deviation_Pct', 0.0)),
-                                    "action": "Eşik Altı Güç Kaybı / Yakın Takip"
-                                })
+        send_btn = st.button("📌 Açık Aksiyon Kaydı Oluştur", type="primary", width="stretch", key="pc_send_btn")
 
-                    all_reported_turbines = (
-                        (df_anomalies['Turbine'].tolist() if not df_anomalies.empty else []) + 
-                        (df_sub_threshold['Turbine'].head(5).tolist() if not df_sub_threshold.empty and active_plot_subtab == plot_subtab_options[1] else [])
-                    )
-                    success, msg = dispatch_outlook_mail(
-                        recipient_email_list,
-                        cc_email_list,
-                        email_subject,
-                        html_email_outlook,
-                        img_attachment_path=chart_img_path,
-                        auto_send=is_auto,
-                        action_metadata={
-                            "plant": active_plant,
-                            "turbines": all_reported_turbines if all_reported_turbines else ["Tüm Saha"],
-                            "anomaly_type": "Power Curve / Üretim Sapması",
-                            "impact_mwh": float(total_underperf_loss + (tot_sub_loss if active_plot_subtab == plot_subtab_options[1] else 0.0)),
-                            "deviation_desc": f"%{threshold_pct:.0f}+ Güç Sapması ({anomaly_turb_count} kritik, {sub_turb_count} izleme türbini - {date_str_pc})",
-                            "analysis_period": date_str_pc,
-                            "notes": additional_notes,
-                            "split_by_turbine": True,
-                            "per_turbine_details": pc_turbine_details
-                        }
-                    )
-                    if success:
-                        st.markdown(f"<div style='background:#f0fdf4; border:1px solid #bbf7d0; border-radius:8px; padding:15px; margin:15px 0; font-size:13.5px; color:#166534;'>{msg}</div>", unsafe_allow_html=True)
-                        st.balloons()
-                    else:
-                        st.error(f"❌ {msg}")
+        if send_btn:
+            with st.spinner("Açık aksiyon kaydı oluşturuluyor..."):
+                pc_turbine_details = []
+                if not df_anomalies.empty:
+                    for r_a in df_anomalies.itertuples():
+                        r_d = r_a._asdict()
+                        pc_turbine_details.append({
+                            "turbine": str(r_d['Turbine']),
+                            "impact_mwh": float(r_d.get('Underperf_Loss_MWh', 0.0)),
+                            "deviation_pct": float(r_d.get('Deviation_Pct', 0.0)),
+                            "action": str(r_d.get('Action_Note', ''))
+                        })
+
+                if not df_sub_threshold.empty and active_plot_subtab == plot_subtab_options[1]:
+                    for r_s in df_sub_threshold.head(5).itertuples():
+                        r_sd = r_s._asdict()
+                        if not any(x['turbine'] == str(r_sd['Turbine']) for x in pc_turbine_details):
+                            pc_turbine_details.append({
+                                "turbine": str(r_sd['Turbine']),
+                                "impact_mwh": float(r_sd.get('Underperf_Loss_MWh', 0.0)),
+                                "deviation_pct": float(r_sd.get('Deviation_Pct', 0.0)),
+                                "action": "Eşik Altı Güç Kaybı / Yakın Takip"
+                            })
+
+                all_reported_turbines = (
+                    (df_anomalies['Turbine'].tolist() if not df_anomalies.empty else []) +
+                    (df_sub_threshold['Turbine'].head(5).tolist() if not df_sub_threshold.empty and active_plot_subtab == plot_subtab_options[1] else [])
+                )
+                success, msg = dispatch_outlook_mail(
+                    recipient_email_list,
+                    cc_email_list,
+                    email_subject,
+                    html_email_outlook,
+                    img_attachment_path=chart_img_path,
+                    auto_send=True,
+                    action_metadata={
+                        "plant": active_plant,
+                        "turbines": all_reported_turbines if all_reported_turbines else ["Tüm Saha"],
+                        "anomaly_type": "Power Curve / Üretim Sapması",
+                        "impact_mwh": float(total_underperf_loss + (tot_sub_loss if active_plot_subtab == plot_subtab_options[1] else 0.0)),
+                        "deviation_desc": f"%{threshold_pct:.0f}+ Güç Sapması ({anomaly_turb_count} kritik, {sub_turb_count} izleme türbini - {date_str_pc})",
+                        "analysis_period": date_str_pc,
+                        "notes": additional_notes,
+                        "split_by_turbine": True,
+                        "per_turbine_details": pc_turbine_details
+                    }
+                )
+                if success:
+                    st.markdown(f"<div style='background:#f0fdf4; border:1px solid #bbf7d0; border-radius:8px; padding:15px; margin:15px 0; font-size:13.5px; color:#166534;'>{msg}</div>", unsafe_allow_html=True)
+                    st.balloons()
+                else:
+                    st.error(f"❌ {msg}")
 
 

@@ -237,7 +237,8 @@ def evaluate_kpi_sanity(k: Dict[str, Any]) -> List[Dict[str, str]]:
         })
 
     # 4) Enerji bilançosu: Possible = Üretim + Kayıp - Overperf + İç Tüketim
-    if theo > 0:
+    # (SCADA verisi olmayan event_open_meteo fallback dönemlerinde atlanır.)
+    if theo > 1.0 and k.get("loss_source") != "event_open_meteo":
         expected = prod + loss - over + cons
         gap = theo - expected
         tol = max(0.02 * theo, 5.0)
@@ -270,19 +271,94 @@ def resolve_calculated_event_loss_col(df_event: Optional[pd.DataFrame], use_dens
     )
 
 
+def strip_boundary_tail_days(
+    df_daily: Optional[pd.DataFrame],
+    max_tail_slices: int = 6,
+) -> tuple[pd.DataFrame, List[Dict[str, Any]]]:
+    """Çok günlük günlük özet çerçevesinin ilk/son ucundaki izole sınır sızıntısı günlerini ayıklar.
+
+    Kural (sıfır gerçek veri kaybı):
+    - Veri seti en az 2 farklı takvim günü içermiyorsa dokunmaz (tek gün / 'Son 24 Saat' korunur).
+    - Yalnızca en baştaki veya en sondaki takvim gününe bakar.
+    - Bu uç gün kendi takvim ayında (`YYYY-MM`) tek başına duruyorsa VE `Scada_Count`
+      kolonunda türbin başına en fazla `max_tail_slices` dilim (varsayılan 6 = ≤ 1 saat,
+      örn. `00:00` tek dilim veya `23:00–23:50` 1 saat) varsa sınır sızıntısı olarak ayıklar.
+    - Tam gün (örn. 144/144 dilim) veya > 1 saatlik gerçek veri asla elenmez.
+    """
+    if df_daily is None or df_daily.empty or "Date" not in df_daily.columns or "Scada_Count" not in df_daily.columns:
+        return df_daily, []
+
+    dt_ser = pd.to_datetime(df_daily["Date"], errors="coerce")
+    valid_dates = sorted(dt_ser.dropna().dt.date.unique().tolist())
+    if len(valid_dates) < 2:
+        return df_daily, []
+
+    sc_num = pd.to_numeric(df_daily["Scada_Count"], errors="coerce").fillna(0.0)
+    date_col = dt_ser.dt.date
+    ym_col = dt_ser.dt.strftime("%Y-%m")
+
+    # Her aydaki benzersiz gün sayısı
+    month_day_counts = (
+        pd.DataFrame({"d": date_col, "ym": ym_col})
+        .dropna()
+        .drop_duplicates()
+        .groupby("ym")["d"]
+        .nunique()
+        .to_dict()
+    )
+
+    drop_dates = set()
+    dropped_info: List[Dict[str, Any]] = []
+
+    for edge, b_date in (("start", valid_dates[0]), ("end", valid_dates[-1])):
+        if b_date in drop_dates:
+            continue
+        # En az 1 geçerli gün kalmasını garanti et
+        if len(valid_dates) - len(drop_dates) <= 1:
+            break
+        b_ym = f"{b_date.year:04d}-{b_date.month:02d}"
+        if month_day_counts.get(b_ym, 0) != 1:
+            continue
+        mask_b = (date_col == b_date)
+        max_sc = float(sc_num[mask_b].max()) if mask_b.any() else 0.0
+        other_sc = sc_num[~mask_b]
+        med_other_sc = float(other_sc.median()) if not other_sc.empty else 0.0
+        # Scada_Count > 0 ve diğer günlerin gerçek veri taşıması (medyan >= 24 dilim = >= 4 sa):
+        # hem Event-only (SCADA=0) hem de küçük sentetik test çerçevelerini korur.
+        if 0 < max_sc <= float(max_tail_slices) and med_other_sc >= 24.0:
+            drop_dates.add(b_date)
+            dropped_info.append({
+                "edge": edge,
+                "date": b_date.isoformat(),
+                "month": b_ym,
+                "max_slices": int(round(max_sc)),
+                "rows": int(mask_b.sum()),
+            })
+
+    if not drop_dates:
+        return df_daily, []
+
+    cleaned = df_daily.loc[~date_col.isin(drop_dates)].copy()
+    if cleaned.empty:
+        return df_daily, []
+    return cleaned, dropped_info
+
+
 def compute_hybrid_turbine_availability(df_daily_sub, df_scada, period_hours_single, run_col=None, plant_name=None):
     """
     Her türbin için gerçek çalışma sayacı (`Has_Run_Counter`) olup olmadığına göre
     hibrit emre amadelik (Availability %) hesaplar.
-    - Sayaçlı türbinler (örn. Vestas): `Run_Hours / period_hours_single * 100`
-    - Sayaçsız türbinler (örn. Gamesa, Siemens, Nordex): `(1 - Down_Hours / period_hours_single) * 100`
+    - Sayaçlı türbinler (örn. Vestas): `Run_Hours / period_hours_t * 100`
+    - Sayaçsız türbinler (örn. Gamesa, Siemens, Nordex): `(1 - Down_Hours / period_hours_t) * 100`
     Karma OEM'li sahalarda (örn. Kıyıköy: Gamesa + Vestas) tek türbin sayaç kuralını
     tüm sahaya yayarak Gamesa rüzgarsız saatlerini duruş sayma hatasını önler.
     """
     if df_daily_sub is None or df_daily_sub.empty or 'Turbine' not in df_daily_sub.columns:
-        return pd.DataFrame(columns=['Turbine', 'Effective_Avail_Hours', 'Availability_Pct', 'Uses_Counter']), 'event_log'
+        return pd.DataFrame(columns=['Turbine', 'Effective_Avail_Hours', 'Availability_Pct', 'Uses_Counter', 'Period_Hours']), 'event_log'
 
     agg_spec = {'Down_Hours': ('Down_Hours', 'sum')}
+    if 'Date' in df_daily_sub.columns:
+        agg_spec['_Turb_Days'] = ('Date', lambda s: int(pd.to_datetime(s, errors='coerce').dt.date.nunique()))
     if 'Run_Hours' in df_daily_sub.columns:
         agg_spec['Run_Hours'] = ('Run_Hours', 'sum')
     if 'External_Grid_Hours' in df_daily_sub.columns:
@@ -291,6 +367,12 @@ def compute_hybrid_turbine_availability(df_daily_sub, df_scada, period_hours_sin
         agg_spec['Has_Run_Counter'] = ('Has_Run_Counter', 'any')
     if 'Fault_Count' in df_daily_sub.columns:
         agg_spec['Fault_Count'] = ('Fault_Count', 'sum')
+    if 'Prod_Clip_MWh' in df_daily_sub.columns:
+        agg_spec['Prod_Clip_MWh'] = ('Prod_Clip_MWh', 'sum')
+    if 'Theo_MWh_IEC' in df_daily_sub.columns:
+        agg_spec['Theo_MWh_IEC'] = ('Theo_MWh_IEC', 'sum')
+    elif 'Theo_MWh' in df_daily_sub.columns:
+        agg_spec['Theo_MWh'] = ('Theo_MWh', 'sum')
 
     t_df = df_daily_sub.groupby('Turbine', as_index=False).agg(**agg_spec)
     if 'Run_Hours' not in t_df.columns:
@@ -321,10 +403,21 @@ def compute_hybrid_turbine_availability(df_daily_sub, df_scada, period_hours_sin
     has_scada_run_col = bool(
         run_col and df_scada is not None and not df_scada.empty and run_col in df_scada.columns
     )
+    p_hrs_fallback = max(1e-6, float(period_hours_single)) if period_hours_single and period_hours_single > 0 else 0.0
+    # Türbin bazında eşit olmayan veri kapsama koruması (örn. sonradan devreye alınan türbin):
+    # Tüm türbinler aynı kapsanan gün sayısındaysa period_hours_single aynen korunur.
+    if '_Turb_Days' in t_df.columns and p_hrs_fallback > 0 and t_df['_Turb_Days'].nunique() > 1:
+        t_period_arr = np.maximum(24.0, pd.to_numeric(t_df['_Turb_Days'], errors='coerce').fillna(1.0).to_numpy(dtype=float) * 24.0)
+    else:
+        t_period_arr = np.full(len(t_df), p_hrs_fallback, dtype=float)
+    t_df['Period_Hours'] = t_period_arr
+
+    _theo_agg_col = 'Theo_MWh_IEC' if 'Theo_MWh_IEC' in t_df.columns else ('Theo_MWh' if 'Theo_MWh' in t_df.columns else None)
 
     uses_counter = []
-    for _, row in t_df.iterrows():
+    for idx_r, row in t_df.iterrows():
         t_code = str(row['Turbine'])
+        row_p_hrs = float(row['Period_Hours'])
         if has_rc_col:
             rc_flag = bool(row['Has_Run_Counter'])
         else:
@@ -339,22 +432,30 @@ def compute_hybrid_turbine_availability(df_daily_sub, df_scada, period_hours_sin
                     rc_flag = False
             except Exception:
                 pass
+        # SCADA verisi olmayan (Gap_Filled sıfırlı) dönemde sayaç ~0 iken %0.02 göstermemek için
+        # gerçek SCADA verisi bulunmayan türbinlerde Event Log emre amadeliğine düş.
+        if rc_flag and row_p_hrs > 0 and 'Prod_Clip_MWh' in t_df.columns and _theo_agg_col:
+            _p_clip = float(row.get('Prod_Clip_MWh') or 0.0)
+            _t_mwh = float(row.get(_theo_agg_col) or 0.0)
+            _r_hrs = float(row.get('Run_Hours') or 0.0)
+            if _p_clip <= 0.01 and _t_mwh <= 0.01 and _r_hrs <= (0.05 * row_p_hrs):
+                rc_flag = False
         uses_counter.append(rc_flag)
 
     t_df['Uses_Counter'] = uses_counter
-    p_hrs = max(1e-6, float(period_hours_single)) if period_hours_single and period_hours_single > 0 else 0.0
 
-    if p_hrs > 0:
+    if p_hrs_fallback > 0:
         ext_grid_hrs = (
             pd.to_numeric(t_df['External_Grid_Hours'], errors='coerce').fillna(0.0)
             if 'External_Grid_Hours' in t_df.columns
             else 0.0
         )
         run_hrs_eff = pd.to_numeric(t_df['Run_Hours'], errors='coerce').fillna(0.0) + ext_grid_hrs
-        avail_from_counter = np.clip((run_hrs_eff / p_hrs) * 100.0, 0.0, 100.0)
-        avail_from_event = np.clip((1.0 - (pd.to_numeric(t_df['Down_Hours'], errors='coerce').fillna(0.0) / p_hrs)) * 100.0, 0.0, 100.0)
+        p_vec = np.maximum(1e-6, t_period_arr)
+        avail_from_counter = np.clip((run_hrs_eff / p_vec) * 100.0, 0.0, 100.0)
+        avail_from_event = np.clip((1.0 - (pd.to_numeric(t_df['Down_Hours'], errors='coerce').fillna(0.0) / p_vec)) * 100.0, 0.0, 100.0)
         t_df['Availability_Pct'] = np.where(t_df['Uses_Counter'], avail_from_counter, avail_from_event)
-        t_df['Effective_Avail_Hours'] = (t_df['Availability_Pct'] / 100.0) * p_hrs
+        t_df['Effective_Avail_Hours'] = (t_df['Availability_Pct'] / 100.0) * p_vec
     else:
         t_df['Availability_Pct'] = 100.0
         t_df['Effective_Avail_Hours'] = 0.0
@@ -368,7 +469,49 @@ def compute_hybrid_turbine_availability(df_daily_sub, df_scada, period_hours_sin
     else:
         src = 'hybrid_scada_event'
 
-    return t_df[['Turbine', 'Effective_Avail_Hours', 'Availability_Pct', 'Uses_Counter']], src
+    return t_df[['Turbine', 'Effective_Avail_Hours', 'Availability_Pct', 'Uses_Counter', 'Period_Hours']], src
+
+
+def load_clipped_event_window(
+    plant_id: str,
+    start_date,
+    end_date,
+    turbines: Optional[Iterable[str]] = None,
+    use_density: bool = True,
+    df_event: Optional[pd.DataFrame] = None,
+) -> pd.DataFrame:
+    """Seçili dönem ve türbinler için kırpılmış + majör override'lı olay DataFrame'i döner."""
+    from loaders.event_processor import filter_and_clip_event_data
+    from services.plant_data_service import apply_density_mode
+
+    src_ev = df_event
+    if src_ev is None or getattr(src_ev, "empty", True):
+        if not plant_id:
+            return pd.DataFrame()
+        from config.data_paths import oku_event
+        ep = str(oku_event(plant_id))
+        if not os.path.exists(ep):
+            return pd.DataFrame()
+        src_ev = pd.read_parquet(ep)
+    if src_ev is None or src_ev.empty:
+        return pd.DataFrame()
+
+    ev = apply_density_mode(src_ev.copy(), use_density=use_density)
+    if plant_id:
+        try:
+            from services.major_downtime_service import apply_major_downtime_overrides
+            ev = apply_major_downtime_overrides(ev, plant_id)
+        except Exception as _ex_m:
+            logger.debug("Olay penceresinde majör override atlandı (%s): %s", plant_id, _ex_m)
+
+    clipped = filter_and_clip_event_data(ev, start_date, end_date, df_scada=None, use_density=use_density)
+    if clipped.empty:
+        return clipped
+    if turbines is not None and "Turbine" in clipped.columns:
+        t_set = {str(t).strip() for t in turbines if pd.notna(t) and str(t).strip()}
+        if t_set:
+            clipped = clipped[clipped["Turbine"].astype(str).str.strip().isin(t_set)].reset_index(drop=True)
+    return clipped
 
 
 def compute_plant_kpis(
@@ -379,8 +522,13 @@ def compute_plant_kpis(
     df_scada: Optional[pd.DataFrame] = None,
     df_event: Optional[pd.DataFrame] = None,
     capacity_mw_override: Optional[float] = None,
+    strip_boundary_tails: bool = True,
 ) -> Dict[str, Any]:
     """Bir santral (veya seçili türbin alt kümesi) için SSOT KPI sözlüğü üretir."""
+
+    dropped_tail_days: List[Dict[str, Any]] = []
+    if strip_boundary_tails and df_daily_sub is not None and not df_daily_sub.empty:
+        df_daily_sub, dropped_tail_days = strip_boundary_tail_days(df_daily_sub)
 
     if df_daily_sub is None or df_daily_sub.empty:
         cap_mw = float(capacity_mw_override) if capacity_mw_override else get_plant_capacity_mw(plant_id)
@@ -392,6 +540,7 @@ def compute_plant_kpis(
             "requested_days": int(requested_days or 0),
             "period_hours": 0.0,
             "prod_mwh": 0.0,
+            "net_prod_mwh": 0.0,
             "gross_prod_mwh": 0.0,
             "internal_cons_mwh": 0.0,
             "theo_mwh": 0.0,
@@ -412,13 +561,18 @@ def compute_plant_kpis(
             "net_loss_mwh": 0.0,
             "oem_poss_mwh": 0.0,
             "down_hours": 0.0,
+            "external_grid_hours": 0.0,
             "eff_avail_hours": 0.0,
+            "total_possible_farm_hours": 0.0,
+            "total_possible_mw_hours": 0.0,
             "availability_pct": 0.0,
             "availability_source": "event_log",
             "cf_pct": 0.0,
             "wind_mean": 0.0,
             "missing_power_slices": 0,
             "missing_power_days": 0,
+            "loss_source": "scada_slice",
+            "dropped_tail_days": dropped_tail_days,
             "sanity_issues": [],
         }
 
@@ -431,14 +585,17 @@ def compute_plant_kpis(
     turbine_count = max(1, len(turbs))
     cap_mw = float(capacity_mw_override) if (capacity_mw_override and capacity_mw_override > 0) else get_plant_capacity_mw(plant_id, turbines=turbs if turbs else None)
 
-    prod_mwh = _safe_sum(df_daily_sub, "Prod_MWh")
-    gross_prod_mwh = _safe_sum(df_daily_sub, "Prod_Clip_MWh") if "Prod_Clip_MWh" in df_daily_sub.columns else prod_mwh
+    net_prod_mwh = _safe_sum(df_daily_sub, "Prod_MWh")
+    gross_prod_mwh = _safe_sum(df_daily_sub, "Prod_Clip_MWh") if "Prod_Clip_MWh" in df_daily_sub.columns else net_prod_mwh
+    # Standart KPI üretimi: Türbin brüt üretimi (P >= 0, Waterfall ile birebir uyumlu)
+    prod_mwh = gross_prod_mwh
     internal_cons_mwh = (
         _safe_sum(df_daily_sub, "Internal_Cons_MWh")
         if "Internal_Cons_MWh" in df_daily_sub.columns
-        else max(0.0, gross_prod_mwh - prod_mwh)
+        else max(0.0, gross_prod_mwh - net_prod_mwh)
     )
     down_hours = _safe_sum(df_daily_sub, "Down_Hours")
+    external_grid_hours = _safe_sum(df_daily_sub, "External_Grid_Hours")
 
     # Fiziksel kayıplar (IEC / Standart)
     c_down = _pick_col(df_daily_sub, "Down_Loss_MWh_IEC", "Down_Loss_MWh_Standart", use_density, "Down_Loss_MWh")
@@ -452,6 +609,7 @@ def compute_plant_kpis(
     major_down_loss_mwh = 0.0
     major_down_hours = 0.0
     major_down_count = 0
+    raw_maj_mwh = 0.0
     try:
         from services.major_downtime_service import get_major_downtimes_summary_for_period
         _d_min = dt_ser.dropna().min()
@@ -498,11 +656,42 @@ def compute_plant_kpis(
     c_theo = _pick_col(df_daily_sub, "Theo_MWh_IEC", "Theo_MWh", use_density)
     theo_mwh = _safe_sum(df_daily_sub, c_theo) if c_theo else 0.0
 
+    # SCADA verisi olmayan dönem (örn. Gap_Filled 0 kW + Event Log + Open-Meteo):
+    # daily_summary kayıpları 0 döndüğünde kendi Event Log + Open-Meteo hesabımızdan doldur (ham Lost kWh asla kullanılmaz).
+    loss_source = "scada_slice"
+    if prod_mwh <= 0.01 and theo_mwh <= 0.01 and down_loss_mwh <= 0.01 and (down_hours > 0 or external_grid_hours > 0 or raw_maj_mwh > 0):
+        _d_min_fb = dt_ser.dropna().min()
+        _d_max_fb = dt_ser.dropna().max()
+        if pd.notna(_d_min_fb) and pd.notna(_d_max_fb):
+            _ev_clip = load_clipped_event_window(
+                plant_id,
+                _d_min_fb.date(),
+                _d_max_fb.date(),
+                turbines=turbs if turbs else None,
+                use_density=use_density,
+                df_event=df_event,
+            )
+            _lcol = resolve_calculated_event_loss_col(_ev_clip, use_density=use_density)
+            if _lcol and not _ev_clip.empty:
+                _is_yat = classify_external_grid_events(_ev_clip)
+                _ev_faults = _ev_clip.loc[~_is_yat]
+                _ev_yat = _ev_clip.loc[_is_yat]
+                _fault_mwh = float(pd.to_numeric(_ev_faults[_lcol], errors="coerce").fillna(0.0).sum() / 1000.0)
+                _yat_mwh = float(pd.to_numeric(_ev_yat[_lcol], errors="coerce").fillna(0.0).sum() / 1000.0)
+                if _fault_mwh > 0.01 or _yat_mwh > 0.01:
+                    down_loss_mwh = _fault_mwh
+                    event_down_loss_mwh = _fault_mwh
+                    major_down_loss_mwh = min(event_down_loss_mwh, max(0.0, raw_maj_mwh))
+                    routine_down_loss_mwh = max(0.0, event_down_loss_mwh - major_down_loss_mwh)
+                    if curtail_down_loss_mwh <= 0.01 and _yat_mwh > 0.01:
+                        curtail_down_loss_mwh = _yat_mwh
+                        curtail_loss_mwh = _yat_mwh
+                    loss_source = "event_open_meteo"
+
     oem_poss_mwh = _safe_sum(df_daily_sub, "OEM_Poss_MWh")
     wind_mean = _safe_mean(df_daily_sub, "Wind_Mean")
 
     # Ortak Hibrit Emre Amadelik
-    total_possible_farm_hours = period_hours * turbine_count
     run_col = (
         next((c for c in df_scada.columns if any(k in c.lower() for k in ("hourcounters average run", "run avg", "run_hours"))), None)
         if (df_scada is not None and not df_scada.empty)
@@ -515,6 +704,10 @@ def compute_plant_kpis(
         run_col=run_col,
         plant_name=plant_id,
     )
+    if not t_avail_df.empty and "Period_Hours" in t_avail_df.columns and float(t_avail_df["Period_Hours"].sum()) > 0:
+        total_possible_farm_hours = float(t_avail_df["Period_Hours"].sum())
+    else:
+        total_possible_farm_hours = period_hours * turbine_count
     has_event_info = (
         (down_hours > 0)
         or (df_event is not None and not df_event.empty)
@@ -543,7 +736,25 @@ def compute_plant_kpis(
         eff_avail_hours = (availability_pct / 100.0) * total_possible_farm_hours
         availability_source = "event_log"
 
-    denom = cap_mw * period_hours
+    # Türbin bazında eşit olmayan kapsama varsa CF paydası da türbin-MW-saat toplamından hesaplanır
+    if (
+        not t_avail_df.empty
+        and "Period_Hours" in t_avail_df.columns
+        and t_avail_df["Period_Hours"].nunique() > 1
+        and not capacity_mw_override
+    ):
+        _meta_cf = get_all_turbine_metadata()
+        _t_mw_hrs = 0.0
+        _all_mw_ok = True
+        for _, _tr_cf in t_avail_df.iterrows():
+            _tmw = get_turbine_rated_mw(plant_id, str(_tr_cf["Turbine"]), turbine_meta_all=_meta_cf)
+            if _tmw <= 0:
+                _all_mw_ok = False
+                break
+            _t_mw_hrs += _tmw * float(_tr_cf["Period_Hours"])
+        denom = _t_mw_hrs if (_all_mw_ok and _t_mw_hrs > 0) else (cap_mw * period_hours)
+    else:
+        denom = cap_mw * period_hours
     cf_pct = max(0.0, min(100.0, (prod_mwh / denom) * 100.0)) if denom > 0 else 0.0
     total_loss_mwh = down_loss_mwh + curtail_loss_mwh + derate_loss_mwh + underperf_loss_mwh
     net_loss_mwh = max(0.0, total_loss_mwh - overperf_mwh)
@@ -564,6 +775,7 @@ def compute_plant_kpis(
         "requested_days": req_days,
         "period_hours": period_hours,
         "prod_mwh": prod_mwh,
+        "net_prod_mwh": net_prod_mwh,
         "gross_prod_mwh": gross_prod_mwh,
         "internal_cons_mwh": internal_cons_mwh,
         "theo_mwh": theo_mwh,
@@ -583,14 +795,19 @@ def compute_plant_kpis(
         "total_loss_mwh": total_loss_mwh,
         "missing_power_slices": missing_power_slices,
         "missing_power_days": missing_power_days,
+        "loss_source": loss_source,
         "net_loss_mwh": net_loss_mwh,
         "oem_poss_mwh": oem_poss_mwh,
         "down_hours": down_hours,
+        "external_grid_hours": external_grid_hours,
         "eff_avail_hours": eff_avail_hours,
+        "total_possible_farm_hours": total_possible_farm_hours,
+        "total_possible_mw_hours": denom,
         "availability_pct": availability_pct,
         "availability_source": availability_source,
         "cf_pct": cf_pct,
         "wind_mean": wind_mean,
+        "dropped_tail_days": dropped_tail_days,
     }
     # Fizik bekçisi: bozuk sonucu sessizce döndürmek yerine uyarı üret.
     result["sanity_issues"] = evaluate_kpi_sanity(result)
@@ -606,8 +823,12 @@ def compute_turbine_kpis(
     df_scada: Optional[pd.DataFrame] = None,
     pc_mapping: Optional[Dict[str, Any]] = None,
     pc_curves: Optional[Dict[str, Any]] = None,
+    strip_boundary_tails: bool = True,
 ) -> pd.DataFrame:
-    """Türbin bazlı SSOT KPI tablosu (Net Prod_MWh, ortak covered_days*24, hibrit Availability)."""
+    """Türbin bazlı SSOT KPI tablosu (Brüt Prod_Clip_MWh, türbin gerçek covered_days*24, hibrit Availability)."""
+
+    if strip_boundary_tails and df_daily_sub is not None and not df_daily_sub.empty:
+        df_daily_sub, _ = strip_boundary_tail_days(df_daily_sub)
 
     if df_daily_sub is None or df_daily_sub.empty or "Turbine" not in df_daily_sub.columns:
         return pd.DataFrame()
@@ -623,6 +844,8 @@ def compute_turbine_kpis(
         plant_name=plant_id,
     )
     avail_map = dict(zip(t_avail_df["Turbine"], t_avail_df["Availability_Pct"])) if not t_avail_df.empty else {}
+    eff_h_map = dict(zip(t_avail_df["Turbine"], t_avail_df["Effective_Avail_Hours"])) if not t_avail_df.empty else {}
+    per_h_map = dict(zip(t_avail_df["Turbine"], t_avail_df["Period_Hours"])) if (not t_avail_df.empty and "Period_Hours" in t_avail_df.columns) else {}
     meta_all = get_all_turbine_metadata()
 
     c_down = _pick_col(df_daily_sub, "Down_Loss_MWh_IEC", "Down_Loss_MWh_Standart", use_density, "Down_Loss_MWh")
@@ -630,15 +853,19 @@ def compute_turbine_kpis(
     rows: List[Dict[str, Any]] = []
     for t_code, grp in df_daily_sub.groupby("Turbine", sort=False):
         t_str = str(t_code).strip()
-        prod_mwh = _safe_sum(grp, "Prod_MWh")
-        gross_mwh = _safe_sum(grp, "Prod_Clip_MWh") if "Prod_Clip_MWh" in grp.columns else prod_mwh
+        net_mwh = _safe_sum(grp, "Prod_MWh")
+        gross_mwh = _safe_sum(grp, "Prod_Clip_MWh") if "Prod_Clip_MWh" in grp.columns else net_mwh
+        prod_mwh = gross_mwh
         mean_wind = _safe_mean(grp, "Wind_Mean")
         down_hours = _safe_sum(grp, "Down_Hours")
         down_loss_mwh = _safe_sum(grp, c_down) if c_down else 0.0
         fault_cnt = int(_safe_sum(grp, "Fault_Count"))
         rated_mw = get_turbine_rated_mw(plant_id, t_str, turbine_meta_all=meta_all, pc_mapping=pc_mapping, pc_curves=pc_curves)
-        avail_pct = float(avail_map.get(t_code, max(0.0, min(100.0, (1.0 - down_hours / period_hours) * 100.0))))
-        denom = rated_mw * period_hours
+        t_period_h = float(per_h_map.get(t_code, period_hours))
+        t_cov_days = max(1, int(round(t_period_h / 24.0)))
+        avail_pct = float(avail_map.get(t_code, max(0.0, min(100.0, (1.0 - down_hours / max(1e-6, t_period_h)) * 100.0))))
+        eff_avail_h = float(eff_h_map.get(t_code, (avail_pct / 100.0) * t_period_h))
+        denom = rated_mw * t_period_h
         cf_pct = max(0.0, min(100.0, (prod_mwh / denom) * 100.0)) if denom > 0 else 0.0
 
         rows.append({
@@ -647,12 +874,14 @@ def compute_turbine_kpis(
             "Gross_Production_MWh": gross_mwh,
             "Down_Loss_MWh": down_loss_mwh,
             "Downtime_Hours": down_hours,
+            "Effective_Avail_Hours": eff_avail_h,
+            "Period_Hours": t_period_h,
             "Availability_Pct": avail_pct,
             "Capacity_Factor_Pct": cf_pct,
             "Mean_Wind": mean_wind,
             "Fault_Count": fault_cnt,
             "Rated_MW": rated_mw,
-            "Covered_Days": covered_days,
+            "Covered_Days": t_cov_days,
         })
     return pd.DataFrame(rows)
 
@@ -662,8 +891,12 @@ def compute_monthly_kpis(
     df_daily_sub: pd.DataFrame,
     capacity_mw: Optional[float] = None,
     df_scada: Optional[pd.DataFrame] = None,
+    strip_boundary_tails: bool = True,
 ) -> pd.DataFrame:
-    """Aylık SSOT tablosu — her ay için compute_hybrid_turbine_availability() ve Net Prod_MWh kullanır."""
+    """Aylık SSOT tablosu — her ay için compute_hybrid_turbine_availability() ve Brüt Prod_Clip_MWh kullanır."""
+
+    if strip_boundary_tails and df_daily_sub is not None and not df_daily_sub.empty:
+        df_daily_sub, _ = strip_boundary_tail_days(df_daily_sub)
 
     if df_daily_sub is None or df_daily_sub.empty:
         return pd.DataFrame()
@@ -678,7 +911,7 @@ def compute_monthly_kpis(
     for m_str, m_df in df_sub.groupby("Month_Str", sort=True):
         m_days = max(1, int(pd.to_datetime(m_df["Date"], errors="coerce").dt.date.nunique()))
         m_hours = float(m_days * 24.0)
-        m_prod = _safe_sum(m_df, "Prod_MWh")
+        m_prod = _safe_sum(m_df, "Prod_Clip_MWh") if "Prod_Clip_MWh" in m_df.columns else _safe_sum(m_df, "Prod_MWh")
         m_wind = _safe_mean(m_df, "Wind_Mean")
         m_cf = max(0.0, min(100.0, (m_prod / (cap_mw * m_hours)) * 100.0)) if (cap_mw * m_hours) > 0 else 0.0
 
@@ -689,17 +922,22 @@ def compute_monthly_kpis(
             plant_name=plant_id,
         )
         m_turbs = max(1, int(m_df["Turbine"].nunique())) if "Turbine" in m_df.columns else n_t
-        if not t_av.empty and (m_turbs * m_hours) > 0:
-            m_avail = max(0.0, min(100.0, (float(t_av["Effective_Avail_Hours"].sum()) / (m_turbs * m_hours)) * 100.0))
+        m_poss_farm_h = float(t_av["Period_Hours"].sum()) if (not t_av.empty and "Period_Hours" in t_av.columns and float(t_av["Period_Hours"].sum()) > 0) else float(m_turbs * m_hours)
+        if not t_av.empty and m_poss_farm_h > 0:
+            m_eff_avail_h = float(t_av["Effective_Avail_Hours"].sum())
+            m_avail = max(0.0, min(100.0, (m_eff_avail_h / m_poss_farm_h) * 100.0))
         else:
             m_down = _safe_sum(m_df, "Down_Hours")
-            m_avail = max(0.0, min(100.0, (1.0 - m_down / (m_turbs * m_hours)) * 100.0))
+            m_avail = max(0.0, min(100.0, (1.0 - m_down / max(1e-6, m_poss_farm_h)) * 100.0))
+            m_eff_avail_h = (m_avail / 100.0) * m_poss_farm_h
 
         m_missing_pw = int(_safe_sum(m_df, "Missing_Power_Count")) if "Missing_Power_Count" in m_df.columns else 0
         m_scada_cnt = int(_safe_sum(m_df, "Scada_Count")) if "Scada_Count" in m_df.columns else 0
         _exp_slices = max(1, m_days * m_turbs * 144)
+        # Tekil 10-dk boşluklar (örn. ayda %0.01) tüm ayı hatalı sarıya boyamasın;
+        # yalnızca anlamlı (> %5) eksik veri varsa sarı uyarı işareti yakılır.
         has_missing_data = bool(
-            (m_missing_pw > 0)
+            (m_missing_pw > int(0.05 * _exp_slices))
             or ("Scada_Count" in m_df.columns and m_scada_cnt < int(0.90 * _exp_slices))
             or (m_prod <= 0.0 and m_hours >= 24.0)
         )
@@ -708,6 +946,10 @@ def compute_monthly_kpis(
             "Month_Str": m_str,
             "Hours": m_hours,
             "Capacity_MW": cap_mw,
+            "Turbine_Count": m_turbs,
+            "Effective_Avail_Hours": m_eff_avail_h,
+            "Possible_Farm_Hours": m_poss_farm_h,
+            "Possible_MW_Hours": cap_mw * m_hours,
             "Wind_Mean": m_wind,
             "Prod_MWh": m_prod,
             "Capacity_Factor_Pct": m_cf,
@@ -715,3 +957,394 @@ def compute_monthly_kpis(
             "Has_Missing_Data": has_missing_data,
         })
     return pd.DataFrame(rows)
+
+
+def _short_plant_label(plant_id: str) -> str:
+    import re as _re
+    s = _re.sub(r"^\d+\s*-\s*", "", str(plant_id or "")).strip()
+    return _re.sub(r"\s*(WPP|RES|HPP|HES)$", "", s, flags=_re.IGNORECASE).strip() or str(plant_id)
+
+
+def compute_fleet_kpis(
+    plant_daily_map: Dict[str, pd.DataFrame],
+    requested_days: Optional[int] = None,
+    use_density: bool = True,
+    plant_event_map: Optional[Dict[str, pd.DataFrame]] = None,
+    strip_boundary_tails: bool = True,
+) -> Dict[str, Any]:
+    """Çoklu santral (Filo) SSOT KPI motoru.
+
+    Her santrali kendi `plant_id`, OEM metadatası, majör hasar kayıtları ve gerçek
+    `covered_days` süresiyle `compute_plant_kpis()` üzerinden hesaplar; ardından:
+    - Kapasite Faktörü: MW-saat ağırlıklı (`Σ Prod_p / Σ(Cap_p * Hours_p)`)
+    - Utility Availability: Türbin-saat ağırlıklı (`Σ EffAvailH_p / Σ(Turbs_p * Hours_p)`)
+    - Majör Hasar & Arıza Kaybı: Tüm santrallerin bireysel toplamı (hiçbir santral atlanmaz)
+    - Ort. Rüzgar: Türbin-saat ağırlıklı
+    """
+    per_plant: List[Dict[str, Any]] = []
+    per_plant_ranges: List[Dict[str, Any]] = []
+    dropped_tails_all: List[Dict[str, Any]] = []
+    ev_map = plant_event_map or {}
+
+    for pid, df_p in (plant_daily_map or {}).items():
+        if df_p is None or df_p.empty:
+            continue
+        k = compute_plant_kpis(
+            pid,
+            df_p,
+            requested_days=requested_days,
+            use_density=use_density,
+            df_event=ev_map.get(pid),
+            strip_boundary_tails=strip_boundary_tails,
+        )
+        if k.get("dropped_tail_days"):
+            for item in k["dropped_tail_days"]:
+                dropped_tails_all.append(dict(item, plant_id=pid, plant_short=_short_plant_label(pid)))
+        if k["covered_days"] <= 0 and k["prod_mwh"] <= 0 and k["theo_mwh"] <= 0:
+            continue
+
+        # Temizlenmiş tarih aralığını kaydet
+        df_clean = df_p
+        if strip_boundary_tails:
+            df_clean, _ = strip_boundary_tail_days(df_p)
+        dt_s = pd.to_datetime(df_clean["Date"], errors="coerce").dropna() if "Date" in df_clean.columns else pd.Series(dtype="datetime64[ns]")
+        d_min = dt_s.min().date() if not dt_s.empty else None
+        d_max = dt_s.max().date() if not dt_s.empty else None
+        per_plant.append(k)
+        per_plant_ranges.append({
+            "plant_id": pid,
+            "plant_short": _short_plant_label(pid),
+            "min_date": d_min,
+            "max_date": d_max,
+            "covered_days": int(k["covered_days"]),
+            "capacity_mw": float(k["capacity_mw"]),
+            "turbine_count": int(k["turbine_count"]),
+        })
+
+    if not per_plant:
+        empty = compute_plant_kpis("", pd.DataFrame(), requested_days=requested_days, use_density=use_density)
+        empty.update({
+            "plant_count": 0,
+            "mw_weighted_availability_pct": 0.0,
+            "per_plant_kpis": [],
+            "coverage_summary": {
+                "min_covered_days": 0,
+                "max_covered_days": 0,
+                "has_unequal_coverage": False,
+                "common_start_date": None,
+                "common_end_date": None,
+                "per_plant_ranges": [],
+            },
+            "dropped_tail_days": dropped_tails_all,
+        })
+        return empty
+
+    def _fsum(key: str) -> float:
+        return float(sum(float(p.get(key) or 0.0) for p in per_plant))
+
+    def _isum(key: str) -> int:
+        return int(sum(int(p.get(key) or 0) for p in per_plant))
+
+    prod_mwh = _fsum("prod_mwh")
+    net_prod_mwh = _fsum("net_prod_mwh")
+    gross_prod_mwh = _fsum("gross_prod_mwh")
+    internal_cons_mwh = _fsum("internal_cons_mwh")
+    theo_mwh = _fsum("theo_mwh")
+    down_loss_mwh = _fsum("down_loss_mwh")
+    major_down_loss_mwh = _fsum("major_down_loss_mwh")
+    major_down_hours = _fsum("major_down_hours")
+    major_down_count = _isum("major_down_count")
+    routine_down_loss_mwh = _fsum("routine_down_loss_mwh")
+    event_down_loss_mwh = _fsum("event_down_loss_mwh")
+    micro_down_loss_mwh = _fsum("micro_down_loss_mwh")
+    curtail_loss_mwh = _fsum("curtail_loss_mwh")
+    curtail_down_loss_mwh = _fsum("curtail_down_loss_mwh")
+    curtail_derate_loss_mwh = _fsum("curtail_derate_loss_mwh")
+    derate_loss_mwh = _fsum("derate_loss_mwh")
+    underperf_loss_mwh = _fsum("underperf_loss_mwh")
+    overperf_mwh = _fsum("overperf_mwh")
+    oem_poss_mwh = _fsum("oem_poss_mwh")
+    down_hours = _fsum("down_hours")
+    external_grid_hours = _fsum("external_grid_hours")
+    eff_avail_hours = _fsum("eff_avail_hours")
+
+    tot_cap_mw = round(_fsum("capacity_mw"), 4)
+    tot_turbs = _isum("turbine_count")
+    tot_mw_hours = float(sum(
+        float(p.get("total_possible_mw_hours") or (float(p.get("capacity_mw") or 0.0) * float(p.get("period_hours") or 0.0)))
+        for p in per_plant
+    ))
+    tot_farm_hours = float(sum(
+        float(p.get("total_possible_farm_hours") or (int(p.get("turbine_count") or 0) * float(p.get("period_hours") or 0.0)))
+        for p in per_plant
+    ))
+
+    cf_pct = max(0.0, min(100.0, (prod_mwh / tot_mw_hours) * 100.0)) if tot_mw_hours > 0 else 0.0
+    availability_pct = max(0.0, min(100.0, (eff_avail_hours / tot_farm_hours) * 100.0)) if tot_farm_hours > 0 else 0.0
+    mw_avail_num = float(sum(
+        (float(p.get("availability_pct") or 0.0) / 100.0)
+        * float(p.get("total_possible_mw_hours") or (float(p.get("capacity_mw") or 0.0) * float(p.get("period_hours") or 0.0)))
+        for p in per_plant
+    ))
+    mw_weighted_avail_pct = max(0.0, min(100.0, (mw_avail_num / tot_mw_hours) * 100.0)) if tot_mw_hours > 0 else 0.0
+
+    # Türbin-saat ağırlıklı rüzgar ortalaması
+    wind_num = 0.0
+    wind_den = 0.0
+    for p in per_plant:
+        w = float(p.get("wind_mean") or 0.0)
+        if w > 0:
+            wt = float(p.get("total_possible_farm_hours") or (int(p.get("turbine_count") or 0) * float(p.get("period_hours") or 0.0)))
+            wind_num += w * wt
+            wind_den += wt
+    wind_mean = (wind_num / wind_den) if wind_den > 0 else 0.0
+
+    av_sources = {str(p.get("availability_source") or "event_log") for p in per_plant}
+    if av_sources == {"scada_counter"}:
+        availability_source = "scada_counter"
+    elif av_sources == {"event_log"}:
+        availability_source = "event_log"
+    elif av_sources == {"active_power_fallback"}:
+        availability_source = "active_power_fallback"
+    else:
+        availability_source = "hybrid_scada_event"
+
+    days_list = [int(p["covered_days"]) for p in per_plant if int(p["covered_days"]) > 0]
+    min_cov_days = min(days_list) if days_list else 0
+    max_cov_days = max(days_list) if days_list else 0
+    valid_mins = [r["min_date"] for r in per_plant_ranges if r["min_date"] is not None]
+    valid_maxs = [r["max_date"] for r in per_plant_ranges if r["max_date"] is not None]
+    common_start = max(valid_mins) if valid_mins else None
+    common_end = min(valid_maxs) if valid_maxs else None
+    if common_start and common_end and common_start > common_end:
+        common_start, common_end = None, None
+
+    eff_period_hours = (tot_mw_hours / tot_cap_mw) if tot_cap_mw > 0 else float(max_cov_days * 24.0)
+    total_loss_mwh = down_loss_mwh + curtail_loss_mwh + derate_loss_mwh + underperf_loss_mwh
+    net_loss_mwh = max(0.0, total_loss_mwh - overperf_mwh)
+
+    result = {
+        "plant_id": "FLEET",
+        "plant_count": len(per_plant),
+        "capacity_mw": tot_cap_mw,
+        "turbine_count": tot_turbs,
+        "covered_days": max_cov_days,
+        "requested_days": int(requested_days or max_cov_days),
+        "period_hours": eff_period_hours,
+        "prod_mwh": prod_mwh,
+        "net_prod_mwh": net_prod_mwh,
+        "gross_prod_mwh": gross_prod_mwh,
+        "internal_cons_mwh": internal_cons_mwh,
+        "theo_mwh": theo_mwh,
+        "down_loss_mwh": down_loss_mwh,
+        "major_down_loss_mwh": major_down_loss_mwh,
+        "major_down_hours": major_down_hours,
+        "major_down_count": major_down_count,
+        "routine_down_loss_mwh": routine_down_loss_mwh,
+        "event_down_loss_mwh": event_down_loss_mwh,
+        "micro_down_loss_mwh": micro_down_loss_mwh,
+        "curtail_loss_mwh": curtail_loss_mwh,
+        "curtail_down_loss_mwh": curtail_down_loss_mwh,
+        "curtail_derate_loss_mwh": curtail_derate_loss_mwh,
+        "derate_loss_mwh": derate_loss_mwh,
+        "underperf_loss_mwh": underperf_loss_mwh,
+        "overperf_mwh": overperf_mwh,
+        "total_loss_mwh": total_loss_mwh,
+        "net_loss_mwh": net_loss_mwh,
+        "oem_poss_mwh": oem_poss_mwh,
+        "down_hours": down_hours,
+        "external_grid_hours": external_grid_hours,
+        "eff_avail_hours": eff_avail_hours,
+        "total_possible_farm_hours": tot_farm_hours,
+        "total_possible_mw_hours": tot_mw_hours,
+        "availability_pct": availability_pct,
+        "mw_weighted_availability_pct": mw_weighted_avail_pct,
+        "availability_source": availability_source,
+        "cf_pct": cf_pct,
+        "wind_mean": wind_mean,
+        "missing_power_slices": _isum("missing_power_slices"),
+        "missing_power_days": max((int(p.get("missing_power_days") or 0) for p in per_plant), default=0),
+        "loss_source": "scada_slice",
+        "per_plant_kpis": per_plant,
+        "coverage_summary": {
+            "min_covered_days": min_cov_days,
+            "max_covered_days": max_cov_days,
+            "has_unequal_coverage": bool(len(days_list) >= 2 and min_cov_days != max_cov_days),
+            "common_start_date": common_start,
+            "common_end_date": common_end,
+            "per_plant_ranges": per_plant_ranges,
+        },
+        "dropped_tail_days": dropped_tails_all,
+    }
+    result["sanity_issues"] = evaluate_kpi_sanity(result)
+    return result
+
+
+def compute_fleet_monthly_kpis(
+    plant_daily_map: Dict[str, pd.DataFrame],
+    strip_boundary_tails: bool = True,
+) -> pd.DataFrame:
+    """Çoklu santral (Filo) aylık SSOT tablosu.
+
+    Her ay için yalnızca o ayda verisi bulunan santrallerin aktif kapasitesini,
+    gerçek saatlerini ve türbin sayılarını paydaya koyar.
+    """
+    plant_monthly_frames: List[pd.DataFrame] = []
+    for pid, df_p in (plant_daily_map or {}).items():
+        if df_p is None or df_p.empty:
+            continue
+        m_df = compute_monthly_kpis(pid, df_p, strip_boundary_tails=strip_boundary_tails)
+        if not m_df.empty:
+            m_df = m_df.copy()
+            m_df["Plant_ID"] = pid
+            plant_monthly_frames.append(m_df)
+
+    if not plant_monthly_frames:
+        return pd.DataFrame()
+
+    all_m = pd.concat(plant_monthly_frames, ignore_index=True)
+    rows: List[Dict[str, Any]] = []
+    for m_str, grp in all_m.groupby("Month_Str", sort=True):
+        m_prod = float(grp["Prod_MWh"].sum())
+        m_cap_active = float(grp["Capacity_MW"].sum())
+        m_mw_hours = float(grp["Possible_MW_Hours"].sum())
+        m_eff_avail_h = float(grp["Effective_Avail_Hours"].sum())
+        m_poss_farm_h = float(grp["Possible_Farm_Hours"].sum())
+        m_hours_disp = float(grp["Hours"].max())
+        m_cf = max(0.0, min(100.0, (m_prod / m_mw_hours) * 100.0)) if m_mw_hours > 0 else 0.0
+        m_avail = max(0.0, min(100.0, (m_eff_avail_h / m_poss_farm_h) * 100.0)) if m_poss_farm_h > 0 else 0.0
+
+        w_valid = grp[grp["Wind_Mean"] > 0]
+        if not w_valid.empty and float(w_valid["Possible_Farm_Hours"].sum()) > 0:
+            m_wind = float((w_valid["Wind_Mean"] * w_valid["Possible_Farm_Hours"]).sum() / w_valid["Possible_Farm_Hours"].sum())
+        else:
+            m_wind = float(grp["Wind_Mean"].mean()) if not grp.empty else 0.0
+
+        rows.append({
+            "Month_Str": m_str,
+            "Hours": m_hours_disp,
+            "Capacity_MW": round(m_cap_active, 2),
+            "Active_Plants": int(grp["Plant_ID"].nunique()),
+            "Turbine_Count": int(grp["Turbine_Count"].sum()),
+            "Wind_Mean": m_wind,
+            "Prod_MWh": m_prod,
+            "Capacity_Factor_Pct": m_cf,
+            "Availability_Pct": m_avail,
+            "Has_Missing_Data": bool(grp["Has_Missing_Data"].any()),
+        })
+    return pd.DataFrame(rows)
+
+
+def compute_fleet_turbine_kpis(
+    plant_daily_map: Dict[str, pd.DataFrame],
+    use_density: bool = True,
+    pc_mapping_all: Optional[Dict[str, Any]] = None,
+    pc_curves: Optional[Dict[str, Any]] = None,
+    strip_boundary_tails: bool = True,
+) -> pd.DataFrame:
+    """Çoklu santral (Filo) türbin bazlı SSOT KPI tablosu.
+
+    Her türbinin `Rated_MW`, `Capacity_Factor_Pct`, `Availability_Pct` ve `Model`
+    değerlerini kendi santralinin metadatası ve kendi kapsanan gün sayısıyla üretir.
+    """
+    meta_all = get_all_turbine_metadata()
+    frames: List[pd.DataFrame] = []
+    for pid, df_p in (plant_daily_map or {}).items():
+        if df_p is None or df_p.empty:
+            continue
+        t_df = compute_turbine_kpis(
+            pid,
+            df_p,
+            use_density=use_density,
+            pc_mapping=pc_mapping_all,
+            pc_curves=pc_curves,
+            strip_boundary_tails=strip_boundary_tails,
+        )
+        if t_df.empty:
+            continue
+        sp = _short_plant_label(pid)
+        pmeta = (meta_all or {}).get(pid, {}) or {}
+        models: List[str] = []
+        for tc in t_df["Turbine"].astype(str):
+            try:
+                from loaders.metadata_loader import resolve_turbine_meta
+                m_entry = resolve_turbine_meta(pmeta, tc) or {}
+                models.append(str(m_entry.get("model") or "").strip())
+            except Exception:
+                models.append("")
+        t_df = t_df.copy()
+        t_df["Plant_ID"] = pid
+        t_df["Plant_Short"] = sp
+        t_df["Raw_Turbine"] = t_df["Turbine"].astype(str)
+        t_df["Turbine"] = sp + " - " + t_df["Raw_Turbine"]
+        t_df["Model"] = models
+        frames.append(t_df)
+
+    if not frames:
+        return pd.DataFrame()
+    return pd.concat(frames, ignore_index=True)
+
+
+def classify_external_grid_events(df_event: Optional[pd.DataFrame]) -> np.ndarray:
+    """Yalnızca gerçek YAT / RCS / TEİAŞ talimatı duruş olaylarını işaretleyen boolean maske.
+
+    `loaders/daily_summary_builder.py` ile birebir aynı kanonik kuralı
+    (`domain.enums.is_yat_dispatch_event_mask`) kullanır; `Utility` altındaki
+    şebeke gerilim/frekans ve diğer arıza olayları False döner (Toplam Duruş'ta kalır).
+    """
+    from domain.enums import is_yat_dispatch_event_mask
+    return is_yat_dispatch_event_mask(df_event)
+
+
+def filter_external_grid_events(
+    df_event: Optional[pd.DataFrame],
+    include_external_grid: bool = False,
+    loss_col: Optional[str] = None,
+    dur_col: str = "Duration (Min)",
+) -> tuple[pd.DataFrame, Dict[str, Any]]:
+    """YAT / Şebeke (`EXTERNAL_GRID_CATEGORIES`) olaylarını isteğe bağlı olarak ayırır.
+
+    Args:
+        df_event: Kırpılmış olay DataFrame'i.
+        include_external_grid: False ise harici şebeke olayları hariç tutulur.
+        loss_col: İstatistik için hesaplanan kayıp kolonu (yoksa otomatik çözülür).
+        dur_col: Dakika cinsinden süre kolonu.
+
+    Returns:
+        (filtered_df, stats) — `stats` hariç tutulan (veya dahil edilen) şebeke olaylarının
+        `grid_count`, `grid_hours`, `grid_loss_mwh` özetini içerir.
+    """
+    if df_event is None or getattr(df_event, "empty", True):
+        return pd.DataFrame() if df_event is None else df_event, {
+            "grid_count": 0,
+            "grid_hours": 0.0,
+            "grid_loss_mwh": 0.0,
+        }
+
+    is_grid = classify_external_grid_events(df_event)
+    grid_count = int(is_grid.sum())
+    if grid_count > 0:
+        grid_slice = df_event.loc[is_grid]
+        grid_hours = (
+            float(pd.to_numeric(grid_slice[dur_col], errors="coerce").fillna(0.0).sum() / 60.0)
+            if dur_col in grid_slice.columns
+            else 0.0
+        )
+        _lcol = loss_col or resolve_calculated_event_loss_col(df_event)
+        grid_loss_mwh = (
+            float(pd.to_numeric(grid_slice[_lcol], errors="coerce").fillna(0.0).sum() / 1000.0)
+            if (_lcol and _lcol in grid_slice.columns)
+            else 0.0
+        )
+    else:
+        grid_hours = 0.0
+        grid_loss_mwh = 0.0
+
+    stats = {
+        "grid_count": grid_count,
+        "grid_hours": round(grid_hours, 2),
+        "grid_loss_mwh": round(grid_loss_mwh, 2),
+    }
+    if include_external_grid or grid_count == 0:
+        return df_event, stats
+    return df_event.loc[~is_grid].reset_index(drop=True), stats

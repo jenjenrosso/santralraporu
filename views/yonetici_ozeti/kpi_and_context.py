@@ -335,6 +335,61 @@ def _plant_has_run_counter(df_daily_sub, df_scada, plant_name=None) -> bool:
     return False
 
 
+def calculate_fleet_summary_kpis(plant_daily_map, use_density, total_days, plant_event_map=None):
+    """Filo Modu için tüm üretim, kayıp, bulunabilirlik, majör hasar ve CF metriklerini SSOT filo motoruyla hesaplar."""
+    from services.kpi_engine import compute_fleet_kpis
+    k = compute_fleet_kpis(
+        plant_daily_map,
+        requested_days=total_days,
+        use_density=use_density,
+        plant_event_map=plant_event_map,
+    )
+    return {
+        'total_production_mwh': k['prod_mwh'],
+        'total_gross_prod_mwh': k['gross_prod_mwh'],
+        'total_internal_consumption_mwh': k['internal_cons_mwh'],
+        'total_downtime_hours': k['down_hours'],
+        'external_grid_hours': float(k.get('external_grid_hours', 0.0)),
+        'total_lost_mwh': k['down_loss_mwh'],
+        'total_major_down_mwh': k['major_down_loss_mwh'],
+        'total_major_down_hours': k['major_down_hours'],
+        'total_major_down_count': k['major_down_count'],
+        'total_routine_down_mwh': k['routine_down_loss_mwh'],
+        'total_event_down_mwh': k['event_down_loss_mwh'],
+        'total_micro_down_mwh': k['micro_down_loss_mwh'],
+        'total_all_loss_mwh': k['total_loss_mwh'],
+        'total_net_loss_mwh': k['net_loss_mwh'],
+        'total_lost_kwh': k['down_loss_mwh'] * 1000.0,
+        'total_curtail_mwh': k['curtail_loss_mwh'],
+        'curtail_down_mwh': k['curtail_down_loss_mwh'],
+        'curtail_derate_mwh': k['curtail_derate_loss_mwh'],
+        'total_derate_mwh': k['derate_loss_mwh'],
+        'availability_pct': k['availability_pct'],
+        'mw_weighted_availability_pct': k.get('mw_weighted_availability_pct', k['availability_pct']),
+        'availability_source': k['availability_source'],
+        'capacity_factor_pct': k['cf_pct'],
+        'farm_rated_mw': k['capacity_mw'],
+        'total_possible_mwh': k['theo_mwh'],
+        'total_underperf_mwh': k['underperf_loss_mwh'],
+        'total_overperf_mwh': k['overperf_mwh'],
+        'total_scada_possible_mwh': k['oem_poss_mwh'],
+        'turbine_count': k['turbine_count'],
+        'plant_count': k.get('plant_count', 0),
+        'period_hours_single': k['period_hours'],
+        'covered_days': k['covered_days'],
+        'requested_days': k['requested_days'],
+        'total_possible_farm_hours': k.get('total_possible_farm_hours', 0.0),
+        'total_possible_mw_hours': k.get('total_possible_mw_hours', 0.0),
+        'missing_power_slices': k.get('missing_power_slices', 0),
+        'missing_power_days': k.get('missing_power_days', 0),
+        'loss_source': k.get('loss_source', 'scada_slice'),
+        'coverage_summary': k.get('coverage_summary', {}),
+        'per_plant_kpis': k.get('per_plant_kpis', []),
+        'dropped_tail_days': k.get('dropped_tail_days', []),
+        'sanity_issues': k.get('sanity_issues', []),
+    }
+
+
 def calculate_summary_kpis(df_daily_sub, df_scada, df_event, use_density, total_days, time_col, p_col, dur_col, loss_col, plant_name=None):
     """Yönetici özeti ekranı için tüm üretim, kayıp, bulunabilirlik ve overperformance metriklerini SSOT motoruyla hesaplar."""
     if not df_daily_sub.empty:
@@ -353,6 +408,7 @@ def calculate_summary_kpis(df_daily_sub, df_scada, df_event, use_density, total_
             'total_gross_prod_mwh': k['gross_prod_mwh'],
             'total_internal_consumption_mwh': k['internal_cons_mwh'],
             'total_downtime_hours': k['down_hours'],
+            'external_grid_hours': float(k.get('external_grid_hours', 0.0)),
             'total_lost_mwh': k['down_loss_mwh'],
             'total_major_down_mwh': k['major_down_loss_mwh'],
             'total_major_down_hours': k['major_down_hours'],
@@ -379,12 +435,14 @@ def calculate_summary_kpis(df_daily_sub, df_scada, df_event, use_density, total_
             'requested_days': k['requested_days'],
             'missing_power_slices': k.get('missing_power_slices', 0),
             'missing_power_days': k.get('missing_power_days', 0),
+            'loss_source': k.get('loss_source', 'scada_slice'),
             'sanity_issues': k.get('sanity_issues', []),
         }
     else:
-        total_production_mwh = (df_scada[p_col].sum() * (10.0 / 60.0)) / 1000.0 if p_col in df_scada.columns else 0.0
+        total_net_prod_mwh = (df_scada[p_col].sum() * (10.0 / 60.0)) / 1000.0 if p_col in df_scada.columns else 0.0
         total_gross_prod_mwh = (df_scada[p_col].clip(lower=0).sum() * (10.0 / 60.0)) / 1000.0 if p_col in df_scada.columns else 0.0
-        total_internal_consumption_mwh = max(0.0, total_gross_prod_mwh - total_production_mwh)
+        total_production_mwh = total_gross_prod_mwh
+        total_internal_consumption_mwh = max(0.0, total_gross_prod_mwh - total_net_prod_mwh)
         total_curtail_mwh = 0.0
         curtail_down_mwh = 0.0
         curtail_derate_mwh = 0.0
@@ -455,11 +513,12 @@ def calculate_summary_kpis(df_daily_sub, df_scada, df_event, use_density, total_
     }
 
 
-def calculate_turbine_losses(df_daily_sub, use_density, plant_meta, pc_mapping):
+def calculate_turbine_losses(df_daily_sub, use_density, plant_meta, pc_mapping, plant_name=None):
     """Türbin bazında kayıp kırılımlarını ve beklenen üretim sapmalarını gruplar."""
     if df_daily_sub.empty:
         return pd.DataFrame(columns=[
             'Turbine', 'Model', 'PC_No', 'Prod_MWh', 'Down_Loss_MWh',
+            'Major_Loss_MWh', 'Routine_Down_Loss_MWh',
             'Underperf_MWh', 'Total_Loss_MWh', 'Exp_MWh', 'Dev_Pct'
         ])
 
@@ -526,6 +585,84 @@ def calculate_turbine_losses(df_daily_sub, use_density, plant_meta, pc_mapping):
         t_loss_grp['Derate_Loss_MWh'] +
         t_loss_grp['Underperf_MWh']
     )
+
+    # SCADA verisi olmayan dönemde (Gap_Filled 0 kW) türbin bazlı kayıpları
+    # Event Log + Open-Meteo (`Calculated Lost kWh (Selected)`) üzerinden doldur.
+    _p_name = plant_name or st.session_state.get('selected_plant')
+    if (
+        _p_name
+        and 'Date' in df_daily_sub.columns
+        and float(t_loss_grp['Prod_MWh'].sum()) <= 0.01
+        and float(t_loss_grp['Exp_MWh'].sum()) <= 0.01
+        and float(t_loss_grp['Total_Loss_MWh'].sum()) <= 0.01
+    ):
+        try:
+            from services.kpi_engine import (
+                classify_external_grid_events,
+                load_clipped_event_window,
+                resolve_calculated_event_loss_col,
+            )
+            _dt_fb = pd.to_datetime(df_daily_sub['Date'], errors='coerce').dropna()
+            if not _dt_fb.empty:
+                _ev_fb = load_clipped_event_window(
+                    _p_name,
+                    _dt_fb.min().date(),
+                    _dt_fb.max().date(),
+                    turbines=t_loss_grp['Turbine'].tolist(),
+                    use_density=use_density,
+                )
+                _lcol_fb = resolve_calculated_event_loss_col(_ev_fb, use_density=use_density)
+                if _lcol_fb and not _ev_fb.empty:
+                    _is_y = classify_external_grid_events(_ev_fb)
+                    _ev_f = _ev_fb.loc[~_is_y]
+                    _ev_y = _ev_fb.loc[_is_y]
+                    if not _ev_f.empty:
+                        _f_map = (
+                            _ev_f.groupby(_ev_f['Turbine'].astype(str).str.strip())[_lcol_fb]
+                            .apply(lambda s: float(pd.to_numeric(s, errors='coerce').fillna(0.0).sum() / 1000.0))
+                            .to_dict()
+                        )
+                        t_loss_grp['Down_Loss_MWh'] = t_loss_grp['Turbine'].astype(str).str.strip().map(_f_map).fillna(0.0)
+                    if not _ev_y.empty:
+                        _y_map = (
+                            _ev_y.groupby(_ev_y['Turbine'].astype(str).str.strip())[_lcol_fb]
+                            .apply(lambda s: float(pd.to_numeric(s, errors='coerce').fillna(0.0).sum() / 1000.0))
+                            .to_dict()
+                        )
+                        t_loss_grp['Curtail_Loss_MWh'] = t_loss_grp['Turbine'].astype(str).str.strip().map(_y_map).fillna(0.0)
+                    t_loss_grp['Total_Loss_MWh'] = (
+                        t_loss_grp['Down_Loss_MWh'] +
+                        t_loss_grp['Curtail_Loss_MWh'] +
+                        t_loss_grp['Derate_Loss_MWh'] +
+                        t_loss_grp['Underperf_MWh']
+                    )
+        except Exception as _ex_tfb:
+            logger.debug("Türbin bazlı Event Log kayıp fallback atlandı: %s", _ex_tfb)
+
+    # Türbin bazlı Majör Komponent Hasarı kırılımı (Down_Loss_MWh içinden mükerrer sayım olmadan ayrılır)
+    maj_by_turb = {}
+    if _p_name and 'Date' in df_daily_sub.columns:
+        try:
+            from services.major_downtime_service import get_major_downtimes_summary_for_period
+            _dt_s = pd.to_datetime(df_daily_sub['Date'], errors='coerce').dropna()
+            if not _dt_s.empty:
+                df_maj = get_major_downtimes_summary_for_period(_p_name, _dt_s.min().date(), _dt_s.max().date())
+                if df_maj is not None and not df_maj.empty and 'Türbin' in df_maj.columns:
+                    _m_vals = pd.to_numeric(df_maj.get('Dönem İçi Kayıp (MWh)', 0.0), errors='coerce').fillna(0.0)
+                    maj_by_turb = (
+                        df_maj.assign(_m=_m_vals)
+                        .groupby(df_maj['Türbin'].astype(str).str.strip())['_m']
+                        .sum()
+                        .to_dict()
+                    )
+        except Exception as _ex_tmaj:
+            logger.debug("Türbin bazlı majör kayıp ayrıştırması atlandı: %s", _ex_tmaj)
+
+    _raw_maj = t_loss_grp['Turbine'].astype(str).str.strip().map(maj_by_turb).fillna(0.0).to_numpy(dtype=float)
+    _down_arr = pd.to_numeric(t_loss_grp['Down_Loss_MWh'], errors='coerce').fillna(0.0).to_numpy(dtype=float)
+    t_loss_grp['Major_Loss_MWh'] = np.minimum(np.maximum(0.0, _down_arr), np.maximum(0.0, _raw_maj))
+    t_loss_grp['Routine_Down_Loss_MWh'] = np.maximum(0.0, _down_arr - t_loss_grp['Major_Loss_MWh'].to_numpy(dtype=float))
+
     t_loss_grp['Dev_Pct'] = np.where(
         t_loss_grp['Exp_Run_MWh'] > 0,
         (t_loss_grp['Underperf_MWh'] / t_loss_grp['Exp_Run_MWh']) * 100.0,

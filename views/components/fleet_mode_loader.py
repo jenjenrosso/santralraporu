@@ -13,6 +13,7 @@ import os
 import re
 from typing import Dict, List, Tuple
 
+import numpy as np
 import pandas as pd
 import streamlit as st
 
@@ -39,32 +40,61 @@ def _short_plant(pid: str) -> str:
     return re.sub(r"\s*(WPP|RES)$", "", s, flags=re.IGNORECASE).strip() or pid
 
 
-def list_fleet_wind_plants() -> List[str]:
+def _is_excluded_plant_dir(name: str) -> bool:
+    nl = str(name or "").strip().lower()
+    if not nl or nl.startswith(".") or nl.startswith("_"):
+        return True
+    if nl in ("tümü", "tumu", "all", "test", "test_plant") or nl.startswith("test_") or nl.startswith("__"):
+        return True
+    if "hpp" in nl or "hes" in nl:
+        return True
+    return False
+
+
+def list_fleet_wind_plants(apply_auth: bool = False) -> List[str]:
     root = os.path.join("data", "santraller")
     if not os.path.isdir(root):
         return []
+    try:
+        reg_ids = {str(p.get("id") or "").strip() for p in list_plants() if p.get("id")}
+    except Exception:
+        reg_ids = set()
+
     out = []
     for name in sorted(os.listdir(root)):
         pdir = os.path.join(root, name)
-        if not os.path.isdir(pdir):
+        if not os.path.isdir(pdir) or _is_excluded_plant_dir(name):
             continue
-        nl = name.lower()
-        if nl in ("tümü", "tumu", "all") or "hpp" in nl or "hes" in nl:
-            continue
+        # Kayıtlı santraller önceliklidir; kayıt dışı klasörler yalnızca gerçek veri
+        # dosyası taşıyorsa (scada/daily_summary/event) dahil edilir — boş/test klasörleri elenir.
+        if reg_ids and name not in reg_ids:
+            has_core_data = any(
+                os.path.exists(os.path.join(pdir, fname))
+                for fname in ("daily_summary.parquet", "scada.parquet", "event.parquet")
+            )
+            if not has_core_data:
+                continue
         out.append(name)
 
     def _k(x: str):
         m = re.match(r"^(\d+)\s*-", x)
         return (0, int(m.group(1)), x) if m else (1, 999, x)
 
-    return sorted(out, key=_k)
+    out = sorted(out, key=_k)
+    if apply_auth:
+        try:
+            from utils.role_manager import filter_authorized_plants
+            out = filter_authorized_plants(out)
+        except Exception:
+            pass
+    return out
 
 
 def get_fleet_total_capacity_mw(plants: List[str]) -> float:
+    from services.kpi_engine import get_plant_capacity_mw
     total = 0.0
-    reg = {p.get("id"): float(p.get("capacity_mw") or 0) for p in list_plants()}
     for pid in plants:
-        cap = reg.get(pid, 0.0)
+        cap = get_plant_capacity_mw(pid)
         if cap <= 0:
             pl = pid.lower().replace("ı", "i")
             cap = next((v for k, v in KNOWN_CAPACITIES_MW.items() if k in pl), 50.0)
@@ -72,13 +102,22 @@ def get_fleet_total_capacity_mw(plants: List[str]) -> float:
     return round(total, 2)
 
 
-@st.cache_data(ttl=120, show_spinner=False, max_entries=4)
-def load_fleet_daily_summary_cached(start_iso: str, end_iso: str) -> Tuple[pd.DataFrame, List[str], List[str]]:
-    """Tüm RES santrallerinin `daily_summary.parquet` verilerini birleştirir."""
-    plants = list_fleet_wind_plants()
+@st.cache_data(ttl=120, show_spinner=False, max_entries=6)
+def load_fleet_daily_summary_by_plant_cached(
+    start_iso: str,
+    end_iso: str,
+    plants_tuple: Tuple[str, ...] = (),
+) -> Tuple[Dict[str, pd.DataFrame], List[str], List[str]]:
+    """Her RES santralinin `daily_summary.parquet` dilimini ayrı sözlük olarak döndürür.
+
+    Türbin kodları orijinal haliyle korunur (`WTG01` vb.) ki SSOT `compute_fleet_kpis()`,
+    `compute_fleet_monthly_kpis()` ve `compute_fleet_turbine_kpis()` her santrali
+    kendi metadatası, kendi majör duruşları ve kendi kapsanan günleriyle hesaplayabilsin.
+    """
+    plants = list(plants_tuple) if plants_tuple else list_fleet_wind_plants()
     s_ts = pd.Timestamp(start_iso)
     e_ts = pd.Timestamp(end_iso)
-    frames: List[pd.DataFrame] = []
+    by_plant: Dict[str, pd.DataFrame] = {}
     covered: List[str] = []
     missing: List[str] = []
 
@@ -95,26 +134,47 @@ def load_fleet_daily_summary_cached(start_iso: str, end_iso: str) -> Tuple[pd.Da
             if sub.empty:
                 missing.append(_short_plant(pid))
                 continue
-            sp = _short_plant(pid)
-            sub["Plant"] = sp
-            sub["Turbine"] = sp + " - " + sub["Turbine"].astype(str)
-            frames.append(sub)
+            by_plant[pid] = sub
             covered.append(pid)
         except Exception:
             missing.append(_short_plant(pid))
 
-    if not frames:
+    return by_plant, covered, missing
+
+
+@st.cache_data(ttl=120, show_spinner=False, max_entries=4)
+def load_fleet_daily_summary_cached(
+    start_iso: str,
+    end_iso: str,
+    plants_tuple: Tuple[str, ...] = (),
+) -> Tuple[pd.DataFrame, List[str], List[str]]:
+    """Tüm RES santrallerinin `daily_summary.parquet` verilerini birleştirir."""
+    by_plant, covered, missing = load_fleet_daily_summary_by_plant_cached(start_iso, end_iso, plants_tuple)
+    if not by_plant:
         return pd.DataFrame(), covered, missing
+    frames: List[pd.DataFrame] = []
+    for pid, sub in by_plant.items():
+        sp = _short_plant(pid)
+        s2 = sub.copy()
+        s2["Plant_ID"] = pid
+        s2["Plant"] = sp
+        s2["Turbine"] = sp + " - " + s2["Turbine"].astype(str)
+        frames.append(s2)
     return pd.concat(frames, ignore_index=True), covered, missing
 
 
 @st.cache_data(ttl=120, show_spinner=False, max_entries=4)
-def load_fleet_events_cached(start_iso: str, end_iso: str, use_density: bool = True) -> Tuple[pd.DataFrame, List[str], List[str]]:
+def load_fleet_events_cached(
+    start_iso: str,
+    end_iso: str,
+    use_density: bool = True,
+    plants_tuple: Tuple[str, ...] = (),
+) -> Tuple[pd.DataFrame, List[str], List[str]]:
     """Tüm RES santrallerinin `event.parquet` verilerini (majör duruş override dahil) birleştirir."""
     from services.plant_data_service import apply_density_mode
     from services.major_downtime_service import apply_major_downtime_overrides
 
-    plants = list_fleet_wind_plants()
+    plants = list(plants_tuple) if plants_tuple else list_fleet_wind_plants()
     s_ts = pd.Timestamp(start_iso)
     e_ts = pd.Timestamp(end_iso) + pd.Timedelta(days=1) - pd.Timedelta(seconds=1)
     frames: List[pd.DataFrame] = []
@@ -142,14 +202,29 @@ def load_fleet_events_cached(start_iso: str, end_iso: str, use_density: bool = T
             if sub.empty:
                 missing.append(_short_plant(pid))
                 continue
-            sub["Time from"] = pd.to_datetime(sub["Time from"], errors="coerce").clip(lower=s_ts)
-            sub["Time to"] = pd.to_datetime(sub["Time to"], errors="coerce").clip(upper=e_ts)
-            sub["Duration (Min)"] = ((sub["Time to"] - sub["Time from"]).dt.total_seconds().clip(lower=0.0) / 60.0).astype("float32")
+            _tf_sub = pd.to_datetime(sub["Time from"], errors="coerce")
+            _tt_sub = pd.to_datetime(sub["Time to"], errors="coerce")
+            orig_min = ((_tt_sub - _tf_sub).dt.total_seconds() / 60.0).to_numpy(dtype=float)
+            sub["Time from"] = _tf_sub.clip(lower=s_ts)
+            sub["Time to"] = _tt_sub.clip(upper=e_ts)
+            clipped_min = ((sub["Time to"] - sub["Time from"]).dt.total_seconds().clip(lower=0.0) / 60.0).to_numpy(dtype=float)
+            sub["Duration (Min)"] = clipped_min.astype("float32")
+            _safe_div = np.divide(clipped_min, orig_min, out=np.ones_like(clipped_min, dtype=float), where=(orig_min > 0))
+            ratio = np.clip(_safe_div, 0.0, 1.0)
+            for _lc in (
+                "Calculated Lost kWh (IEC)",
+                "Calculated Lost kWh (Standart)",
+                "Calculated Lost kWh (Selected)",
+                "Calculated Lost kWh",
+            ):
+                if _lc in sub.columns:
+                    sub[_lc] = np.round(pd.to_numeric(sub[_lc], errors="coerce").fillna(0.0).to_numpy(dtype=float) * ratio, 1)
             sub = sub[sub["Duration (Min)"] > 0].copy()
             if sub.empty:
                 missing.append(_short_plant(pid))
                 continue
             sp = _short_plant(pid)
+            sub["Plant_ID"] = pid
             sub["Plant"] = sp
             sub["Turbine"] = sp + " - " + sub["Turbine"].astype(str)
             frames.append(sub)

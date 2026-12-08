@@ -132,3 +132,47 @@ def test_query_engine_hive_roundtrip_with_columns():
             qe.close()
         # close() idempotent olmalı
         qe.close()
+
+
+def test_save_parquet_atomic_retries_transient_permission_error(tmp_path, monkeypatch):
+    """Windows geçici dosya kilidi (WinError 5) sonrası yeniden deneme ile başarı sağlanmalı."""
+    import infrastructure.parquet_store as ps
+
+    pq_path = str(tmp_path / "locked_event.parquet")
+    save_parquet_atomic(pd.DataFrame({"a": [1]}), pq_path)
+
+    real_replace = os.replace
+    attempts = {"n": 0}
+
+    def flaky_replace(src, dst):
+        attempts["n"] += 1
+        if attempts["n"] <= 2:
+            raise PermissionError(13, "Access is denied", src, 5, dst)
+        return real_replace(src, dst)
+
+    monkeypatch.setattr(ps.os, "replace", flaky_replace)
+    monkeypatch.setattr(ps.time, "sleep", lambda _s: None)
+
+    save_parquet_atomic(pd.DataFrame({"a": [1, 2, 3]}), pq_path)
+    assert attempts["n"] == 3
+    out = read_parquet_safe(pq_path)
+    assert list(out["a"]) == [1, 2, 3]
+    # Artık geçici dosya bırakmamalı
+    assert not [f for f in os.listdir(tmp_path) if f.endswith(".tmp.parquet")]
+
+
+def test_save_parquet_atomic_cleans_tmp_when_lock_persists(tmp_path, monkeypatch):
+    """Kalıcı dosya kilidinde hata fırlatılmalı ve geçici .tmp.parquet temizlenmeli."""
+    import infrastructure.parquet_store as ps
+
+    pq_path = str(tmp_path / "always_locked.parquet")
+
+    def always_fail(src, dst):
+        raise PermissionError(13, "Access is denied", src, 5, dst)
+
+    monkeypatch.setattr(ps.os, "replace", always_fail)
+    monkeypatch.setattr(ps.time, "sleep", lambda _s: None)
+
+    with pytest.raises(PermissionError):
+        save_parquet_atomic(pd.DataFrame({"a": [1]}), pq_path)
+    assert not [f for f in os.listdir(tmp_path) if f.endswith(".tmp.parquet")]

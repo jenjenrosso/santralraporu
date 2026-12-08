@@ -47,166 +47,6 @@ max_date = _desc.get('max_date') or df_scada_raw[time_col].max().date()
 turbines = _desc.get('turbines') or sorted(df_scada_raw['Turbine'].unique().tolist())
 
 # =========================================================================
-# GENEL FİLTRELER
-# =========================================================================
-render_section_header("⚙️ Genel Analiz Filtreleri")
-col_d, col_temp, col_date = st.columns(3)
-
-if dir_col:
-    selected_dir_col = dir_col[0]
-    with col_d:
-        selected_dir_range = st.slider("Rüzgar Yönü Sektörü (°)", 0.0, 360.0, (0.0, 360.0), step=5.0, key=f"perf_dir_slider_{active_plant}")
-else:
-    selected_dir_range = (0.0, 360.0)
-
-if temp_col:
-    selected_temp_col = temp_col[0]
-    # Filter out extreme sensor glitches (e.g. 205°C) for realistic slider limits
-    _dq_low, _dq_high = _desc.get('temp_q_low'), _desc.get('temp_q_high')
-    if _dq_low is not None and _dq_high is not None:
-        q_low, q_high = float(_dq_low), float(_dq_high)
-    else:
-        q_low = float(df_scada_raw[selected_temp_col].quantile(0.0005))
-        q_high = float(df_scada_raw[selected_temp_col].quantile(0.9995))
-    min_t = float(max(-25.0, np.floor(q_low)))
-    max_t = float(min(55.0, np.ceil(q_high)))
-    with col_temp:
-        selected_temp_range = st.slider("Ortam Sıcaklığı (°C)", min_t, max_t, (min_t, max_t), step=1.0, key=f"perf_temp_slider_{active_plant}")
-else:
-    selected_temp_range = None
-
-default_pc_dates = st.session_state.get('global_date_picker', (min_date, max_date))
-
-if 'pc_page_date_picker_widget' not in st.session_state:
-    st.session_state['pc_page_date_picker_widget'] = default_pc_dates
-
-def on_pc_date_change():
-    _sd = st.session_state.get('pc_page_date_picker_widget')
-    if isinstance(_sd, (tuple, list)) and len(_sd) == 2:
-        from utils.date_filter_store import apply_custom_range
-        apply_custom_range(st.session_state, _sd, [],
-                           skip_keys=("pc_page_date_picker_widget",))
-
-with col_date:
-    c_d1, c_d2 = st.columns([1, 1])
-    with c_d1:
-        selected_dates = st.date_input(
-            "Tarih Aralığı Seçiniz",
-            min_value=min_date,
-            max_value=max_date,
-            key="pc_page_date_picker_widget",
-            on_change=on_pc_date_change
-        )
-    with c_d2:
-        pass
-    filter_curtailment = st.session_state.get('use_curtailment_filter', True)
-
-# Fix for missing selected_dates if it was somehow skipped, though Streamlit sets it via widget return
-if isinstance(selected_dates, (tuple, list)) and len(selected_dates) >= 1:
-    pass
-else:
-    selected_dates = default_pc_dates
-
-if 'deleted_points' not in st.session_state:
-    st.session_state['deleted_points'] = set()
-
-if 'draft_reports' not in st.session_state:
-    st.session_state['draft_reports'] = []
-
-# Filtrelenmiş Ana SCADA Verisi
-if isinstance(selected_dates, (tuple, list)) and len(selected_dates) == 2:
-    start_date, end_date = selected_dates
-elif isinstance(selected_dates, (tuple, list)) and len(selected_dates) == 1:
-    start_date, end_date = selected_dates[0], selected_dates[0]
-else:
-    start_date, end_date = min_date, max_date
-
-# Pencere kontrolü: Seçilen tarih aralığı bellekteki df_scada_raw'ın GERÇEK sınırlarını aşıyorsa parquet'den yükle
-_tc = time_col
-_raw_min = df_scada_raw[_tc].min().date() if (_tc in df_scada_raw.columns and not df_scada_raw.empty and pd.notna(df_scada_raw[_tc].min())) else None
-_raw_max = df_scada_raw[_tc].max().date() if (_tc in df_scada_raw.columns and not df_scada_raw.empty and pd.notna(df_scada_raw[_tc].max())) else None
-if _raw_min and _raw_max and (start_date < _raw_min or end_date > _raw_max):
-    from services.plant_data_service import load_scada_for_plant
-    _fresh_scada, _fresh_rec = load_scada_for_plant(
-        active_plant,
-        start_date=start_date.isoformat(),
-        end_date=end_date.isoformat()
-    )
-    if _fresh_scada is not None and not _fresh_scada.empty:
-        df_scada_raw = _fresh_scada
-        st.session_state['df_scada'] = _fresh_scada
-        if _fresh_rec is not None:
-            st.session_state['df_scada_recent'] = _fresh_rec
-        st.session_state['_loaded_range_start'] = start_date.isoformat()
-        st.session_state['_loaded_range_end'] = end_date.isoformat()
-
-# Hızlı RAM önbelleği (df_scada_recent): İstenen tarih son 30 günün içindeyse 1M satır yerine 125K satırdan dilimle
-df_recent = st.session_state.get('df_scada_recent')
-if df_recent is not None and not df_recent.empty and time_col in df_recent.columns and start_date >= df_recent[time_col].min().date():
-    df_scada_source = df_recent
-else:
-    df_scada_source = df_scada_raw
-
-_ts_s = pd.Timestamp(start_date)
-_ts_e = pd.Timestamp(end_date) + pd.Timedelta(days=1)
-_t_src = df_scada_source[time_col]
-df_scada_filtered = df_scada_source[(_t_src >= _ts_s) & (_t_src < _ts_e)]
-df_scada_period = df_scada_filtered
-
-if dir_col and selected_dir_range != (0.0, 360.0):
-    df_scada_filtered = df_scada_filtered[(df_scada_filtered[selected_dir_col] >= selected_dir_range[0]) & (df_scada_filtered[selected_dir_col] <= selected_dir_range[1])]
-
-if temp_col and selected_temp_range and selected_temp_range != (min_t, max_t):
-    df_scada_filtered = df_scada_filtered[(df_scada_filtered[selected_temp_col] >= selected_temp_range[0]) & (df_scada_filtered[selected_temp_col] <= selected_temp_range[1])]
-
-# Hava Yoğunluğu, Meta Veri ve Merkezi Performans Pipeline (Single Source of Truth)
-meta_all = st.session_state.get('turbine_metadata', {})
-plant_meta = meta_all.get(active_plant, {})
-_mapping = st.session_state.get('pc_mapping', {})
-_curves = st.session_state.get('pc_curves', {})
-
-p_col = power_col[0]
-w_col = wind_col[0]
-
-from services.performance_pipeline import build_fleet_performance_snapshot
-_snapshot = build_fleet_performance_snapshot(
-    df_scada_period=df_scada_filtered,
-    active_plant=active_plant,
-    turbines=turbines,
-    wind_col=w_col,
-    power_col=p_col,
-    temp_col=temp_col[0] if temp_col else None,
-    time_col=time_col,
-    pc_mapping=_mapping,
-    pc_curves=_curves,
-    plant_meta=plant_meta,
-)
-
-use_density = _snapshot.use_density
-df_scada_filtered = _snapshot.df_clean
-turb_dev_map = _snapshot.turb_dev_map
-turb_net_map = _snapshot.turb_net_map
-turb_knee_dev_map = _snapshot.turb_knee_dev_map
-model_champions = _snapshot.model_champions
-model_turb_map = _snapshot.model_turb_map
-all_champions = _snapshot.all_champions
-
-if _snapshot.curtailment_intervals_count > 0:
-    st.info(f"⚡ **{_snapshot.curtailment_intervals_count} adet YAT/Curtailment talimat aralığı** güç eğrisi hesaplamalarından temizlendi.")
-
-# Toplam dönem saati
-total_days = (end_date - start_date).days + 1
-period_hours = float(total_days * 24.0)
-
-# Türbin nominal MW gücü (_curves varsa tam SCADA quantile taramasından kaçın)
-if _curves:
-    c_sample = list(_curves.values())[0]
-    rated_kw_default = c_sample[c_sample.columns[1]].max()
-else:
-    rated_kw_default = df_scada_raw[p_col].quantile(0.99)
-rated_mw_default = rated_kw_default / 1000.0
-
-# =========================================================================
 # PERFORMANS VE GÜÇ EĞRİSİ SEKME MENÜSÜ
 # =========================================================================
 perf_tab_options = [
@@ -249,8 +89,229 @@ active_perf_tab = render_horizontal_tabs(
     key="perf_active_tab_nav",
     default_tab=saved_perf_tab
 )
-st.markdown("<div style='margin-bottom: 16px;'></div>", unsafe_allow_html=True)
+st.markdown("<div style='margin-bottom: 14px;'></div>", unsafe_allow_html=True)
 st.session_state['perf_active_tab_nav'] = active_perf_tab
+
+# Kendi zaman penceresini / tam geçmiş SCADA verisini kullanan alt görünümler:
+# bu görünümlerde üstteki genel sıcaklık/tarih filtreleri gizlenir ve kullanılmayan
+# filo snapshot hesabı tamamen atlanır.
+SELF_WINDOWED_PC_VIEWS = frozenset({
+    "🔄 Müdahale Öncesi / Sonrası Karşılaştırması",
+    "📅 Çoklu Dönem Power Curve Karşılaştırması",
+    "📉 Bozulma & İyileşme Tarihi Tespiti",
+    "🚨 Toplu Bozulma & OEM Müdahale Tespiti",
+})
+_active_pc_subview = (
+    st.session_state.get("_pending_unified_pc_view_sel")
+    or st.session_state.get("unified_pc_view_sel")
+    or st.session_state.get("_saved_unified_pc_view")
+    or ""
+)
+_is_self_windowed_pc_view = (
+    active_perf_tab == "🔲 Power Curve Analizi"
+    and _active_pc_subview in SELF_WINDOWED_PC_VIEWS
+)
+_is_perf_grid_tab = (active_perf_tab == "📊 Türbin Bazlı Performans Tablosu")
+
+# Hava Yoğunluğu, Meta Veri ve Temel Sabitler
+meta_all = st.session_state.get('turbine_metadata', {})
+plant_meta = meta_all.get(active_plant, {})
+_mapping = st.session_state.get('pc_mapping', {})
+_curves = st.session_state.get('pc_curves', {})
+
+p_col = power_col[0]
+w_col = wind_col[0]
+
+if 'deleted_points' not in st.session_state:
+    st.session_state['deleted_points'] = set()
+
+if 'draft_reports' not in st.session_state:
+    st.session_state['draft_reports'] = []
+
+if _is_self_windowed_pc_view or _is_perf_grid_tab:
+    from services.performance_pipeline import resolve_session_flags
+    use_density, _, _ = resolve_session_flags(st.session_state)
+    if _is_perf_grid_tab:
+        # Sol menü / üst başlık tarih aralığını kullan; yön/sıcaklık filtresi ve ağır
+        # güç eğrisi snapshot hesabı SSOT günlük özet tablosunda gerekmediğinden atlanır.
+        _gp_dates = st.session_state.get('global_date_picker', (min_date, max_date))
+        if isinstance(_gp_dates, (tuple, list)) and len(_gp_dates) == 2:
+            start_date, end_date = _gp_dates[0], _gp_dates[1]
+        elif isinstance(_gp_dates, (tuple, list)) and len(_gp_dates) == 1:
+            start_date = end_date = _gp_dates[0]
+        else:
+            start_date, end_date = min_date, max_date
+        df_recent = st.session_state.get('df_scada_recent')
+        if df_recent is not None and not df_recent.empty and time_col in df_recent.columns and start_date >= df_recent[time_col].min().date():
+            _src_pg = df_recent
+        else:
+            _src_pg = df_scada_raw
+        _ts_s = pd.Timestamp(start_date)
+        _ts_e = pd.Timestamp(end_date) + pd.Timedelta(days=1)
+        _t_pg = _src_pg[time_col]
+        df_scada_period = _src_pg[(_t_pg >= _ts_s) & (_t_pg < _ts_e)]
+        df_scada_filtered = df_scada_period
+    else:
+        start_date, end_date = min_date, max_date
+        df_scada_filtered = pd.DataFrame()
+        df_scada_period = pd.DataFrame()
+    turb_dev_map = {}
+    turb_net_map = None
+    turb_knee_dev_map = {}
+    model_champions = {}
+    model_turb_map = {}
+    all_champions = []
+    removed_abnormal_rows = 0
+else:
+    # =========================================================================
+    # GENEL FİLTRELER
+    # =========================================================================
+    render_section_header("⚙️ Genel Analiz Filtreleri")
+    col_d, col_temp, col_date = st.columns(3)
+
+    if dir_col:
+        selected_dir_col = dir_col[0]
+        with col_d:
+            selected_dir_range = st.slider("Rüzgar Yönü Sektörü (°)", 0.0, 360.0, (0.0, 360.0), step=5.0, key=f"perf_dir_slider_{active_plant}")
+    else:
+        selected_dir_range = (0.0, 360.0)
+
+    if temp_col:
+        selected_temp_col = temp_col[0]
+        # Filter out extreme sensor glitches (e.g. 205°C) for realistic slider limits
+        _dq_low, _dq_high = _desc.get('temp_q_low'), _desc.get('temp_q_high')
+        if _dq_low is not None and _dq_high is not None:
+            q_low, q_high = float(_dq_low), float(_dq_high)
+        else:
+            q_low = float(df_scada_raw[selected_temp_col].quantile(0.0005))
+            q_high = float(df_scada_raw[selected_temp_col].quantile(0.9995))
+        min_t = float(max(-25.0, np.floor(q_low)))
+        max_t = float(min(55.0, np.ceil(q_high)))
+        with col_temp:
+            selected_temp_range = st.slider("Ortam Sıcaklığı (°C)", min_t, max_t, (min_t, max_t), step=1.0, key=f"perf_temp_slider_{active_plant}")
+    else:
+        selected_temp_range = None
+
+    default_pc_dates = st.session_state.get('global_date_picker', (min_date, max_date))
+
+    if 'pc_page_date_picker_widget' not in st.session_state:
+        st.session_state['pc_page_date_picker_widget'] = default_pc_dates
+
+    def on_pc_date_change():
+        _sd = st.session_state.get('pc_page_date_picker_widget')
+        if isinstance(_sd, (tuple, list)) and len(_sd) == 2:
+            from utils.date_filter_store import apply_custom_range
+            apply_custom_range(st.session_state, _sd, [],
+                               skip_keys=("pc_page_date_picker_widget",))
+
+    with col_date:
+        c_d1, c_d2 = st.columns([1, 1])
+        with c_d1:
+            selected_dates = st.date_input(
+                "Tarih Aralığı Seçiniz",
+                min_value=min_date,
+                max_value=max_date,
+                key="pc_page_date_picker_widget",
+                on_change=on_pc_date_change
+            )
+        with c_d2:
+            pass
+        filter_curtailment = st.session_state.get('use_curtailment_filter', True)
+
+    if isinstance(selected_dates, (tuple, list)) and len(selected_dates) >= 1:
+        pass
+    else:
+        selected_dates = default_pc_dates
+
+    # Filtrelenmiş Ana SCADA Verisi
+    if isinstance(selected_dates, (tuple, list)) and len(selected_dates) == 2:
+        start_date, end_date = selected_dates
+    elif isinstance(selected_dates, (tuple, list)) and len(selected_dates) == 1:
+        start_date, end_date = selected_dates[0], selected_dates[0]
+    else:
+        start_date, end_date = min_date, max_date
+
+    # Pencere kontrolü: Seçilen tarih aralığı bellekteki df_scada_raw'ın GERÇEK sınırlarını aşıyorsa parquet'den yükle
+    _tc = time_col
+    _raw_min = df_scada_raw[_tc].min().date() if (_tc in df_scada_raw.columns and not df_scada_raw.empty and pd.notna(df_scada_raw[_tc].min())) else None
+    _raw_max = df_scada_raw[_tc].max().date() if (_tc in df_scada_raw.columns and not df_scada_raw.empty and pd.notna(df_scada_raw[_tc].max())) else None
+    if _raw_min and _raw_max and (start_date < _raw_min or end_date > _raw_max):
+        from services.plant_data_service import load_scada_for_plant
+        _fresh_scada, _fresh_rec = load_scada_for_plant(
+            active_plant,
+            start_date=start_date.isoformat(),
+            end_date=end_date.isoformat()
+        )
+        if _fresh_scada is not None and not _fresh_scada.empty:
+            df_scada_raw = _fresh_scada
+            st.session_state['df_scada'] = _fresh_scada
+            if _fresh_rec is not None:
+                st.session_state['df_scada_recent'] = _fresh_rec
+            st.session_state['_loaded_range_start'] = start_date.isoformat()
+            st.session_state['_loaded_range_end'] = end_date.isoformat()
+
+    # Hızlı RAM önbelleği (df_scada_recent): İstenen tarih son 30 günün içindeyse 1M satır yerine 125K satırdan dilimle
+    df_recent = st.session_state.get('df_scada_recent')
+    if df_recent is not None and not df_recent.empty and time_col in df_recent.columns and start_date >= df_recent[time_col].min().date():
+        df_scada_source = df_recent
+    else:
+        df_scada_source = df_scada_raw
+
+    _ts_s = pd.Timestamp(start_date)
+    _ts_e = pd.Timestamp(end_date) + pd.Timedelta(days=1)
+    _t_src = df_scada_source[time_col]
+    df_scada_filtered = df_scada_source[(_t_src >= _ts_s) & (_t_src < _ts_e)]
+    df_scada_period = df_scada_filtered
+
+    if dir_col and selected_dir_range != (0.0, 360.0):
+        df_scada_filtered = df_scada_filtered[(df_scada_filtered[selected_dir_col] >= selected_dir_range[0]) & (df_scada_filtered[selected_dir_col] <= selected_dir_range[1])]
+
+    if temp_col and selected_temp_range and selected_temp_range != (min_t, max_t):
+        df_scada_filtered = df_scada_filtered[(df_scada_filtered[selected_temp_col] >= selected_temp_range[0]) & (df_scada_filtered[selected_temp_col] <= selected_temp_range[1])]
+
+    from services.performance_pipeline import build_fleet_performance_snapshot
+    _snapshot = build_fleet_performance_snapshot(
+        df_scada_period=df_scada_filtered,
+        active_plant=active_plant,
+        turbines=turbines,
+        wind_col=w_col,
+        power_col=p_col,
+        temp_col=temp_col[0] if temp_col else None,
+        time_col=time_col,
+        pc_mapping=_mapping,
+        pc_curves=_curves,
+        plant_meta=plant_meta,
+    )
+
+    use_density = _snapshot.use_density
+    df_scada_filtered = _snapshot.df_clean
+    turb_dev_map = _snapshot.turb_dev_map
+    turb_net_map = _snapshot.turb_net_map
+    turb_knee_dev_map = _snapshot.turb_knee_dev_map
+    model_champions = _snapshot.model_champions
+    model_turb_map = _snapshot.model_turb_map
+    all_champions = _snapshot.all_champions
+    removed_abnormal_rows = _snapshot.removed_abnormal_rows
+
+    if _snapshot.curtailment_intervals_count > 0:
+        st.info(f"⚡ **{_snapshot.curtailment_intervals_count} adet YAT/Curtailment talimat aralığı** güç eğrisi hesaplamalarından temizlendi.")
+    if getattr(_snapshot, "removed_suspected_curtailment_rows", 0) > 0:
+        st.caption(
+            f"🛡️ Auto/Suspected Filo Kısıntı Koruması: Etiketsiz **{_snapshot.suspected_curtailment_intervals_count} dönem** "
+            f"({_snapshot.removed_suspected_curtailment_rows:,} dilim) yalnızca güç eğrisi görünümünden temizlendi; üretim ve kayıp toplamları değişmedi."
+        )
+
+# Toplam dönem saati
+total_days = (end_date - start_date).days + 1
+period_hours = float(total_days * 24.0)
+
+# Türbin nominal MW gücü (_curves varsa tam SCADA quantile taramasından kaçın)
+if _curves:
+    c_sample = list(_curves.values())[0]
+    rated_kw_default = c_sample[c_sample.columns[1]].max()
+else:
+    rated_kw_default = df_scada_raw[p_col].quantile(0.99)
+rated_mw_default = rated_kw_default / 1000.0
 
 st.markdown("<div style='margin-bottom: 12px;'></div>", unsafe_allow_html=True)
 
@@ -291,7 +352,7 @@ tab_ctx = {
     'turb_dev_map': turb_dev_map,
     'turb_net_map': turb_net_map,
     'turb_knee_dev_map': turb_knee_dev_map,
-    'removed_abnormal_rows': _snapshot.removed_abnormal_rows,
+    'removed_abnormal_rows': removed_abnormal_rows,
     'model_champions': model_champions,
     'model_turb_map': model_turb_map,
     'all_champions': all_champions,

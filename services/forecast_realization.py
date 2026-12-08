@@ -11,10 +11,394 @@ import requests
 import numpy as np
 import pandas as pd
 from infrastructure.cache import safe_cache_data
-from loaders.column_resolver import resolve_wind_speed_col
+from loaders.column_resolver import resolve_scada_columns
 
 logger = logging.getLogger(__name__)
 DATA_DIR = os.path.join(os.path.dirname(os.path.dirname(__file__)), "data")
+
+
+def _resolve_scada_file_path(plant_id: str) -> str:
+    try:
+        from config.data_paths import oku_scada
+        return str(oku_scada(plant_id))
+    except Exception:
+        return os.path.join(DATA_DIR, "santraller", plant_id, "scada.parquet")
+
+
+def _resolve_icing_archive_path(plant_id: str) -> str:
+    try:
+        from config.data_paths import santral_dir
+        return str(santral_dir(plant_id) / "icing_archive.parquet")
+    except Exception:
+        return os.path.join(DATA_DIR, "santraller", plant_id, "icing_archive.parquet")
+
+
+def _resolve_event_file_path(plant_id: str) -> str:
+    try:
+        from config.data_paths import oku_event
+        return str(oku_event(plant_id))
+    except Exception:
+        return os.path.join(DATA_DIR, "santraller", plant_id, "events.parquet")
+
+
+def _resolve_aux_mtime(plant_id: str) -> float:
+    """Event Log ve majör duruş kayıtlarının son değişiklik zamanını döndürür (cache tazeleme)."""
+    mtimes = []
+    ev_p = _resolve_event_file_path(plant_id)
+    if ev_p and os.path.exists(ev_p):
+        mtimes.append(os.path.getmtime(ev_p))
+    try:
+        from config.data_paths import santral_dir
+        maj_p = str(santral_dir(plant_id) / "major_downtimes.json")
+        if os.path.exists(maj_p):
+            mtimes.append(os.path.getmtime(maj_p))
+    except Exception:
+        pass
+    return max(mtimes) if mtimes else 0.0
+
+
+_WEATHER_PRESERVE_KEYWORDS = (
+    "swds",
+    "high wind",
+    "wind speed",
+    "cut-out",
+    "cutout",
+    "storm",
+    "fırtına",
+    "firtina",
+    "turbulence",
+    "türbülans",
+    "ice",
+    "icing",
+    "buz",
+)
+
+
+def filter_non_weather_events_for_realization(
+    df: pd.DataFrame,
+    df_events: pd.DataFrame,
+    time_col: str,
+    turb_col: str,
+) -> pd.DataFrame:
+    """
+    Event Log'daki normal arıza/bakım/şebeke duruşlarını realizasyon eğitiminden çıkarır;
+    yüksek rüzgâr (17–25 m/s) SWDS High Wind / fırtına cut-out ve buzlanma (Environmental)
+    duruşlarını sahanın gerçek rüzgâr/iklim davranışını öğrenmek üzere KORUR.
+    """
+    if df is None or df.empty or df_events is None or df_events.empty:
+        return df
+    if time_col not in df.columns or turb_col not in df.columns:
+        return df
+
+    ev_turb_col = next((c for c in ("Turbine", "turb_id", "Turbine_Name") if c in df_events.columns), None)
+    ev_start_col = next((c for c in ("Time from", "Start Time", "Start", "TimeStamp") if c in df_events.columns), None)
+    ev_end_col = next((c for c in ("Time to", "End Time", "End") if c in df_events.columns), None)
+    if not (ev_turb_col and ev_start_col and ev_end_col):
+        return df
+
+    ev = df_events.copy()
+    ev["_s"] = pd.to_datetime(ev[ev_start_col], errors="coerce")
+    ev["_e"] = pd.to_datetime(ev[ev_end_col], errors="coerce")
+    ev = ev.dropna(subset=[ev_turb_col, "_s", "_e"])
+    if ev.empty:
+        return df
+
+    cat_series = (
+        ev["Category"].fillna("").astype(str).str.strip().str.lower()
+        if "Category" in ev.columns
+        else pd.Series("", index=ev.index)
+    )
+    txt_series = (
+        ev["Event text"].fillna("").astype(str).str.lower()
+        if "Event text" in ev.columns
+        else pd.Series("", index=ev.index)
+    )
+    is_weather_cat = cat_series.isin({"environmental", "normal çalışma", "normal calisma"})
+    is_weather_txt = pd.Series(False, index=ev.index)
+    for kw in _WEATHER_PRESERVE_KEYWORDS:
+        is_weather_txt |= txt_series.str.contains(kw, regex=False, na=False)
+
+    # Korunacaklar: Environmental veya yüksek rüzgâr/SWDS/cut-out/fırtına/buzlanma olayları
+    # Çıkarılacaklar: Manufacturer, Owner, Unscheduled/Scheduled maintenance, Utility vb.
+    ev_exclude = ev.loc[~(is_weather_cat | is_weather_txt)].copy()
+    if ev_exclude.empty:
+        return df
+
+    keep_mask = np.ones(len(df), dtype=bool)
+    ts_ns = pd.to_datetime(df[time_col], errors="coerce").to_numpy(dtype="datetime64[ns]")
+    turb_groups = df.groupby(turb_col, sort=False).indices
+
+    for mt, ev_grp in ev_exclude.groupby(ev_turb_col, sort=False):
+        idx_pos = turb_groups.get(str(mt).strip())
+        if idx_pos is None:
+            idx_pos = turb_groups.get(mt)
+        if idx_pos is None or len(idx_pos) == 0:
+            continue
+        t_sub = ts_ns[idx_pos]
+        valid_ts = ~np.isnat(t_sub)
+        if not valid_ts.any():
+            continue
+        order = np.argsort(t_sub[valid_ts])
+        t_sorted = t_sub[valid_ts][order]
+
+        starts = ev_grp["_s"].to_numpy(dtype="datetime64[ns]")
+        ends = ev_grp["_e"].to_numpy(dtype="datetime64[ns]")
+        l_idx = np.searchsorted(t_sorted, starts, side="left")
+        r_idx = np.searchsorted(t_sorted, ends, side="right")
+        valid_ev = r_idx > l_idx
+        if not valid_ev.any():
+            continue
+
+        diff_arr = np.zeros(len(t_sorted) + 1, dtype=np.int32)
+        np.add.at(diff_arr, l_idx[valid_ev], 1)
+        np.add.at(diff_arr, r_idx[valid_ev], -1)
+        hit_sorted = np.cumsum(diff_arr[:-1]) > 0
+        if hit_sorted.any():
+            hit_valid = np.zeros(len(order), dtype=bool)
+            hit_valid[order] = hit_sorted
+            hit_pos = np.asarray(idx_pos)[valid_ts][hit_valid]
+            keep_mask[hit_pos] = False
+
+    return df.loc[keep_mask]
+
+
+def filter_active_power_limit_mask(
+    df: pd.DataFrame,
+    limit_col: str,
+    turb_col: str,
+    rated_kw_by_turb: dict,
+    min_active_limit_kw: float = 50.0,
+    margin_kw: float = 25.0,
+    theo_kw: np.ndarray = None,
+) -> np.ndarray:
+    """
+    Aktif SCADA güç limiti (`ActivePowerLimit_kW`) bulunan ve türbinin o anki
+    teorik gücünün (yoksa nominal gücünün) anlamlı biçimde altında olan kısıtlı
+    dilimleri True olarak işaretler. Vestas'ta normal çalışmada gelen dinamik
+    takip limitlerini (`ActivePower + ~300 kW`) kısıt saymaz.
+    """
+    n = len(df)
+    if not limit_col or limit_col not in df.columns or n == 0:
+        return np.zeros(n, dtype=bool)
+    lim_arr = pd.to_numeric(df[limit_col], errors="coerce").to_numpy(dtype=float)
+    if theo_kw is not None and len(theo_kw) == n:
+        ref_arr = np.asarray(theo_kw, dtype=float)
+    elif rated_kw_by_turb:
+        ref_arr = df[turb_col].map(rated_kw_by_turb).to_numpy(dtype=float)
+    else:
+        return np.zeros(n, dtype=bool)
+    return (
+        np.isfinite(lim_arr)
+        & np.isfinite(ref_arr)
+        & (lim_arr > float(min_active_limit_kw))
+        & (lim_arr < (ref_arr - float(margin_kw)))
+    )
+
+
+def _prepare_realization_scada_frame(
+    plant_id: str,
+    scada_path: str,
+    require_time: bool = False,
+    icing_df_loader=None,
+) -> pd.DataFrame:
+    """
+    Realizasyon profili ve Düzey 2 buzlanma matrisi için ortak SCADA yükleme,
+    YAT/Majör/Gap_Filled filtreleme, sıcaklık yoğunluk normalizasyonu ve
+    katalog teorik güç interpolasyonu adımlarını tek noktadan yürütür.
+    """
+    import pyarrow.parquet as pq
+    from loaders.metadata_loader import (
+        filter_curtailment_scada,
+        load_power_curve_master,
+        load_turbine_metadata,
+        resolve_turbine_meta,
+    )
+    from calculators.atmospheric import normalize_wind_speed_iec
+    from domain.operational_limits import resolve_reference_density
+
+    schema_cols = pq.read_schema(scada_path).names
+    schema = resolve_scada_columns(schema_cols, plant_id=plant_id)
+    t_col = schema.time_col
+    w_col = schema.wind_col
+    p_col = schema.power_col
+    tmp_col = schema.temp_col
+    turb_col = schema.turbine_col or ("Turbine" if "Turbine" in schema_cols else None)
+
+    if not (w_col and p_col and turb_col):
+        return pd.DataFrame()
+    if require_time and not t_col:
+        return pd.DataFrame()
+
+    limit_col = (
+        "ActivePowerLimit_kW"
+        if "ActivePowerLimit_kW" in schema_cols
+        else next((c for c in schema_cols if "activepowerlimit" in str(c).lower()), None)
+    )
+
+    read_cols = [turb_col, w_col, p_col]
+    if t_col and t_col not in read_cols:
+        read_cols.append(t_col)
+    if tmp_col and tmp_col not in read_cols:
+        read_cols.append(tmp_col)
+    if limit_col and limit_col not in read_cols:
+        read_cols.append(limit_col)
+    if "Gap_Filled" in schema_cols and "Gap_Filled" not in read_cols:
+        read_cols.append("Gap_Filled")
+
+    df = pd.read_parquet(scada_path, columns=read_cols)
+    if df is None or df.empty:
+        return pd.DataFrame()
+
+    if "Gap_Filled" in df.columns:
+        df = df.loc[~df["Gap_Filled"].fillna(False).astype(bool)]
+        if df.empty:
+            return pd.DataFrame()
+
+    if t_col and t_col in df.columns:
+        df[t_col] = pd.to_datetime(df[t_col], errors="coerce")
+        if require_time:
+            df = df.dropna(subset=[t_col])
+            if df.empty:
+                return pd.DataFrame()
+
+    df_ice = None
+    if icing_df_loader is not None and t_col:
+        min_d = df[t_col].min().strftime("%Y-%m-%d")
+        max_d = df[t_col].max().strftime("%Y-%m-%d")
+        df_ice = icing_df_loader(plant_id, min_d, max_d)
+        if df_ice is None or df_ice.empty:
+            return pd.DataFrame()
+
+    # 1. YAT / Curtailment aralıklarını çıkar (şebeke kısıntıları saha realizasyonunu bozmasın)
+    if t_col and t_col in df.columns:
+        try:
+            df = filter_curtailment_scada(df, time_col=t_col, plant_name=plant_id)
+        except Exception as ex_c:
+            logger.debug("Realizasyon YAT filtresi atlandı (%s): %s", plant_id, ex_c)
+
+        # 2. Uzun süreli Majör Komponent Hasarlarını çıkar
+        try:
+            from repositories.major_downtime_repo import list_major_downtimes
+            df_maj = list_major_downtimes(plant_id=plant_id, include_archived=True)
+            if df_maj is not None and not df_maj.empty:
+                keep_mask = np.ones(len(df), dtype=bool)
+                ts_vals = df[t_col].to_numpy()
+                turb_vals = df[turb_col].astype(str).to_numpy()
+                now_ts = pd.Timestamp.now()
+                for _, mr in df_maj.iterrows():
+                    mt = str(mr.get("turbine") or "").strip()
+                    ms = pd.to_datetime(mr.get("start_ts"), errors="coerce")
+                    me = pd.to_datetime(mr.get("end_ts"), errors="coerce")
+                    if pd.isna(ms) or not mt:
+                        continue
+                    if pd.isna(me):
+                        me = now_ts
+                    in_maj = (turb_vals == mt) & (ts_vals >= ms.to_datetime64()) & (ts_vals <= me.to_datetime64())
+                    keep_mask &= ~in_maj
+                df = df.loc[keep_mask]
+        except Exception as ex_m:
+            logger.debug("Realizasyon majör filtresi atlandı (%s): %s", plant_id, ex_m)
+
+        # 3. Event Log normal arıza / bakım / şebeke duruşlarını çıkar (SWDS High Wind / fırtına cut-out korunur)
+        try:
+            ev_path = _resolve_event_file_path(plant_id)
+            if ev_path and os.path.exists(ev_path):
+                import pyarrow.parquet as pq_ev
+                ev_avail = set(pq_ev.read_schema(ev_path).names)
+                ev_cols = [c for c in ("Turbine", "Category", "Event text", "Time from", "Time to") if c in ev_avail]
+                if len(ev_cols) >= 3:
+                    df_ev = pd.read_parquet(ev_path, columns=ev_cols)
+                    df = filter_non_weather_events_for_realization(df, df_ev, time_col=t_col, turb_col=turb_col)
+        except Exception as ex_ev:
+            logger.debug("Realizasyon Event Log filtresi atlandı (%s): %s", plant_id, ex_ev)
+
+    w_num = pd.to_numeric(df[w_col], errors="coerce").to_numpy(dtype=float)
+    p_num = pd.to_numeric(df[p_col], errors="coerce").to_numpy(dtype=float)
+    valid = np.isfinite(w_num) & np.isfinite(p_num) & (w_num >= 0.0) & (w_num <= 40.0)
+    if not valid.any():
+        return pd.DataFrame()
+
+    df_v = df.loc[valid].copy()
+    if df_ice is not None and t_col:
+        df_v["_hour_ts"] = df_v[t_col].dt.floor("h")
+        ice_map = df_ice.set_index("Hour_TS")["icing_risk_pct"]
+        df_v["_icing_pct"] = df_v["_hour_ts"].map(ice_map)
+        df_v = df_v.dropna(subset=["_icing_pct"])
+        if df_v.empty:
+            return pd.DataFrame()
+
+    w_arr = pd.to_numeric(df_v[w_col], errors="coerce").to_numpy(dtype=float)
+    p_arr = pd.to_numeric(df_v[p_col], errors="coerce").to_numpy(dtype=float)
+    tmp_arr = (
+        pd.to_numeric(df_v[tmp_col], errors="coerce").to_numpy(dtype=float)
+        if (tmp_col and tmp_col in df_v.columns)
+        else None
+    )
+
+    mapping_all, curves = load_power_curve_master()
+    mapping = (mapping_all or {}).get(plant_id, {}) or {}
+    meta_all = load_turbine_metadata() or {}
+    plant_meta = meta_all.get(plant_id, {}) or {}
+
+    theo_arr = np.full(len(df_v), np.nan, dtype=float)
+    w_norm_arr = w_arr.copy()
+    rated_kw_by_turb = {}
+
+    for t_code, idx_pos in df_v.groupby(turb_col, sort=False).indices.items():
+        pc_id = mapping.get(t_code)
+        if not pc_id:
+            digits = "".join(filter(str.isdigit, str(t_code)))
+            for k_m, v_m in mapping.items():
+                if "".join(filter(str.isdigit, str(k_m))) == digits and digits:
+                    pc_id = v_m
+                    break
+        if not pc_id or pc_id not in curves:
+            continue
+        d_pc = curves[pc_id]
+        cw = pd.to_numeric(d_pc[d_pc.columns[0]], errors="coerce").to_numpy(dtype=float)
+        cp = pd.to_numeric(d_pc[d_pc.columns[1]], errors="coerce").to_numpy(dtype=float)
+        ok_c = np.isfinite(cw) & np.isfinite(cp)
+        cw, cp = cw[ok_c], cp[ok_c]
+        if len(cw) == 0:
+            continue
+        ord_c = np.argsort(cw)
+        cw, cp = cw[ord_c], cp[ord_c]
+        rated_kw_by_turb[t_code] = float(np.max(cp))
+
+        w_sub = w_arr[idx_pos]
+        if tmp_arr is not None:
+            t_meta = resolve_turbine_meta(plant_meta, t_code) or {}
+            h_alt = float(t_meta.get("total_hub_altitude_m", 550.0))
+            rho_ref = resolve_reference_density(t_meta)
+            w_sub = normalize_wind_speed_iec(w_sub, tmp_arr[idx_pos], hub_altitude_m=h_alt, rho_ref=rho_ref)
+            w_norm_arr[idx_pos] = w_sub
+
+        theo_arr[idx_pos] = np.interp(w_sub, cw, cp, left=0.0, right=0.0)
+
+    # 4. Aktif SCADA güç limiti (ActivePowerLimit_kW < Theo_kW - 25 kW) altındaki dilimleri çıkar
+    lim_mask = filter_active_power_limit_mask(
+        df_v,
+        limit_col=limit_col,
+        turb_col=turb_col,
+        rated_kw_by_turb=rated_kw_by_turb,
+        theo_kw=theo_arr,
+    )
+    ok_t = np.isfinite(theo_arr) & np.isfinite(w_norm_arr) & (~lim_mask)
+    if not ok_t.any():
+        return pd.DataFrame()
+
+    out = pd.DataFrame(
+        {
+            "Wind_Bin": np.floor(w_norm_arr[ok_t] + 0.5).astype(int),
+            "P_Act": np.maximum(0.0, p_arr[ok_t]),
+            "P_Theo": theo_arr[ok_t],
+            "Is_Stop": (p_arr[ok_t] <= 0.0).astype(float),
+        }
+    )
+    if "_icing_pct" in df_v.columns:
+        out["Icing_Band"] = icing_band_from_pct(df_v["_icing_pct"].to_numpy(dtype=float)[ok_t])
+    return out
+
 
 def _load_realization_profile_cached_impl(
     plant_id: str,
@@ -41,139 +425,10 @@ def _load_realization_profile_cached_impl(
         return pd.DataFrame(columns=cols_out)
 
     try:
-        import pyarrow.parquet as pq
-        from loaders.metadata_loader import (
-            filter_curtailment_scada,
-            load_power_curve_master,
-            load_turbine_metadata,
-            resolve_turbine_meta,
-        )
-        from calculators.atmospheric import normalize_wind_speed_iec
-        from domain.operational_limits import resolve_reference_density
-
-        schema_cols = pq.read_schema(scada_path).names
-        t_col = next((c for c in schema_cols if any(k in c.lower() for k in ("time", "tarih", "date"))), None)
-        w_col = resolve_wind_speed_col(schema_cols)
-        _pwr_ex = ("possible", "reactive", "reaktif", "limit", "derate", "state", "time", "setpoint", "curtail")
-        p_col = next(
-            (c for c in schema_cols if any(k in c.lower() for k in ("active power", "aktif güç", "active_power", "total active power", "grid production power", "power avg")) and not any(ex in c.lower() for ex in _pwr_ex)),
-            None,
-        )
-        tmp_col = next((c for c in schema_cols if any(k in c.lower() for k in ("ambient temp", "ortam sıcak", "temp avg", "temperature")) and "bear" not in c.lower() and "gen" not in c.lower() and "gear" not in c.lower()), None)
-        if not (w_col and p_col and "Turbine" in schema_cols):
+        agg_df = _prepare_realization_scada_frame(plant_id, scada_path, require_time=False)
+        if agg_df.empty:
             return pd.DataFrame(columns=cols_out)
 
-        read_cols = ["Turbine", w_col, p_col]
-        if t_col and t_col not in read_cols:
-            read_cols.append(t_col)
-        if tmp_col and tmp_col not in read_cols:
-            read_cols.append(tmp_col)
-
-        df = pd.read_parquet(scada_path, columns=read_cols)
-        if df is None or df.empty:
-            return pd.DataFrame(columns=cols_out)
-
-        # 1. YAT / Curtailment aralıklarını çıkar (şebeke kısıntıları saha realizasyonunu bozmasın)
-        if t_col and t_col in df.columns:
-            df[t_col] = pd.to_datetime(df[t_col], errors="coerce")
-            try:
-                df = filter_curtailment_scada(df, time_col=t_col, plant_name=plant_id)
-            except Exception as ex_c:
-                logger.debug("Realizasyon profilinde YAT filtresi atlandı (%s): %s", plant_id, ex_c)
-
-            # 2. Uzun süreli Majör Komponent Hasarlarını çıkar (dişli/jeneratör bekleme süreleri fırtına duruşu değildir)
-            try:
-                from repositories.major_downtime_repo import list_major_downtimes
-                df_maj = list_major_downtimes(plant_id=plant_id, include_archived=True)
-                if df_maj is not None and not df_maj.empty:
-                    keep_mask = np.ones(len(df), dtype=bool)
-                    ts_vals = df[t_col].to_numpy()
-                    turb_vals = df["Turbine"].astype(str).to_numpy()
-                    now_ts = pd.Timestamp.now()
-                    for _, mr in df_maj.iterrows():
-                        mt = str(mr.get("turbine") or "").strip()
-                        ms = pd.to_datetime(mr.get("start_ts"), errors="coerce")
-                        me = pd.to_datetime(mr.get("end_ts"), errors="coerce")
-                        if pd.isna(ms) or not mt:
-                            continue
-                        if pd.isna(me):
-                            me = now_ts
-                        in_maj = (turb_vals == mt) & (ts_vals >= ms.to_datetime64()) & (ts_vals <= me.to_datetime64())
-                        keep_mask &= ~in_maj
-                    df = df.loc[keep_mask]
-            except Exception as ex_m:
-                logger.debug("Realizasyon profilinde majör filtre atlandı (%s): %s", plant_id, ex_m)
-
-        w_num = pd.to_numeric(df[w_col], errors="coerce").to_numpy(dtype=float)
-        p_num = pd.to_numeric(df[p_col], errors="coerce").to_numpy(dtype=float)
-        valid = np.isfinite(w_num) & np.isfinite(p_num) & (w_num >= 0.0) & (w_num <= 40.0)
-        if not valid.any():
-            return pd.DataFrame(columns=cols_out)
-
-        df_v = df.loc[valid].copy()
-        w_arr = w_num[valid]
-        p_arr = p_num[valid]
-        tmp_arr = (
-            pd.to_numeric(df_v[tmp_col], errors="coerce").to_numpy(dtype=float)
-            if (tmp_col and tmp_col in df_v.columns)
-            else None
-        )
-
-        mapping_all, curves = load_power_curve_master()
-        mapping = (mapping_all or {}).get(plant_id, {}) or {}
-        meta_all = load_turbine_metadata() or {}
-        plant_meta = meta_all.get(plant_id, {}) or {}
-
-        theo_arr = np.full(len(df_v), np.nan, dtype=float)
-        w_norm_arr = w_arr.copy()
-
-        for t_code, idx_pos in df_v.groupby("Turbine", sort=False).indices.items():
-            pc_id = mapping.get(t_code)
-            if not pc_id:
-                digits = "".join(filter(str.isdigit, str(t_code)))
-                for k_m, v_m in mapping.items():
-                    if "".join(filter(str.isdigit, str(k_m))) == digits and digits:
-                        pc_id = v_m
-                        break
-            if not pc_id or pc_id not in curves:
-                continue
-            d_pc = curves[pc_id]
-            cw = pd.to_numeric(d_pc[d_pc.columns[0]], errors="coerce").to_numpy(dtype=float)
-            cp = pd.to_numeric(d_pc[d_pc.columns[1]], errors="coerce").to_numpy(dtype=float)
-            ok_c = np.isfinite(cw) & np.isfinite(cp)
-            cw, cp = cw[ok_c], cp[ok_c]
-            if len(cw) == 0:
-                continue
-            ord_c = np.argsort(cw)
-            cw, cp = cw[ord_c], cp[ord_c]
-
-            w_sub = w_arr[idx_pos]
-            if tmp_arr is not None:
-                t_meta = resolve_turbine_meta(plant_meta, t_code) or {}
-                h_alt = float(t_meta.get("total_hub_altitude_m", 550.0))
-                rho_ref = resolve_reference_density(t_meta)
-                w_sub = normalize_wind_speed_iec(w_sub, tmp_arr[idx_pos], hub_altitude_m=h_alt, rho_ref=rho_ref)
-                w_norm_arr[idx_pos] = w_sub
-
-            theo_arr[idx_pos] = np.interp(w_sub, cw, cp, left=0.0, right=0.0)
-
-        ok_t = np.isfinite(theo_arr) & np.isfinite(w_norm_arr)
-        if not ok_t.any():
-            return pd.DataFrame(columns=cols_out)
-
-        w_bin = np.floor(w_norm_arr[ok_t] + 0.5).astype(int)
-        p_act_pos = np.maximum(0.0, p_arr[ok_t])
-        is_stop = (p_arr[ok_t] <= 0.0).astype(float)
-        p_th = theo_arr[ok_t]
-
-        agg_df = pd.DataFrame(
-            {
-                "Wind_Bin": w_bin,
-                "P_Act": p_act_pos,
-                "P_Theo": p_th,
-                "Is_Stop": is_stop,
-            }
-        )
         g = (
             agg_df.groupby("Wind_Bin", as_index=False)
             .agg(
@@ -206,7 +461,9 @@ def _compute_empirical_realization_profile_cached(
     scada_path: str,
     scada_mtime: float,
     min_samples_per_bin: int = 36,
+    aux_mtime: float = 0.0,
 ) -> pd.DataFrame:
+    del aux_mtime
     return _load_realization_profile_cached_impl(
         plant_id=plant_id,
         scada_path=scada_path,
@@ -220,17 +477,15 @@ def compute_empirical_realization_profile(
     min_samples_per_bin: int = 36,
 ) -> pd.DataFrame:
     """Santral için önbellekli (mtime duyarlı) 1 m/s saha realizasyon profilini döndürür."""
-    try:
-        from config.data_paths import oku_santral
-        scada_path = str(oku_santral(plant_id, "scada.parquet"))
-    except Exception:
-        scada_path = os.path.join("data", "santraller", plant_id, "scada.parquet")
+    scada_path = _resolve_scada_file_path(plant_id)
     mtime = os.path.getmtime(scada_path) if os.path.exists(scada_path) else 0.0
+    aux_mt = _resolve_aux_mtime(plant_id)
     return _compute_empirical_realization_profile_cached(
         plant_id=plant_id,
         scada_path=scada_path,
         scada_mtime=mtime,
         min_samples_per_bin=int(min_samples_per_bin),
+        aux_mtime=aux_mt,
     )
 
 
@@ -298,11 +553,7 @@ def fetch_or_load_icing_archive(
     eksikse Open-Meteo Archive API'den tek seferde çekip atomik kaydeder.
     """
     cols_arc = ["Hour_TS", "temperature_2m", "relative_humidity_2m", "dew_point_2m", "icing_risk_pct"]
-    try:
-        from config.data_paths import oku_santral
-        arc_path = str(oku_santral(plant_id, "icing_archive.parquet"))
-    except Exception:
-        arc_path = os.path.join(DATA_DIR, "santraller", plant_id, "icing_archive.parquet")
+    arc_path = _resolve_icing_archive_path(plant_id)
 
     df_existing = pd.DataFrame(columns=cols_arc)
     if os.path.exists(arc_path):
@@ -412,153 +663,15 @@ def _load_icing_realization_matrix_impl(
         return pd.DataFrame(columns=cols_out)
 
     try:
-        import pyarrow.parquet as pq
-        from loaders.metadata_loader import (
-            filter_curtailment_scada,
-            load_power_curve_master,
-            load_turbine_metadata,
-            resolve_turbine_meta,
+        agg_df = _prepare_realization_scada_frame(
+            plant_id,
+            scada_path,
+            require_time=True,
+            icing_df_loader=fetch_or_load_icing_archive,
         )
-        from calculators.atmospheric import normalize_wind_speed_iec
-        from domain.operational_limits import resolve_reference_density
-
-        schema_cols = pq.read_schema(scada_path).names
-        t_col = next((c for c in schema_cols if any(k in c.lower() for k in ("time", "tarih", "date"))), None)
-        w_col = resolve_wind_speed_col(schema_cols)
-        _pwr_ex = ("possible", "reactive", "reaktif", "limit", "derate", "state", "time", "setpoint", "curtail")
-        p_col = next(
-            (c for c in schema_cols if any(k in c.lower() for k in ("active power", "aktif güç", "active_power", "total active power", "grid production power", "power avg")) and not any(ex in c.lower() for ex in _pwr_ex)),
-            None,
-        )
-        tmp_col = next((c for c in schema_cols if any(k in c.lower() for k in ("ambient temp", "ortam sıcak", "temp avg", "temperature")) and "bear" not in c.lower() and "gen" not in c.lower() and "gear" not in c.lower()), None)
-        if not (t_col and w_col and p_col and "Turbine" in schema_cols):
+        if agg_df.empty or "Icing_Band" not in agg_df.columns:
             return pd.DataFrame(columns=cols_out)
 
-        read_cols = [t_col, "Turbine", w_col, p_col]
-        if tmp_col and tmp_col not in read_cols:
-            read_cols.append(tmp_col)
-
-        df = pd.read_parquet(scada_path, columns=read_cols)
-        if df is None or df.empty:
-            return pd.DataFrame(columns=cols_out)
-
-        df[t_col] = pd.to_datetime(df[t_col], errors="coerce")
-        df = df.dropna(subset=[t_col])
-        if df.empty:
-            return pd.DataFrame(columns=cols_out)
-
-        min_d = df[t_col].min().strftime("%Y-%m-%d")
-        max_d = df[t_col].max().strftime("%Y-%m-%d")
-        df_ice = fetch_or_load_icing_archive(plant_id, min_d, max_d)
-        if df_ice is None or df_ice.empty:
-            return pd.DataFrame(columns=cols_out)
-
-        try:
-            df = filter_curtailment_scada(df, time_col=t_col, plant_name=plant_id)
-        except Exception as ex_c:
-            logger.debug("Buzlanma matrisi YAT filtresi atlandı (%s): %s", plant_id, ex_c)
-
-        try:
-            from repositories.major_downtime_repo import list_major_downtimes
-            df_maj = list_major_downtimes(plant_id=plant_id, include_archived=True)
-            if df_maj is not None and not df_maj.empty:
-                keep_mask = np.ones(len(df), dtype=bool)
-                ts_vals = df[t_col].to_numpy()
-                turb_vals = df["Turbine"].astype(str).to_numpy()
-                now_ts = pd.Timestamp.now()
-                for _, mr in df_maj.iterrows():
-                    mt = str(mr.get("turbine") or "").strip()
-                    ms = pd.to_datetime(mr.get("start_ts"), errors="coerce")
-                    me = pd.to_datetime(mr.get("end_ts"), errors="coerce")
-                    if pd.isna(ms) or not mt:
-                        continue
-                    if pd.isna(me):
-                        me = now_ts
-                    in_maj = (turb_vals == mt) & (ts_vals >= ms.to_datetime64()) & (ts_vals <= me.to_datetime64())
-                    keep_mask &= ~in_maj
-                df = df.loc[keep_mask]
-        except Exception as ex_m:
-            logger.debug("Buzlanma matrisi majör filtresi atlandı (%s): %s", plant_id, ex_m)
-
-        w_num = pd.to_numeric(df[w_col], errors="coerce").to_numpy(dtype=float)
-        p_num = pd.to_numeric(df[p_col], errors="coerce").to_numpy(dtype=float)
-        valid = np.isfinite(w_num) & np.isfinite(p_num) & (w_num >= 0.0) & (w_num <= 40.0)
-        if not valid.any():
-            return pd.DataFrame(columns=cols_out)
-
-        df_v = df.loc[valid].copy()
-        df_v["_hour_ts"] = df_v[t_col].dt.floor("h")
-        ice_map = df_ice.set_index("Hour_TS")["icing_risk_pct"]
-        df_v["_icing_pct"] = df_v["_hour_ts"].map(ice_map)
-        df_v = df_v.dropna(subset=["_icing_pct"])
-        if df_v.empty:
-            return pd.DataFrame(columns=cols_out)
-
-        w_arr = pd.to_numeric(df_v[w_col], errors="coerce").to_numpy(dtype=float)
-        p_arr = pd.to_numeric(df_v[p_col], errors="coerce").to_numpy(dtype=float)
-        tmp_arr = (
-            pd.to_numeric(df_v[tmp_col], errors="coerce").to_numpy(dtype=float)
-            if (tmp_col and tmp_col in df_v.columns)
-            else None
-        )
-
-        mapping_all, curves = load_power_curve_master()
-        mapping = (mapping_all or {}).get(plant_id, {}) or {}
-        meta_all = load_turbine_metadata() or {}
-        plant_meta = meta_all.get(plant_id, {}) or {}
-
-        theo_arr = np.full(len(df_v), np.nan, dtype=float)
-        w_norm_arr = w_arr.copy()
-
-        for t_code, idx_pos in df_v.groupby("Turbine", sort=False).indices.items():
-            pc_id = mapping.get(t_code)
-            if not pc_id:
-                digits = "".join(filter(str.isdigit, str(t_code)))
-                for k_m, v_m in mapping.items():
-                    if "".join(filter(str.isdigit, str(k_m))) == digits and digits:
-                        pc_id = v_m
-                        break
-            if not pc_id or pc_id not in curves:
-                continue
-            d_pc = curves[pc_id]
-            cw = pd.to_numeric(d_pc[d_pc.columns[0]], errors="coerce").to_numpy(dtype=float)
-            cp = pd.to_numeric(d_pc[d_pc.columns[1]], errors="coerce").to_numpy(dtype=float)
-            ok_c = np.isfinite(cw) & np.isfinite(cp)
-            cw, cp = cw[ok_c], cp[ok_c]
-            if len(cw) == 0:
-                continue
-            ord_c = np.argsort(cw)
-            cw, cp = cw[ord_c], cp[ord_c]
-
-            w_sub = w_arr[idx_pos]
-            if tmp_arr is not None:
-                t_meta = resolve_turbine_meta(plant_meta, t_code) or {}
-                h_alt = float(t_meta.get("total_hub_altitude_m", 550.0))
-                rho_ref = resolve_reference_density(t_meta)
-                w_sub = normalize_wind_speed_iec(w_sub, tmp_arr[idx_pos], hub_altitude_m=h_alt, rho_ref=rho_ref)
-                w_norm_arr[idx_pos] = w_sub
-
-            theo_arr[idx_pos] = np.interp(w_sub, cw, cp, left=0.0, right=0.0)
-
-        ok_t = np.isfinite(theo_arr) & np.isfinite(w_norm_arr)
-        if not ok_t.any():
-            return pd.DataFrame(columns=cols_out)
-
-        w_bin = np.floor(w_norm_arr[ok_t] + 0.5).astype(int)
-        i_band = icing_band_from_pct(df_v["_icing_pct"].to_numpy(dtype=float)[ok_t])
-        p_act_pos = np.maximum(0.0, p_arr[ok_t])
-        is_stop = (p_arr[ok_t] <= 0.0).astype(float)
-        p_th = theo_arr[ok_t]
-
-        agg_df = pd.DataFrame(
-            {
-                "Wind_Bin": w_bin,
-                "Icing_Band": i_band,
-                "P_Act": p_act_pos,
-                "P_Theo": p_th,
-                "Is_Stop": is_stop,
-            }
-        )
         g = (
             agg_df.groupby(["Wind_Bin", "Icing_Band"], as_index=False)
             .agg(
@@ -588,7 +701,9 @@ def _compute_icing_realization_matrix_cached(
     scada_path: str,
     scada_mtime: float,
     min_samples_per_cell: int = 36,
+    aux_mtime: float = 0.0,
 ) -> pd.DataFrame:
+    del aux_mtime
     return _load_icing_realization_matrix_impl(
         plant_id=plant_id,
         scada_path=scada_path,
@@ -602,17 +717,15 @@ def compute_icing_realization_matrix(
     min_samples_per_cell: int = 36,
 ) -> pd.DataFrame:
     """Santral için önbellekli Düzey 2 (Rüzgâr × Buzlanma Riski) realizasyon matrisini döndürür."""
-    try:
-        from config.data_paths import oku_santral
-        scada_path = str(oku_santral(plant_id, "scada.parquet"))
-    except Exception:
-        scada_path = os.path.join("data", "santraller", plant_id, "scada.parquet")
+    scada_path = _resolve_scada_file_path(plant_id)
     mtime = os.path.getmtime(scada_path) if os.path.exists(scada_path) else 0.0
+    aux_mt = _resolve_aux_mtime(plant_id)
     return _compute_icing_realization_matrix_cached(
         plant_id=plant_id,
         scada_path=scada_path,
         scada_mtime=mtime,
         min_samples_per_cell=int(min_samples_per_cell),
+        aux_mtime=aux_mt,
     )
 
 

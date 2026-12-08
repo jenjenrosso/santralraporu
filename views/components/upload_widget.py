@@ -176,6 +176,13 @@ def process_uploaded_files(
     from processing.scada.vestas_multisheet import is_vestas_multisheet_excel
     from processing.scada.nordex_csv import is_nordex_scada_csv
 
+    from views.components.upload_overlay import (
+        render_pending_upload_result_modal,
+        render_upload_overlay,
+        set_upload_result_modal,
+    )
+    overlay_slot = st.empty()
+
     processed_any = False
     scada_done = False
     parts_loaded = []
@@ -239,6 +246,7 @@ def process_uploaded_files(
                 else:
                     st.session_state.pop('upload_temp_warning', None)
                 st_box.write("2/3 SCADA birleştiriliyor ve diske yazılıyor...")
+                render_upload_overlay(overlay_slot, "⏳ SCADA Verisi Yükleniyor...", "2/3 SCADA birleştiriliyor ve diske yazılıyor...")
                 st.session_state['df_scada'] = ingest_scada_dataframe(
                     df_scada_raw,
                     active_plant,
@@ -251,7 +259,10 @@ def process_uploaded_files(
                 scada_done = True
                 st_box.update(label="✅ SCADA verisi diske kaydedildi, özetler hazırlanıyor...", state="running")
         except Exception as e:
+            overlay_slot.empty()
             target_ui.error(f"SCADA dosyası işlenirken hata oluştu: {e}")
+            set_upload_result_modal("error", "SCADA Yükleme Başarısız", f"SCADA dosyası işlenirken hata oluştu:\n\n`{e}`")
+            render_pending_upload_result_modal()
 
     if event_file:
         try:
@@ -292,6 +303,7 @@ def process_uploaded_files(
         clear_upload_caches(active_plant)
         try:
             from services.ingestion_service import prebuild_plant_summaries
+            render_upload_overlay(overlay_slot, "⏳ Özetler Hazırlanıyor...", "3/3 Günlük özet ve yoğunluk dosyaları güncelleniyor...")
             with st.spinner("Günlük özet ve yoğunluk dosyaları önceden hazırlanıyor (sonraki sayfa geçişleri için)..."):
                 prebuild_plant_summaries(
                     active_plant,
@@ -310,15 +322,21 @@ def process_uploaded_files(
             except Exception as _ex_mdr:
                 logger.debug("Majör duruş otomatik yenileme atlandı: %s", _ex_mdr)
             try:
-                from services.ingestion_service import LAST_GAPFILL
+                from services.ingestion_service import LAST_GAPFILL, LAST_BOUNDARY_TRIM
                 _gap = LAST_GAPFILL.get(active_plant)
                 if _gap:
                     parts_loaded.append(f"{_gap[0]:,} eksik dilim arıza olarak dolduruldu")
+                _btrim = LAST_BOUNDARY_TRIM.get(active_plant)
+                if _btrim:
+                    _bt_desc = ", ".join(f"{x['date']} ({x['rows']} satır)" for x in _btrim)
+                    parts_loaded.append(f"sınır sızıntısı temizlendi: {_bt_desc}")
             except Exception as e:
                 logger.debug("sessiz gecildi [Exception/gec] <modul>: %s", e)
         
-        # Ekranın ortasında 2 saniyelik başarı bildirimi bayrağı ve dosya kutusunu temizleme sayacı
+        # Ekranın ortasında kalıcı onay penceresi (teknisyen 'Tamam' diyene kadar ekranda kalır)
+        _ok_msg = f"'{active_plant}' verileri başarıyla yüklendi ve sisteme işlendi!\n\n**Kapsam:** {', '.join(parts_loaded)}"
         st.session_state['upload_success_banner'] = f"'{active_plant}' verileri başarıyla yüklendi ve sisteme işlendi! [{', '.join(parts_loaded)}]"
+        set_upload_result_modal("success", "Dosya Başarıyla Yüklendi!", _ok_msg)
         st.session_state['upload_widget_version'] = st.session_state.get('upload_widget_version', 0) + 1
         st.rerun()
     return processed_any
@@ -339,6 +357,8 @@ def render_upload_center(active_plant: str, safe_plant: str, is_editor_authorize
                  ve Opsiyonel Artılar (Sayaçlar, Limit/Derate, Yön/StdDev/Sağlık tagleri)
     - Sağ sütun: Doğrudan gömülü OEM Duruş Elleçleme Motoru + Opsiyonel Hazır Event Excel yükleyici
     """
+    from views.components.upload_overlay import render_pending_upload_result_modal
+    render_pending_upload_result_modal()
     v_up = st.session_state.get('upload_widget_version', 0)
 
     col_scada, col_event = st.columns(2, gap="large")
@@ -405,19 +425,6 @@ def render_upload_center(active_plant: str, safe_plant: str, is_editor_authorize
                 key=f"btn_commit_scada_{safe_plant}_{selected_scada_oem or 'auto'}_{v_up}",
             )
         scada_status_box = st.container()
-        with st.expander("📋 Zorunlu ve Opsiyonel SCADA Sütunları", expanded=True):
-            st.markdown(
-                "**Zorunlu (Beklenen Üstü Hedef & IEC Yoğunluk İçin):**\n"
-                "- `Timestamp / Tarih`\n"
-                "- `Turbine` *(Türbin Kodu)*\n"
-                "- `Active Power` *(kW — Gerçekleşen Üretim & CF)*\n"
-                "- `Wind Speed` *(m/s — Possible Power & Power Curve)*\n"
-                "- **`Ambient Temp / Dış Ortam Sıcaklığı`** *(°C — IEC hava yoğunluğu düzeltmesi için zorunlu)*\n\n"
-                "**Opsiyonel Artılar (Varsa Yönetici Ekranında Otomatik Aktif Olur):**\n"
-                "- `Run Hours` / `Alarm Hours` *(Yalnızca Vestas → SCADA Utility Availability & Güç Eğrisi Temizliği; diğer üreticilerde Availability Event Loglardan hesaplanır)*\n"
-                "- `Active Power Limit / Setpoint`, `InternalDerateState / Time` *(Derate & YAT kısıntı ayrımı)*\n"
-                "- `Wind Direction`, `WindSpeed StdDev`, `Blade Pitch`, `Sıcaklık Sensörleri` *(Türbülans & Proaktif Anomali Takibi)*"
-            )
 
     with col_event:
         st.markdown("#### ⚙️ 2. Arıza / Duruş Verisi (OEM Elleçleme Motoru)")

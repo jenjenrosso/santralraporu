@@ -120,4 +120,59 @@ def test_micro_down_presence_and_event_separation():
     assert down_sum == pytest.approx(event_sum)
 
 
+def test_ge_external_vs_internal_power_limit_separation_and_closure():
+    """GE External Power Limit -> YAT/Curtailment, Internal Power Limit -> Derate_Loss (sıfır çift sayım)."""
+    from loaders.daily_summary_builder import compute_pure_normal_mask
+
+    ts = pd.date_range("2026-11-10 00:00", periods=4, freq="10min")
+    # Theo = 5000 kW her 4 dilimde
+    df_scada = pd.DataFrame(
+        {
+            "PCTimeStamp": ts,
+            "Turbine": ["WTG01"] * 4,
+            "ActivePower_kW": [5000.0, 2500.0, 3500.0, 2400.0],
+            "WindSpeed_ms": [12.0, 12.0, 12.0, 12.0],
+            "AmbientTemp_C": [15.0, 15.0, 15.0, 15.0],
+            # Kolon sırası kasıtlı: Internal önce, External sonra, ActivePowerLimit en sonda
+            "Internal Power Limit": [5530.0, 5530.0, 3500.0, 4000.0],
+            "External Power Limit": [6636.0, 2500.0, 6636.0, 2500.0],
+            "ActivePowerLimit_kW": [5530.0, 2500.0, 3500.0, 2500.0],
+        }
+    )
+    curve_df = pd.DataFrame({"WindSpeed": [0.0, 12.0, 25.0], "Power": [0.0, 5000.0, 5000.0]})
+    curves = {"PC_GE": curve_df}
+    mapping = {"WTG01": "PC_GE"}
+    t_meta = {"WTG01": {"manufacturer": "GE", "capacity_kw": 5530.0}}
+
+    pure = compute_pure_normal_mask(
+        df_scada,
+        plant_name="Test GE Plant",
+        mapping=mapping,
+        curves=curves,
+        turbine_meta=t_meta,
+    )
+    # Yalnızca 0. dilim saf normal; 1 (External), 2 (Internal), 3 (İkisi birden) False olmalı
+    assert pure.tolist() == [True, False, False, False]
+
+    ds = build_daily_summary(
+        plant_name="Test GE Plant",
+        df_scada=df_scada,
+        df_event=None,
+        mapping=mapping,
+        curves=curves,
+        turbine_meta=t_meta,
+    )
+    row = ds.iloc[0]
+    k = 10.0 / 60.0 / 1000.0  # kW -> MWh (10 dk)
+    # External Curtailment: dilim 1 (2500 kW) + dilim 3 (4000->2500 = 1500 kW) = 4000 kW
+    assert row["Curtail_Derate_Loss_MWh"] == pytest.approx(4000.0 * k, rel=1e-4)
+    # Internal Derate: dilim 2 (1500 kW) + dilim 3 (5000->4000 = 1000 kW) = 2500 kW
+    assert row["Derate_Loss_MWh"] == pytest.approx(2500.0 * k, rel=1e-4)
+    # Pure Underperf: dilim 3'te 2500 limitinin altında kalan 100 kW
+    assert row["Underperf_MWh"] == pytest.approx(100.0 * k, rel=1e-4)
+    # Enerji bilançosu kapanışı: Prod + Curtail + Derate + Underperf == Theo
+    lhs = row["Prod_MWh"] + row["Curtail_Loss_MWh"] + row["Derate_Loss_MWh"] + row["Underperf_MWh"]
+    assert lhs == pytest.approx(row["Theo_MWh"], rel=1e-4)
+
+
 

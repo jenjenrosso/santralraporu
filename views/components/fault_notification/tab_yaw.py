@@ -310,46 +310,38 @@ def render_tab_yaw(
         st.markdown("##### 👁️ E-Posta Önizlemesi")
         st.components.v1.html(html_yaw_preview, height=380, scrolling=True)
 
-    y_btn1, y_btn2 = st.columns([1, 1])
-    with y_btn1:
-        send_btn_y = st.button("🚀 Outlook Üzerinden Doğrudan Gönder", type="primary", width="stretch", key="yaw_send_btn")
-    with y_btn2:
-        open_btn_y = st.button("📩 Outlook Penceresinde Aç & İncele", width="stretch", key="yaw_open_btn")
+    send_btn_y = st.button("📌 Açık Aksiyon Kaydı Oluştur", type="primary", width="stretch", key="yaw_send_btn")
 
-    if send_btn_y or open_btn_y:
-        if not recipient_email_list_y:
-            st.error("Lütfen en az bir alıcı e-posta adresi seçiniz!")
-        else:
-            is_auto_y = bool(send_btn_y)
-            with st.spinner("E-posta işleniyor..."):
-                yaw_turbine_details = []
-                for r_y in anom_yaw_list:
-                    yaw_turbine_details.append({
-                        "turbine": str(r_y['Turbine']),
-                        "impact_mwh": float(r_y.get('Est_Loss_MWh', 0.0) or (tot_yaw_loss_mwh / len(anom_yaw_list) if len(anom_yaw_list) > 0 else 0.0)),
-                        "bias_deg": float(r_y.get('Abs_Bias_Deg', 0.0)),
-                        "offset_deg": float(r_y.get('Rec_Offset_Deg', 0.0)),
-                        "action": str(r_y.get('Action', ''))
-                    })
+    if send_btn_y:
+        with st.spinner("Açık aksiyon kaydı oluşturuluyor..."):
+            yaw_turbine_details = []
+            for r_y in anom_yaw_list:
+                yaw_turbine_details.append({
+                    "turbine": str(r_y['Turbine']),
+                    "impact_mwh": float(r_y.get('Est_Loss_MWh', 0.0) or (tot_yaw_loss_mwh / len(anom_yaw_list) if len(anom_yaw_list) > 0 else 0.0)),
+                    "bias_deg": float(r_y.get('Abs_Bias_Deg', 0.0)),
+                    "offset_deg": float(r_y.get('Rec_Offset_Deg', 0.0)),
+                    "action": str(r_y.get('Action', ''))
+                })
 
-                success_y, msg_y = dispatch_outlook_mail(
-                    recipient_email_list_y, cc_email_list_y, email_subject_y, html_yaw_preview, auto_send=is_auto_y,
-                    action_metadata={
-                        "plant": active_plant,
-                        "turbines": anom_yaw_turbs,
-                        "anomaly_type": "Yaw Misalignment / Rüzgar Takip Hatası",
-                        "impact_mwh": float(tot_yaw_loss_mwh),
-                        "deviation_desc": f"Statik Yaw Sapması (Maks {max_bias_val:+.1f}°, {yaw_count} türbin: {anom_yaw_str} - {date_str_yaw})",
-                        "analysis_period": date_str_yaw,
-                        "notes": additional_notes_y,
-                        "split_by_turbine": True,
-                        "per_turbine_details": yaw_turbine_details
-                    }
-                )
-                if success_y:
-                    st.markdown(f"<div style='background:#f0fdf4; border:1px solid #bbf7d0; border-radius:8px; padding:15px; margin:15px 0; font-size:13.5px; color:#166534;'>{msg_y}</div>", unsafe_allow_html=True)
-                    st.balloons()
-                else:
-                    st.error(f"❌ {msg_y}")
+            success_y, msg_y = dispatch_outlook_mail(
+                recipient_email_list_y, cc_email_list_y, email_subject_y, html_yaw_preview, auto_send=True,
+                action_metadata={
+                    "plant": active_plant,
+                    "turbines": anom_yaw_turbs,
+                    "anomaly_type": "Yaw Misalignment / Rüzgar Takip Hatası",
+                    "impact_mwh": float(tot_yaw_loss_mwh),
+                    "deviation_desc": f"Statik Yaw Sapması (Maks {max_bias_val:+.1f}°, {yaw_count} türbin: {anom_yaw_str} - {date_str_yaw})",
+                    "analysis_period": date_str_yaw,
+                    "notes": additional_notes_y,
+                    "split_by_turbine": True,
+                    "per_turbine_details": yaw_turbine_details
+                }
+            )
+            if success_y:
+                st.markdown(f"<div style='background:#f0fdf4; border:1px solid #bbf7d0; border-radius:8px; padding:15px; margin:15px 0; font-size:13.5px; color:#166534;'>{msg_y}</div>", unsafe_allow_html=True)
+                st.balloons()
+            else:
+                st.error(f"❌ {msg_y}")
 
 

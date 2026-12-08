@@ -426,16 +426,20 @@ def render_sidebar_forecast() -> str:
 
         render_plant_selector_and_load_data(key_suffix="fc", load_data=False)
 
+        user_role = st.session_state.user.get('role', '')
+        curr_username = st.session_state.get('username') or st.session_state.user.get('username')
+        _is_msk = (str(curr_username or '').strip().lower() == "mskaraoglu")
         fc_menu_items = [
             "⚡ Türbin Mikro-Üretim Tahmini",
             "❄️ Buzlanma & İSG Emniyeti [Deneysel Model]",
             "🎯 Tahmin vs. Gerçekleşen Doğrulama",
-            "🌐 NVIDIA FourCastNet (AI Global Tahmin)",
-            "🗺️ ERA5 İklim & Rüzgar Sapma Haritası"
         ]
+        if _is_msk:
+            fc_menu_items.extend([
+                "🌐 NVIDIA FourCastNet (AI Global Tahmin)",
+                "🗺️ ERA5 İklim & Rüzgar Sapma Haritası",
+            ])
 
-        user_role = st.session_state.user.get('role', '')
-        curr_username = st.session_state.get('username') or st.session_state.user.get('username')
         fc_menu_items = filter_menu_items(user_role, 'forecast', fc_menu_items, username=curr_username)
         if not fc_menu_items:
             fc_menu_items = ["Yetkisiz"]

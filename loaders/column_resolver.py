@@ -31,6 +31,7 @@ _WIND_SPEED_EXCLUDE = (
     "dir", "yön", "yon",
     "std", "stddev", "std_dev", "deviation",
     "min", "max",
+    "estim", "calculated",
 )
 
 
@@ -109,19 +110,15 @@ class ScadaSchema:
         )
 
 
-def resolve_scada_schema(df: pd.DataFrame, plant_id: str = None) -> ScadaSchema:
+def resolve_scada_columns(columns, plant_id: str = None) -> ScadaSchema:
     """
-    SCADA veri çerçevesini deterministik olarak inceler ve doğrulanmış ScadaSchema nesnesi üretir.
-    Rastgele indeks veya bilinmeyen sütun fallback'i yapmaz.
-
-    plant_id verilirse once config/plant_registry.yaml > scada_format eslemesi denenir;
-    eslesen kolon df'de varsa dogrudan kullanilir, yoksa sezgisel cozume dusulur ve
-    uyariya beklenen kolon adi yazilir (yeni firmanin neyi duzeltmesi gerektigi belli olur).
+    Sadece kolon adları listesinden (0-RAM, DataFrame satırları gerekmeden)
+    deterministik olarak doğrulanmış ScadaSchema nesnesi üretir.
     """
-    if df is None or df.empty:
-        return ScadaSchema(is_valid=False, warnings=["Veri seti boş veya DataFrame tanımsız."])
+    if columns is None or len(columns) == 0:
+        return ScadaSchema(is_valid=False, warnings=["Veri seti kolonları tanımlı değil."])
 
-    cols = list(df.columns)
+    cols = list(columns)
     warnings: List[str] = []
     registry_map: dict = {}
     if plant_id:
@@ -142,7 +139,6 @@ def resolve_scada_schema(df: pd.DataFrame, plant_id: str = None) -> ScadaSchema:
     _reg_wind = _registry_col("wind_speed_col")
     _reg_power = _registry_col("active_power_col")
     _reg_pitch = _registry_col("pitch_angle_col")
-    _reg_rpm = _registry_col("rpm_col")
 
     # 1. Zaman Damgası Sütunu
     time_col = None
@@ -158,31 +154,24 @@ def resolve_scada_schema(df: pd.DataFrame, plant_id: str = None) -> ScadaSchema:
                 time_col = c
                 break
 
-    # 2. Aktif Güç Sütunu (Power) — Sıcaklık, reaktif güç veya hedef güç hariç tutulur
+    # 2. Aktif Güç Sütunu (Power) — Sıcaklık, reaktif güç, possible power veya hedef güç hariç tutulur
     power_col = _reg_power
     if not power_col:
         power_keywords = ['activepower_kw', 'activepower', 'active power', 'aktif güç', 'aktif guc', 'grid active power', 'grid production power', 'power avg', 'power_kw', 'power_mw']
+        _pwr_ex = ('possible', 'reactive', 'reaktif', 'temp', 'bearing', 'rate', 'derate', 'state', 'time', 'target', 'order', 'loss', 'kayip', 'limit', 'setpoint', 'curtail')
         for p in power_keywords:
             for c in cols:
                 cl = str(c).lower().strip()
-                if p in cl and not any(ex in cl for ex in ['reactive', 'reaktif', 'temp', 'bearing', 'rate', 'derate', 'state', 'time', 'target', 'order', 'loss', 'kayip', 'limit', 'setpoint']):
+                if p in cl and not any(ex in cl for ex in _pwr_ex):
                     power_col = c
                     break
             if power_col:
                 break
 
-    # 3. Rüzgar Hızı Sütunu (Wind) — Yön, açı veya sapma hariç tutulur
+    # 3. Rüzgar Hızı Sütunu (Wind) — Yön, açı, std veya sapma hariç tutulur
     wind_col = _reg_wind
     if not wind_col:
-        wind_keywords = ['windspeed_ms', 'windspeed', 'wind speed', 'wind_speed', 'rüzgar hızı', 'ruzgar hizi', 'ws_mean', 'ws']
-        for w in wind_keywords:
-            for c in cols:
-                cl = str(c).lower().strip()
-                if w in cl and not any(ex in cl for ex in ['dir', 'yön', 'yon', 'dev', 'angle', 'setpoint', 'rotor']):
-                    wind_col = c
-                    break
-            if wind_col:
-                break
+        wind_col = resolve_wind_speed_col(cols)
 
     # 4. Türbin Tanımlayıcı Sütun
     turb_col = None
@@ -260,3 +249,13 @@ def resolve_scada_schema(df: pd.DataFrame, plant_id: str = None) -> ScadaSchema:
         is_valid=is_valid,
         warnings=warnings
     )
+
+
+def resolve_scada_schema(df: pd.DataFrame, plant_id: str = None) -> ScadaSchema:
+    """
+    SCADA veri çerçevesini deterministik olarak inceler ve doğrulanmış ScadaSchema nesnesi üretir.
+    Rastgele indeks veya bilinmeyen sütun fallback'i yapmaz.
+    """
+    if df is None or df.empty:
+        return ScadaSchema(is_valid=False, warnings=["Veri seti boş veya DataFrame tanımsız."])
+    return resolve_scada_columns(list(df.columns), plant_id=plant_id)

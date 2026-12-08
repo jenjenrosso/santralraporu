@@ -35,8 +35,7 @@ class AppSettings(BaseSettings):
     audit_db_path: Path = PROJECT_ROOT / "data" / "audit_log.db"
     users_file: Path = PROJECT_ROOT / "data" / "users.json"
     
-    # E-posta & Bildirim Ayarları
-    mail_sending_enabled: bool = Field(default=True, env="MAIL_SENDING_ENABLED")
+    # Bildirim & Yönetici Ayarları
     trial_mode: bool = Field(default=True, env="TRIAL_MODE")
     default_sender_email: str = Field(default=_COMPANY_SENDER, env="SCADA_SENDER_EMAIL")
     default_admin_email: str = Field(default="mskaraoglu@borusan.com", env="ADMIN_EMAIL")
@@ -58,13 +57,7 @@ class AppSettings(BaseSettings):
     # Güvenlik, Kimlik Doğrulama & Webhook
     server_mode: bool = Field(default=False, env="SERVER_MODE")
     allow_local_sso: bool = Field(default=True, env="ALLOW_LOCAL_SSO")
-    disable_outlook_com: bool = Field(default=False, env="DISABLE_OUTLOOK_COM")
     max_session_ram_mb: float = Field(default=0.0, env="MAX_SESSION_RAM_MB")
-    smtp_host: str = Field(default="", env="SMTP_HOST")
-    smtp_port: int = Field(default=25, env="SMTP_PORT")
-    smtp_user: str = Field(default="", env="SMTP_USER")
-    smtp_password: str = Field(default="", env="SMTP_PASSWORD")
-    smtp_use_tls: bool = Field(default=False, env="SMTP_USE_TLS")
     teams_webhook_url: str = Field(default="", env="TEAMS_WEBHOOK_URL")
     ssl_verify: bool = Field(default=True, env="SSL_VERIFY")
     default_admin_password: str = Field(default="", env="DEFAULT_ADMIN_PASSWORD")

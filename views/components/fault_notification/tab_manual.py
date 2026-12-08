@@ -401,17 +401,9 @@ def render_tab_manual(
     </html>
     """
 
-    with st.expander("👁️ Canlı E-Posta Önizlemesi (Outlook Görünümü)", expanded=True):
-        st.components.v1.html(full_html_email, height=450, scrolling=True)
-
-    # 6. Gönderim & Aksiyon Kayıt Butonları
+    # 6. Aksiyon Kayıt Butonu (Sunucu modunda otomatik e-posta devre dışıdır)
     st.markdown("<br>", unsafe_allow_html=True)
-    c_btn1, c_btn2 = st.columns([1.8, 1.8])
-
-    with c_btn1:
-        btn_direct_send = st.button("🚀 Doğrudan Mail Gönder", type="primary", width="stretch", help="Outlook üzerinden doğrudan muhataplara e-postayı iletir ve takip modülünde otomatik açık aksiyon kartı başlatır.")
-    with c_btn2:
-        btn_save_action_only = st.button("💾 Yalnızca Aksiyon Kaydı Aç (E-Postasız)", width="stretch", help="E-posta göndermeden takip listesine açık aksiyon kartı ekler.")
+    btn_save_action_only = st.button("📌 Açık Aksiyon Kaydı Oluştur", type="primary", width="stretch", help="Takip listesine açık aksiyon kartı ekler.")
 
     def _parse_email_item(item_str):
         if not item_str:
@@ -470,26 +462,7 @@ def render_tab_manual(
         "target_company": sel_oem
     }
 
-    if btn_direct_send:
-        if not recipients_list:
-            st.error("Lütfen en az bir alıcı (To) e-posta adresi giriniz.")
-        else:
-            with st.spinner("Outlook üzerinden e-posta doğrudan gönderiliyor ve açık aksiyon kartı oluşturuluyor..."):
-                success, msg = dispatch_outlook_mail(
-                    recipients=recipients_list,
-                    cc_list=cc_list_clean,
-                    subject=email_subject,
-                    html_content=full_html_email,
-                    auto_send=True,
-                    action_metadata=act_meta
-                )
-                if success:
-                    st.markdown(f"<div style='background:#f0fdf4; border:1.5px solid #86efac; border-radius:10px; padding:18px; margin:15px 0; font-size:14px; color:#166534; box-shadow:0 2px 6px rgba(0,0,0,0.04);'><b>Başarılı:</b> {msg}</div>", unsafe_allow_html=True)
-                    st.balloons()
-                else:
-                    st.error(f"❌ {msg}")
-
-    elif btn_save_action_only:
+    if btn_save_action_only:
         with st.spinner("Açık aksiyon kartı kaydediliyor..."):
             try:
                 from services.fault.action_creator import create_fault_action_item

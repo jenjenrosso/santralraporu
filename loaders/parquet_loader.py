@@ -29,20 +29,43 @@ def get_parquet_date_bounds(path: str):
             return cached
 
     try:
-        import pyarrow.parquet as pq
+        import pyarrow as pa
         meta = pq.read_metadata(path)
+        schema = pq.read_schema(path)
+        names = list(meta.schema.names)
         time_col = None
-        for name in meta.schema.names:
-            l = name.lower()
-            if 'pctimestamp' in l or 'timestamp' in l or l == 'time' or 'tarih' in l:
+        end_col = None
+        for name in names:
+            l = name.lower().strip()
+            if 'pctimestamp' in l or 'timestamp' in l or l in ('time', 'time from', 'start time', 'start', 'date', 'tarih') or 'tarih' in l:
                 time_col = name
                 break
         if not time_col:
-            time_col = meta.schema.names[0]
-            
-        t = pq.read_table(path, columns=[time_col])
-        s = t[time_col].to_pandas()
-        bounds = (s.min().date(), s.max().date())
+            for field in schema:
+                if pa.types.is_timestamp(field.type) or pa.types.is_date(field.type):
+                    time_col = field.name
+                    break
+        if not time_col:
+            time_col = names[0]
+
+        for name in names:
+            l = name.lower().strip()
+            if l in ('time to', 'end time', 'end'):
+                end_col = name
+                break
+
+        read_cols = [time_col] + ([end_col] if end_col and end_col != time_col else [])
+        t = pq.read_table(path, columns=read_cols)
+        s = pd.to_datetime(t[time_col].to_pandas(), errors='coerce').dropna()
+        if s.empty:
+            return None, None
+        min_ts = s.min()
+        max_ts = s.max()
+        if end_col and end_col in read_cols:
+            s_end = pd.to_datetime(t[end_col].to_pandas(), errors='coerce').dropna()
+            if not s_end.empty and s_end.max() > max_ts:
+                max_ts = s_end.max()
+        bounds = (min_ts.date(), max_ts.date())
         with _PQ_LOCK:
             _DATE_BOUNDS_CACHE[cache_key] = bounds
             _DATE_BOUNDS_CACHE.move_to_end(cache_key)

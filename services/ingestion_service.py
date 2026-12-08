@@ -24,6 +24,9 @@ logger = logging.getLogger("IngestionService")
 # Veri Yükleme ekranı bunu başarı mesajına ekler.
 LAST_GAPFILL: Dict[str, Any] = {}
 
+# Son yüklemede temizlenen sınır sızıntısı günleri {plant: [dict, ...]}.
+LAST_BOUNDARY_TRIM: Dict[str, Any] = {}
+
 
 def save_parquet_atomic(df: pd.DataFrame, target_path: str) -> None:
     """
@@ -138,7 +141,120 @@ def _coalesce_canonical_scada_columns(df: pd.DataFrame) -> pd.DataFrame:
         for other in ordered:
             if other != canonical and other in df.columns:
                 df.drop(columns=[other], inplace=True)
+
+    # Ham OEM PossiblePower ve AlarmActive kolonlarını veritabanından düşür:
+    # Tüm santrallerde teorik güç olarak kendi IEC/katalog hesabımız (Theo_kW),
+    # duruş tespiti için ise Run/Power + Event Log kullanılır.
+    _drop_oem_cols = [
+        c for c in df.columns
+        if any(
+            k in str(c).lower()
+            for k in (
+                "possiblepower",
+                "possible_power",
+                "possible power",
+                "alarmactive",
+                "alarm_active",
+                "alarm active",
+            )
+        )
+    ]
+    if _drop_oem_cols:
+        df.drop(columns=_drop_oem_cols, inplace=True)
     return df
+
+
+def trim_scada_boundary_tails(
+    df_scada: pd.DataFrame,
+    time_col: Optional[str] = None,
+    max_tail_slices: int = 6,
+) -> tuple[pd.DataFrame, list[Dict[str, Any]]]:
+    """Çok günlük SCADA yüklemesinde komşu aya taşan izole sınır kuyruklarını temizler.
+
+    Örnekler:
+    - 01.11–30.11 çekiminde gelen `01.12 00:00` (türbin başına 1 dilim)
+    - Saat dilimi kaymasıyla gelen `31.12 23:00–23:50` (türbin başına 6 dilim)
+
+    Güvenlik kuralları (sıfır gerçek veri kaybı):
+    - En az 2 farklı takvim günü yoksa dokunmaz (tek günlük yüklemeler korunur).
+    - Yalnızca en baştaki veya en sondaki takvim gününe bakar.
+    - O uç gün kendi `YYYY-MM` ayında tek başına olmalı, türbin başına en fazla
+      `max_tail_slices` (varsayılan 6 = ≤ 1 saat) satır içermeli VE diğer günlerin
+      medyan dilim sayısı ≥ 24 (≥ 4 saat) olmalıdır.
+    - Tam gün (örn. 144/144 dilim) veya > 1 saatlik gerçek veri asla kırpılmaz.
+    """
+    if df_scada is None or df_scada.empty:
+        return df_scada, []
+    tcol = time_col or _detect_time_col(df_scada)
+    if tcol not in df_scada.columns:
+        return df_scada, []
+
+    ts = pd.to_datetime(df_scada[tcol], errors="coerce")
+    valid_mask = ts.notna()
+    if not valid_mask.any():
+        return df_scada, []
+
+    d_ser = ts.dt.date
+    ym_ser = ts.dt.strftime("%Y-%m")
+    unique_dates = sorted(d_ser[valid_mask].unique().tolist())
+    if len(unique_dates) < 2:
+        return df_scada, []
+
+    month_day_counts = (
+        pd.DataFrame({"d": d_ser[valid_mask], "ym": ym_ser[valid_mask]})
+        .drop_duplicates()
+        .groupby("ym")["d"]
+        .nunique()
+        .to_dict()
+    )
+
+    has_turb = "Turbine" in df_scada.columns
+    if has_turb:
+        counts_dt = (
+            pd.DataFrame({"d": d_ser[valid_mask], "t": df_scada.loc[valid_mask, "Turbine"].astype(str)})
+            .groupby(["d", "t"])
+            .size()
+        )
+    else:
+        counts_dt = pd.Series(d_ser[valid_mask]).value_counts()
+
+    drop_dates = set()
+    trimmed_info: list[Dict[str, Any]] = []
+
+    for edge, b_date in (("start", unique_dates[0]), ("end", unique_dates[-1])):
+        if b_date in drop_dates or (len(unique_dates) - len(drop_dates)) <= 1:
+            continue
+        b_ym = f"{b_date.year:04d}-{b_date.month:02d}"
+        if month_day_counts.get(b_ym, 0) != 1:
+            continue
+        if has_turb:
+            b_counts = counts_dt.loc[b_date] if b_date in counts_dt.index.get_level_values(0) else pd.Series(dtype=int)
+            other_counts = counts_dt[counts_dt.index.get_level_values(0) != b_date]
+        else:
+            b_counts = pd.Series([int(counts_dt.get(b_date, 0))])
+            other_counts = counts_dt[counts_dt.index != b_date]
+
+        max_b = float(b_counts.max()) if not b_counts.empty else 0.0
+        med_other = float(other_counts.median()) if not other_counts.empty else 0.0
+        if 0 < max_b <= float(max_tail_slices) and med_other >= 24.0:
+            drop_dates.add(b_date)
+            row_mask = valid_mask & (d_ser == b_date)
+            trimmed_info.append({
+                "edge": edge,
+                "date": b_date.isoformat(),
+                "month": b_ym,
+                "max_slices": int(round(max_b)),
+                "rows": int(row_mask.sum()),
+            })
+
+    if not drop_dates:
+        return df_scada, []
+
+    keep_mask = ~(valid_mask & d_ser.isin(drop_dates))
+    cleaned = df_scada.loc[keep_mask].reset_index(drop=True)
+    if cleaned.empty:
+        return df_scada, []
+    return cleaned, trimmed_info
 
 
 def validate_scada_turbine_scope(
@@ -194,6 +310,21 @@ def ingest_scada_dataframe(
         expected_turbines=expected_turbines,
     )
 
+    # Sınır sızıntısı (boundary tail) koruması: çok günlük dışa aktarımlarda komşu aya
+    # taşan tek `00:00` veya `23:00–23:50` (≤ 1 saat) artık satırlarını temizle.
+    LAST_BOUNDARY_TRIM.pop(plant_name, None)
+    try:
+        df_scada_new, _trimmed_tails = trim_scada_boundary_tails(df_scada_new)
+        if _trimmed_tails:
+            LAST_BOUNDARY_TRIM[plant_name] = _trimmed_tails
+            _t_summary = ", ".join(
+                f"{item['date']} ({item['rows']} satır, maks {item['max_slices']} dilim/türbin)"
+                for item in _trimmed_tails
+            )
+            logger.info("%s: Sınır sızıntısı otomatik temizlendi: %s", plant_name, _t_summary)
+    except Exception as ex_trim:
+        logger.debug("Sınır sızıntısı kontrolü atlandı (%s): %s", plant_name, ex_trim)
+
     if os.path.exists(_scada_oku):
         try:
             # RAM diyeti: eski çerçeve float32 daraltılmış okunur, birleşince
@@ -210,9 +341,27 @@ def ingest_scada_dataframe(
 
             # Sütun bazlı akıllı birleştirme (combine_first):
             # Yeni dosyada yalnızca kısmi sensör sütunları (örn. sadece Ambient Temp) varsa
-            # mevcut Active Power / Wind Speed / Run Avg değerleri ASLA NaN ile ezilmez!
+            # mevcut Active Power / Wind Speed / Run Avg değerleri ASLA NaN ile ezilmez.
+            # KRİTİK: Yeni yüklenen satırlar gerçek SCADA ölçümüdür; eski dosyadaki
+            # Gap_Filled=True etiketini miras almamaları için Gap_Filled=False zorlanır.
+            # Aksi halde fill_missing_scada_rows() yeni yüklenen dönemi sentetik boşluk sanıp siler.
             df_old_dedup = df_scada_old.drop_duplicates(subset=[time_col, 'Turbine'], keep='last').set_index([time_col, 'Turbine'])
-            df_new_dedup = df_scada_new.drop_duplicates(subset=[time_col, 'Turbine'], keep='last').set_index([time_col, 'Turbine'])
+            df_new_dedup = df_scada_new.drop_duplicates(subset=[time_col, 'Turbine'], keep='last').copy()
+            if 'Gap_Filled' not in df_new_dedup.columns:
+                df_new_dedup['Gap_Filled'] = False
+            else:
+                df_new_dedup['Gap_Filled'] = df_new_dedup['Gap_Filled'].fillna(False).astype(bool)
+            df_new_dedup = df_new_dedup.set_index([time_col, 'Turbine'])
+            # KRİTİK SIZINTI KORUMASI: Eski dosyadaki sentetik Gap_Filled=True satırlarına
+            # (AlarmActive=600, PossiblePower=0, Run=0) karşılık yeni gerçek veri gelmişse,
+            # combine_first öncesi bu eski sentetik satırlar tamamen düşürülür ki yeni dosyada
+            # bulunmayan kolonlara sentetik değer sızmasın.
+            if 'Gap_Filled' in df_old_dedup.columns:
+                _old_is_gap = df_old_dedup['Gap_Filled'].fillna(False).astype(bool)
+                _new_real_idx = df_new_dedup.index[~df_new_dedup['Gap_Filled'].fillna(False).astype(bool)]
+                _drop_old_gap = _old_is_gap & df_old_dedup.index.isin(_new_real_idx)
+                if _drop_old_gap.any():
+                    df_old_dedup = df_old_dedup.loc[~_drop_old_gap]
             df_scada = df_new_dedup.combine_first(df_old_dedup).reset_index().sort_values(['Turbine', time_col])
             del df_scada_old, df_scada_new, df_old_dedup, df_new_dedup
             gc.collect()
@@ -241,18 +390,17 @@ def ingest_scada_dataframe(
         except Exception as ex_fill:
             logger.warning(f"Eksik dilim doldurma atlandı ({plant_name}): {ex_fill}")
 
-    # Otomatik etiketleme: yeni satırların Is_Pure_Normal NaN kalmasın.
-    # (Etiketlenmemiş ay = güç eğrisi/filo ekranlarında tamamen elenir.)
+    # Otomatik etiketleme: yeni eklenen / birleştirilen tüm satırlarda Is_Pure_Normal doğru hesaplansın.
+    # Not: Eski kod yalnızca .isna() kontrolü yapıyordu; bool cast/concat sonrası NaN'lar False'a dönünce
+    # yeni yüklenen aylar (örn. Ekim/Kasım) tamamen False kalıp güç eğrisinden eleniyordu.
     try:
         from loaders.event_processor import compute_pure_normal_mask as _pnm
-        if 'Is_Pure_Normal' not in df_scada.columns:
-            df_scada['Is_Pure_Normal'] = _pnm(df_scada, plant_name)
-        else:
-            _na = df_scada['Is_Pure_Normal'].isna()
-            if bool(_na.any()):
-                _mask = _pnm(df_scada, plant_name)
-                df_scada.loc[_na.values, 'Is_Pure_Normal'] = _mask[_na.values]
-                logger.info(f"{plant_name}: {int(_na.sum())} satıra Is_Pure_Normal etiketi yazıldı.")
+        _mask = _pnm(df_scada, plant_name)
+        if 'Gap_Filled' in df_scada.columns:
+            _gf = df_scada['Gap_Filled'].fillna(False).astype(bool).to_numpy()
+            _mask = _mask & (~_gf)
+        df_scada['Is_Pure_Normal'] = _mask
+        logger.info(f"{plant_name}: {int(_mask.sum()):,}/{len(_mask):,} satır Is_Pure_Normal=True olarak etiketlendi.")
     except Exception as ex_lbl:
         logger.warning(f"Otomatik etiketleme atlandı ({plant_name}): {ex_lbl}")
 
@@ -669,6 +817,7 @@ def _append_gap_rows_and_fill_peers(df: pd.DataFrame, new_rows: list, time_col: 
     orig_keys = set(df[time_col].astype(str) + '|' + df['Turbine'].astype(str))
     is_added = ~added_mask.isin(orig_keys)
     for col in [c for c in (roles['wind'], roles['temp']) if c and c in df_filled.columns]:
+        df_filled[col] = pd.to_numeric(df_filled[col], errors='coerce')
         peer_mean = df_filled.groupby(time_col)[col].transform('mean')
         df_filled.loc[is_added, col] = peer_mean[is_added]
     return df_filled.sort_values(['Turbine', time_col]).reset_index(drop=True), len(df_add)
