@@ -66,9 +66,12 @@ def test_no_curve_stays_zero():
 
 
 def test_normal_event_unchanged():
-    # Icinde nokta olan olay eski yoldan hesaplanir (3 dilim x 1500 kW x 1/6 sa).
+    # Icinde nokta olan olay kesin slot cakisma suresiyle hesaplanir:
+    # [10:00-10:10) + [10:10-10:20) + ([10:20-10:30) olay disi, 0 dk)
+    # = 20 dk x 1500 kW / 60 = 500 kWh. (02/2026 duzeltmesi: bitis sinirindaki
+    # ornek tam dilim sayilmaz; eski kilit 750 kWh %50 fazla sayiyordu.)
     df_ev = pd.DataFrame([{'Turbine': 'T1', 'Time from': pd.Timestamp('2026-08-01 10:00'),
                            'Time to': pd.Timestamp('2026-08-01 10:20')}])
     out = _run(df_ev, _scada())
-    assert out.loc[0, 'Calculated Lost kWh (IEC)'] == 750.0
+    assert out.loc[0, 'Calculated Lost kWh (IEC)'] == 500.0
     assert out.loc[0, 'Veri Durumu'] != 'Kısa Süre (Enterpolasyon)'

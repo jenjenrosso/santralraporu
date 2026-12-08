@@ -161,6 +161,7 @@ def _read_scada_wind_series(
             cols = pf.schema.names
             t_col = next((c for c in cols if any(k in c.lower() for k in ("pctimestamp", "timestamp", "time", "date"))), None)
             turb_col = next((c for c in cols if c.lower() in ("turbine", "türbin", "turbin")), None)
+            ta_col = next((c for c in cols if any(k in c.lower() for k in ("ambienttemp", "ambient temp", "dış ortam", "sicaklik", "temperature")) and not any(ex in c.lower() for ex in ("phase", "bearing", "gear", "gen"))), None)
             w_col = next(
                 (
                     c for c in cols
@@ -183,9 +184,10 @@ def _read_scada_wind_series(
 
             filters = [(t_col, ">=", start_ts.to_pydatetime()), (t_col, "<=", end_ts.to_pydatetime())]
             try:
-                df_w = pd.read_parquet(str(p), columns=[t_col, turb_col, w_col], filters=filters)
+                read_cols = [t_col, turb_col, w_col] + ([ta_col] if ta_col else [])
+                df_w = pd.read_parquet(str(p), columns=read_cols, filters=filters)
             except Exception:
-                df_w = pd.read_parquet(str(p), columns=[t_col, turb_col, w_col])
+                df_w = pd.read_parquet(str(p), columns=read_cols)
             if df_w.empty:
                 continue
             df_w = df_w[df_w[turb_col].astype(str).str.strip() == str(turbine).strip()].copy()
@@ -193,10 +195,11 @@ def _read_scada_wind_series(
                 continue
             df_w["ts"] = pd.to_datetime(df_w[t_col], errors="coerce")
             df_w["ws"] = pd.to_numeric(df_w[w_col], errors="coerce")
+            df_w["ta"] = pd.to_numeric(df_w[ta_col], errors="coerce") if ta_col else np.nan
             df_w = df_w.dropna(subset=["ts", "ws"]).sort_values("ts")
-            df_w = df_w[(df_w["ts"] >= start_ts) & (df_w["ts"] <= end_ts)]
+            df_w = df_w[(df_w["ts"] >= start_ts) & (df_w["ts"] < end_ts)]
             if not df_w.empty:
-                return df_w[["ts", "ws"]].reset_index(drop=True)
+                return df_w[["ts", "ws", "ta"]].reset_index(drop=True)
         except Exception as exc:
             logger.debug("SCADA rüzgar okuma atlandı (%s/%s): %s", plant_id, fname, exc)
     return pd.DataFrame()
@@ -258,42 +261,113 @@ def compute_major_downtime_loss(
 
     lim_kw = float(power_limit_kw) if (power_limit_kw is not None and pd.notna(power_limit_kw) and float(power_limit_kw) >= 0) else None
     total_hours = max(1e-6, (end_ts - start_ts).total_seconds() / 3600.0)
+
+    # IEC yoğunluk düzeltmesi için türbin rakımı + referans yoğunluk (M1).
+    try:
+        from loaders.metadata_loader import load_turbine_metadata, resolve_turbine_meta
+        from domain.operational_limits import resolve_reference_density
+        _tmeta = resolve_turbine_meta((load_turbine_metadata().get(plant_id, {}) or {}), turbine) or {}
+        h_alt = float(_tmeta.get('total_hub_altitude_m', 550.0) or 550.0)
+        rho_ref = resolve_reference_density(_tmeta)
+    except Exception:
+        h_alt, rho_ref = 550.0, 1.225
+    try:
+        from calculators.atmospheric import normalize_wind_speed_iec
+    except Exception:
+        normalize_wind_speed_iec = None
+
     df_sc = _read_scada_wind_series(plant_id, turbine, start_ts, end_ts)
 
     scada_kwh = 0.0
+    scada_kwh_iec = 0.0
     scada_hours = 0.0
-    scada_max_ts: Optional[pd.Timestamp] = None
+    _covered = []
 
     if not df_sc.empty:
-        pw_vals = np.interp(df_sc["ws"].to_numpy(dtype=float), ws_curve, pw_curve, left=0.0, right=0.0)
-        lost_kw_arr = np.clip(pw_vals - lim_kw, 0.0, None) if lim_kw is not None else np.clip(pw_vals, 0.0, None)
-        # 10-dk örnekleme ağırlığı (1/6 saat)
-        scada_hours = min(total_hours, len(df_sc) * (10.0 / 60.0))
-        scada_kwh = float(np.sum(lost_kw_arr) * (10.0 / 60.0))
-        scada_max_ts = df_sc["ts"].max()
+        _ts = pd.to_datetime(df_sc["ts"]).values.astype('datetime64[s]').astype('int64')
+        _ws = pd.to_numeric(df_sc["ws"], errors='coerce').to_numpy(dtype=float)
+        _ta = pd.to_numeric(df_sc["ta"], errors='coerce').to_numpy(dtype=float) if "ta" in df_sc.columns else np.full(len(df_sc), np.nan)
+        try:
+            from loaders.meteo_service import fill_missing_temp_from_local_cache
+            _ta = np.asarray(fill_missing_temp_from_local_cache(df_sc["ts"].values, _ta, plant_name=plant_id, fallback_c=15.0), dtype=float)
+        except Exception:
+            _ta = np.where(np.isfinite(_ta), _ta, 15.0)
+        if normalize_wind_speed_iec is not None:
+            _w_iec = np.asarray(normalize_wind_speed_iec(_ws, _ta, hub_altitude_m=h_alt, rho_ref=rho_ref), dtype=float)
+        else:
+            _w_iec = _ws
+        _pw = np.interp(np.nan_to_num(_ws, nan=0.0), ws_curve, pw_curve, left=0.0, right=0.0)
+        _pw_iec = np.interp(np.nan_to_num(_w_iec, nan=0.0), ws_curve, pw_curve, left=0.0, right=0.0)
+        _d = np.diff(_ts)
+        _pos = _d[_d > 0]
+        _step = float(np.median(_pos)) if len(_pos) else 600.0
+        _ends = np.minimum(np.append(_ts[1:], _ts[-1] + _step), _ts + 3600.0)
+        _s0 = int(start_ts.to_datetime64().astype('datetime64[s]').astype('int64'))
+        _s1 = int(end_ts.to_datetime64().astype('datetime64[s]').astype('int64'))
+        _ov = np.maximum(0.0, (np.minimum(_s1, _ends) - np.maximum(_s0, _ts))) / 3600.0
+        _lost = np.clip(_pw - lim_kw, 0.0, None) if lim_kw is not None else np.clip(_pw, 0.0, None)
+        _lost_iec = np.clip(_pw_iec - lim_kw, 0.0, None) if lim_kw is not None else np.clip(_pw_iec, 0.0, None)
+        scada_kwh = float(np.sum(_lost * _ov))
+        scada_kwh_iec = float(np.sum(_lost_iec * _ov))
+        scada_hours = float(np.sum(_ov))
+        for a, b in zip(np.maximum(_s0, _ts), np.minimum(_s1, _ends)):
+            if b > a:
+                _covered.append((int(a), int(b)))
 
-    # SCADA'nın kapsamadığı (özellikle güncel devam eden) kısım varsa Open-Meteo ile tamamla
+    # SCADA'nın kapsamadığı TÜM alt aralıklar (baş/orta/son) Open-Meteo ile tamamlanır.
     meteo_kwh = 0.0
+    meteo_kwh_iec = 0.0
     meteo_hours = 0.0
-    uncovered_start = start_ts if df_sc.empty else max(start_ts, scada_max_ts + pd.Timedelta(minutes=10))
+    _gaps = []
+    try:
+        _s0i = int(start_ts.to_datetime64().astype('datetime64[s]').astype('int64'))
+        _s1i = int(end_ts.to_datetime64().astype('datetime64[s]').astype('int64'))
+        _cur = _s0i
+        for a, b in sorted(_covered):
+            if a > _cur:
+                _gaps.append((_cur, min(a, _s1i)))
+            _cur = max(_cur, b)
+            if _cur >= _s1i:
+                break
+        if _cur < _s1i:
+            _gaps.append((_cur, _s1i))
+    except Exception:
+        _gaps = []
 
-    if uncovered_start < end_ts and (total_hours - scada_hours) > 0.25:
-        df_om = _read_open_meteo_wind_series(plant_id, uncovered_start, end_ts)
-        if not df_om.empty:
+    if _gaps and (total_hours - scada_hours) > 0.25:
+        for _gs, _ge in _gaps:
+            if _ge <= _gs:
+                continue
+            _g_s = pd.Timestamp(_gs, unit='s')
+            _g_e = pd.Timestamp(_ge, unit='s')
+            df_om = _read_open_meteo_wind_series(plant_id, _g_s, _g_e)
+            if df_om.empty:
+                continue
             # Her saatlik dilimi gerçek aralıkla kesiştir
             for _, r in df_om.iterrows():
                 h_start = r["ts"]
                 h_end = h_start + pd.Timedelta(hours=1)
-                ov_start = max(h_start, uncovered_start)
-                ov_end = min(h_end, end_ts)
+                ov_start = max(h_start, _g_s)
+                ov_end = min(h_end, _g_e)
                 if ov_end > ov_start:
                     frac_h = (ov_end - ov_start).total_seconds() / 3600.0
                     kw = float(np.interp(float(r["ws"]), ws_curve, pw_curve, left=0.0, right=0.0))
+                    if normalize_wind_speed_iec is not None:
+                        try:
+                            _w1 = float(normalize_wind_speed_iec(np.array([float(r["ws"])]), np.array([15.0]), hub_altitude_m=h_alt, rho_ref=rho_ref)[0])
+                        except Exception:
+                            _w1 = float(r["ws"])
+                    else:
+                        _w1 = float(r["ws"])
+                    kw_iec = float(np.interp(_w1, ws_curve, pw_curve, left=0.0, right=0.0))
                     lost_kw = max(0.0, kw - lim_kw) if lim_kw is not None else max(0.0, kw)
+                    lost_kw_iec = max(0.0, kw_iec - lim_kw) if lim_kw is not None else max(0.0, kw_iec)
                     meteo_kwh += lost_kw * frac_h
+                    meteo_kwh_iec += lost_kw_iec * frac_h
                     meteo_hours += frac_h
 
     total_kwh = round(scada_kwh + meteo_kwh, 2)
+    total_kwh_iec = round(scada_kwh_iec + meteo_kwh_iec, 2)
     cov_pct = min(100.0, ((scada_hours + meteo_hours) / total_hours) * 100.0)
 
     suffix = f" [Derate {lim_kw:g} kW]" if lim_kw is not None else ""
@@ -306,7 +380,7 @@ def compute_major_downtime_loss(
     else:
         src = "Rüzgar Verisi Yok"
 
-    return {"lost_kwh": total_kwh, "source": src, "coverage_pct": round(cov_pct, 1)}
+    return {"lost_kwh": total_kwh, "lost_kwh_iec": total_kwh_iec, "source": src, "coverage_pct": round(cov_pct, 1)}
 
 
 def refresh_major_downtimes_for_plant(plant_id: Optional[str] = None) -> Dict[str, int]:
@@ -391,6 +465,7 @@ def _compute_effective_record_values(
 
     if manual_val is not None and pd.notna(manual_val):
         lost_kwh = float(manual_val)
+        lost_kwh_iec = float(manual_val)
         loss_source = "Manuel Giriş"
     elif bool(int(row.get("is_ongoing") or 0)) or not row.get("loss_source"):
         # Devam eden kayıtlarda güncel saate kadar dinamik hesapla
@@ -402,9 +477,11 @@ def _compute_effective_record_values(
             power_limit_kw=power_limit_kw,
         )
         lost_kwh = float(calc["lost_kwh"])
+        lost_kwh_iec = float(calc.get("lost_kwh_iec", lost_kwh))
         loss_source = str(calc["source"])
     else:
         lost_kwh = float(row.get("computed_lost_kwh") or 0.0)
+        lost_kwh_iec = float(row.get("computed_lost_kwh_iec", row.get("computed_lost_kwh") or 0.0))
         loss_source = str(row.get("loss_source") or "SCADA + Güç Eğrisi")
 
     return {
@@ -412,6 +489,7 @@ def _compute_effective_record_values(
         "end_ts": end_ts,
         "duration_min": dur_min,
         "lost_kwh": lost_kwh,
+        "lost_kwh_iec": lost_kwh_iec,
         "loss_source": loss_source,
         "event_type": event_type,
         "is_derate": is_derate,
@@ -559,7 +637,7 @@ def apply_major_downtime_overrides(
                 "Time from": m_start,
                 "Time to": m_end,
                 "Duration (Min)": eff["duration_min"],
-                "Calculated Lost kWh (IEC)": eff["lost_kwh"],
+                "Calculated Lost kWh (IEC)": eff["lost_kwh_iec"],
                 "Calculated Lost kWh (Standart)": eff["lost_kwh"],
                 "Calculated Lost kWh": eff["lost_kwh"],
                 "Calculated Lost kWh (Selected)": eff["lost_kwh"],
@@ -640,7 +718,15 @@ def get_major_downtimes_summary_for_period(
         clip_e = min(m_e, p_end)
         clip_hours = max(0.0, (clip_e - clip_s).total_seconds() / 3600.0)
         tot_hours = max(1e-6, eff["duration_min"] / 60.0)
-        clip_mwh = (eff["lost_kwh"] / 1000.0) * min(1.0, clip_hours / tot_hours)
+        # Dönem kesiti gerçek kayıpla hesaplanır (doğrusal saat oranı yalnızca yedek).
+        try:
+            _clip_calc = compute_major_downtime_loss(
+                str(rd["plant_id"]), str(rd["turbine"]),
+                clip_s, clip_e, power_limit_kw=eff.get("power_limit_kw"),
+            )
+            clip_mwh = float(_clip_calc["lost_kwh"]) / 1000.0
+        except Exception:
+            clip_mwh = (eff["lost_kwh"] / 1000.0) * min(1.0, clip_hours / tot_hours)
 
         is_der = bool(eff.get("is_derate"))
         lim_kw = eff.get("power_limit_kw")

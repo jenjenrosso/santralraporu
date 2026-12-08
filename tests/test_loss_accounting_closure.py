@@ -217,6 +217,8 @@ def test_calculate_event_losses_dynamic_dt():
     )
 
     assert not res.empty
-    # 10:00, 10:10, 10:20, 10:30 olmak üzere 4 dilim x 1200 kW x (10/60) h = 800 kWh
+    # 10:00-10:30 olayi tam 30 dk'dir: 3 dilim x 1200 kW x (10/60) h = 600 kWh.
+    # (02/2026 duzeltmesi: bitis anindaki 10:30 ornegi tam dilim sayilmaz;
+    # eski kilit 800 kWh %33 fazla sayiyordu.)
     lost_kwh = res.iloc[0]["Calculated Lost kWh (Standart)"]
-    assert abs(lost_kwh - 800.0) < 1.0
+    assert abs(lost_kwh - 600.0) < 1.0

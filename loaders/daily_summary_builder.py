@@ -72,6 +72,7 @@ def _compute_event_coverage_masks(ts_vals, turb_vals, df_event):
 
 
 def _resolve_power_limit_cols(columns):
+    """SCADA kolon adlarından (genel, harici, dahili) limit sütunlarını çözer."""
     """
     Güç limiti kolonlarını ayrıştırır:
       - ext_limit_col: Dış kaynaklı YAT / Curtailment limiti (GE 'External Power Limit')
@@ -99,6 +100,24 @@ def _resolve_power_limit_cols(columns):
             None,
         )
     return eff_col, ext_col, int_col
+
+
+def _resolve_effective_power_limit(df_s, limit_col, ext_limit_col, int_limit_col, default_arr):
+    """Etkin güç limitini (kW) tek kuraldan üretir: mevcut limit sütunlarının
+    satır-bazlı minimumu; NaN hücreler türbin anma gücüne (default_arr) düşer.
+    Limit sütunu yoksa (inf, False) döner. compute_pure_normal_mask ve
+    build_daily_summary birebir aynı yardımcıyı kullanır."""
+    import numpy as _np
+    import pandas as _pd
+    n = len(df_s)
+    cols = [c for c in (limit_col, ext_limit_col, int_limit_col) if c]
+    if not cols:
+        return _np.full(n, _np.inf), False
+    p_lim = _np.full(n, _np.inf)
+    for _lc in cols:
+        _arr = _pd.to_numeric(df_s[_lc], errors="coerce").fillna(_pd.Series(default_arr, index=df_s.index)).values
+        p_lim = _np.minimum(p_lim, _arr)
+    return p_lim, True
 
 
 def compute_pure_normal_mask(
@@ -183,6 +202,10 @@ def compute_pure_normal_mask(
     derate_state_col = next((c for c in df_s.columns if any(k in c.lower() for k in ['internalderatestate', 'deratestate', 'derate_state'])), None)
     derate_time_col = next((c for c in df_s.columns if any(k in c.lower() for k in ['internalderatetime', 'deratetime', 'derate_time'])), None)
     run_sec = df_s[run_hours_col].fillna(_pd.Series(_np.where(run_mask, 600.0, 0.0), index=df_s.index)).values if run_hours_col else _np.where(run_mask, 600.0, 0.0)
+    if run_hours_col:
+        from calculators.kpi_metrics import normalize_run_counter_to_seconds
+        run_sec = normalize_run_counter_to_seconds(df_s[run_hours_col], run_hours_col)
+        run_sec = _np.where(_np.isnan(run_sec), _np.where(run_mask, 600.0, 0.0), run_sec)
     def _rated_for_mask(t):
         try:
             entry = (turbine_meta or {}).get(t)
@@ -196,15 +219,7 @@ def compute_pure_normal_mask(
         except (TypeError, ValueError):
             return 3000.0
     _def_lim_m = _np.array([_rated_for_mask(t) for t in df_s['Turbine'].values], dtype=float) if 'Turbine' in df_s.columns else _np.full(n, 3000.0)
-    has_any_limit = bool(limit_col or ext_limit_col or int_limit_col)
-    if has_any_limit:
-        p_lim = _np.full(n, _np.inf)
-        for _lc in (limit_col, ext_limit_col, int_limit_col):
-            if _lc:
-                _arr = _pd.to_numeric(df_s[_lc], errors='coerce').fillna(_pd.Series(_def_lim_m, index=df_s.index)).values
-                p_lim = _np.minimum(p_lim, _arr)
-    else:
-        p_lim = _np.full(n, _np.inf)
+    p_lim, has_any_limit = _resolve_effective_power_limit(df_s, limit_col, ext_limit_col, int_limit_col, _def_lim_m)
     d_state = df_s[derate_state_col].fillna(0.0).values if derate_state_col else _np.zeros(n)
     d_time = df_s[derate_time_col].fillna(0.0).values if derate_time_col else _np.zeros(n)
     # Her zaman kendi hesapladığımız teorik güç (Possible Power) kullanılır; ham OEM PossiblePower yok sayılır.
@@ -389,7 +404,19 @@ def build_daily_summary(
                     w_iec = normalize_wind_speed_iec(w_raw, t_vals, hub_altitude_m=h_alt, rho_ref=rho_ref)
                     df_s.loc[t_mask, 'Theo_kW_IEC'] = np.interp(w_iec, c_w[s_idx], c_p[s_idx], left=0.0, right=0.0)
                 else:
-                    df_s.loc[t_mask, 'Theo_kW_IEC'] = df_s.loc[t_mask, 'Theo_kW']
+                    # Sıcaklık sütunu yoksa bile rakım düzeltmesi kapanmaz: 15°C
+                    # varsayılanıyla IEC normalizasyonu uygulanır (M1).
+                    t_entry = resolve_turbine_meta(turbine_meta, turb)
+                    h_alt = float(t_entry.get('total_hub_altitude_m', 550.0))
+                    rho_ref = resolve_reference_density(t_entry)
+                    t_vals = fill_missing_temp_from_local_cache(
+                        df_s.loc[t_mask, time_col].values,
+                        np.full(int(t_mask.sum()), np.nan),
+                        plant_name=plant_name,
+                        fallback_c=15.0,
+                    )
+                    w_iec = normalize_wind_speed_iec(w_raw, t_vals, hub_altitude_m=h_alt, rho_ref=rho_ref)
+                    df_s.loc[t_mask, 'Theo_kW_IEC'] = np.interp(w_iec, c_w[s_idx], c_p[s_idx], left=0.0, right=0.0)
 
     if p_col in df_s.columns:
         p_raw = pd.to_numeric(df_s[p_col], errors='coerce').to_numpy(dtype=float)
@@ -413,6 +440,10 @@ def build_daily_summary(
     derate_time_col = next((c for c in df_s.columns if any(k in c.lower() for k in ['internalderatetime', 'deratetime', 'derate_time'])), None)
 
     run_sec = df_s[run_hours_col].fillna(pd.Series(np.where(run_mask, 600.0, 0.0), index=df_s.index)).values if run_hours_col else np.where(run_mask, 600.0, 0.0)
+    if run_hours_col:
+        from calculators.kpi_metrics import normalize_run_counter_to_seconds
+        run_sec = normalize_run_counter_to_seconds(df_s[run_hours_col], run_hours_col)
+        run_sec = np.where(np.isnan(run_sec), np.where(run_mask, 600.0, 0.0), run_sec)
     df_s['Run_Hours'] = run_sec / 3600.0
     # Ham OEM AlarmActive kullanılmaz; tüm santrallerde standart olarak 0.0 tutulur.
     df_s['Alarm_Hours'] = 0.0
@@ -431,7 +462,11 @@ def build_daily_summary(
         except (TypeError, ValueError):
             return np.inf
     rated_arr = np.array([_rated_for(t) for t in df_s['Turbine'].values], dtype=float)
-    p_act_capped = np.minimum(np.maximum(0.0, p_act), rated_arr)
+    # Fiziksel spike koruması: sensör sıçraması 1.15×anma gücünü aşamaz.
+    # Aynı tavan hem Overperf hem Prod_Clip için kullanılır (enerji dengesi kapanır).
+    _cap_arr = np.where(np.isfinite(rated_arr), rated_arr * 1.15, np.inf)
+    p_act_capped = np.minimum(np.maximum(0.0, p_act), _cap_arr)
+    df_s['_P_CapClip_kW'] = p_act_capped
     _def_lim = np.where(np.isfinite(rated_arr), rated_arr, 3000.0)
     _has_ext_row = pd.to_numeric(df_s[ext_limit_col], errors='coerce').notna().values if ext_limit_col else np.zeros(len(df_s), dtype=bool)
     _has_int_row = pd.to_numeric(df_s[int_limit_col], errors='coerce').notna().values if int_limit_col else np.zeros(len(df_s), dtype=bool)
@@ -446,17 +481,7 @@ def build_daily_summary(
         else np.full(len(df_s), np.inf)
     )
     if has_any_limit_b:
-        p_lim = np.minimum(p_ext_lim, p_int_lim)
-        if limit_col:
-            _p_eff_col = pd.to_numeric(df_s[limit_col], errors='coerce').fillna(pd.Series(_def_lim, index=df_s.index)).values
-            if has_split_limits:
-                # Ayrışık External/Internal limit sütunu olan satırlarda yetkili tavan
-                # min(External, Internal)'dir; genel ActivePowerLimit_kW yalnızca her iki
-                # ayrışık kolonun da NaN olduğu satırlarda yedek olarak devreye girer.
-                _neither_split = ~(_has_ext_row | _has_int_row)
-                p_lim = np.where(_neither_split, _p_eff_col, p_lim)
-            else:
-                p_lim = np.minimum(p_lim, _p_eff_col)
+        p_lim, _ = _resolve_effective_power_limit(df_s, limit_col, ext_limit_col, int_limit_col, _def_lim)
     else:
         p_lim = np.full(len(df_s), np.inf)
     d_state = df_s[derate_state_col].fillna(0.0).values if derate_state_col else np.zeros(len(df_s))
@@ -520,7 +545,7 @@ def build_daily_summary(
     # Event Log Coverage (etiketleme + Vestas harici kısmi duruş ayrımı)
     if df_event is not None and not df_event.empty and 'Turbine' in df_event.columns:
         event_covered, event_is_grid = _compute_event_coverage_masks(
-            pd.to_datetime(df_s['PCTimeStamp']).values,
+            pd.to_datetime(df_s[time_col]).values,
             df_s['Turbine'].values,
             df_event,
         )
@@ -575,6 +600,14 @@ def build_daily_summary(
         curtail_kw_iec = np.where(missing_power_mask, 0.0, curtail_kw_iec)
     df_s['Missing_Power_Flag'] = missing_power_mask.astype(np.int32)
 
+    # IEC kısıt bayrakları Theo_kW_IEC üzerinden değerlendirilir: sıcak/yüksek
+    # rakımda Standart kısıt gösterip IEC göstermeyen dilim YAT/Derate'e yazılmaz.
+    oem_iec = df_s['Theo_kW_IEC'].values
+    _iec_cap = (p_lim < (oem_iec - 20.0)) & (p_lim > 50.0)
+    _iec_ext_act = (~is_down_loss) & (~missing_power_mask) & (p_ext_lim < (oem_iec - 20.0)) & (p_ext_lim > 50.0)
+    _iec_int_act = (~is_down_loss) & (~missing_power_mask) & (p_int_lim < (oem_iec - 20.0)) & (p_int_lim > 50.0)
+    _der_state = (~is_down_loss) & (d_time > 10.0) & (~np.isin(d_state, [0.0, 18.0]))
+
     b_curt_down = is_down_loss & (event_is_grid | in_curt)
     b_down = is_down_loss & event_covered & (~b_curt_down)
     b_micro = np.zeros(len(df_s), dtype=bool)
@@ -601,10 +634,10 @@ def build_daily_summary(
         _either_lim = _ext_act | _int_act
 
         _int_loss = np.where(_int_act, np.minimum(curtail_kw, np.maximum(0.0, df_s['Theo_kW'].values - p_int_lim)), 0.0)
-        _int_loss_iec = np.where(_int_act, np.minimum(curtail_kw_iec, np.maximum(0.0, df_s['Theo_kW_IEC'].values - p_int_lim)), 0.0)
+        _int_loss_iec = np.where(_iec_int_act, np.minimum(curtail_kw_iec, np.maximum(0.0, df_s['Theo_kW_IEC'].values - p_int_lim)), 0.0)
 
         _ext_loss = np.where(_ext_act, np.maximum(0.0, curtail_kw - _int_loss), 0.0)
-        _ext_loss_iec = np.where(_ext_act, np.maximum(0.0, curtail_kw_iec - _int_loss_iec), 0.0)
+        _ext_loss_iec = np.where(_iec_ext_act, np.maximum(0.0, curtail_kw_iec - _int_loss_iec), 0.0)
 
         # Ayrışık kolonlardan biri NaN olup sadece generic limit / int_derate_loss / in_curt tetiklendiyse koru
         _fallback_curt = is_curt_loss & (~_either_lim) & (~missing_power_mask)
@@ -612,10 +645,10 @@ def build_daily_summary(
         _fb_der = _fallback_curt & (~in_curt)
 
         curt_der_loss = _ext_loss + np.where(_fb_curt_der, np.where(curtail_kw > 0, curtail_kw, tot_loss_kw), 0.0)
-        curt_der_loss_iec = _ext_loss_iec + np.where(_fb_curt_der, np.where(curtail_kw_iec > 0, curtail_kw_iec, tot_loss_kw_iec), 0.0)
+        curt_der_loss_iec = _ext_loss_iec + np.where(_fb_curt_der, np.where(in_curt, tot_loss_kw_iec, np.where(_iec_cap, curtail_kw_iec, 0.0)), 0.0)
 
         der_loss = _int_loss + np.where(_fb_der, np.where(curtail_kw > 0, curtail_kw, tot_loss_kw), 0.0)
-        der_loss_iec = _int_loss_iec + np.where(_fb_der, np.where(curtail_kw_iec > 0, curtail_kw_iec, tot_loss_kw_iec), 0.0)
+        der_loss_iec = _int_loss_iec + np.where(_fb_der, np.where(_der_state | _iec_cap, np.maximum(curtail_kw_iec, np.where(_der_state, tot_loss_kw_iec, 0.0)), 0.0), 0.0)
 
         _active_lim_mask = (_either_lim | _fallback_curt)
         der_under_loss = np.where(_active_lim_mask, np.maximum(0.0, tot_loss_kw - curt_der_loss - der_loss), 0.0)
@@ -628,10 +661,10 @@ def build_daily_summary(
         b_der = is_curt_loss & (~in_curt) & (~missing_power_mask)
 
         curt_der_loss = np.where(b_curt_der, np.where(curtail_kw > 0, curtail_kw, tot_loss_kw), 0.0)
-        curt_der_loss_iec = np.where(b_curt_der, np.where(curtail_kw_iec > 0, curtail_kw_iec, tot_loss_kw_iec), 0.0)
+        curt_der_loss_iec = np.where(b_curt_der, np.where(in_curt, tot_loss_kw_iec, np.where(_iec_cap, curtail_kw_iec, 0.0)), 0.0)
 
         der_loss = np.where(b_der, np.where(curtail_kw > 0, curtail_kw, tot_loss_kw), 0.0)
-        der_loss_iec = np.where(b_der, np.where(curtail_kw_iec > 0, curtail_kw_iec, tot_loss_kw_iec), 0.0)
+        der_loss_iec = np.where(b_der, np.where(_der_state | _iec_cap, np.maximum(curtail_kw_iec, np.where(_der_state, tot_loss_kw_iec, 0.0)), 0.0), 0.0)
 
         # Kısıntı esnasında hedefe ulaşamama kaynaklı kalan performans kaybı:
         der_under_loss = np.where(b_curt_der, tot_loss_kw - curt_der_loss, np.where(b_der, tot_loss_kw - der_loss, 0.0))
@@ -675,7 +708,7 @@ def build_daily_summary(
 
     agg_dict = {
         'Prod_MWh': (p_col, lambda x: _mwh_nansum(x.values)),
-        'Prod_Clip_MWh': (p_col, lambda x: _mwh_nansum(np.clip(x.values, 0, None))),
+        'Prod_Clip_MWh': ('_P_CapClip_kW', lambda x: _mwh_nansum(x.values)),
         'Internal_Cons_MWh': (p_col, lambda x: _mwh_nansum(np.maximum(0.0, -x.values))),
         'Scada_Count': (p_col, 'count'),
         'Scada_Zero_Count': (p_col, lambda x: int(((~np.isnan(x.values)) & (x.values <= 0)).sum())),
@@ -724,26 +757,44 @@ def build_daily_summary(
         daily_full = _complete_day_turbine_grid(daily_full)
 
     def _split_event_hours_by_day(ev_df, tf_c, tt_c):
+        from collections import defaultdict
         split_map = {}
         if ev_df is None or ev_df.empty:
             return split_map
+        # Aynı (gün, türbin) üzerindeki örtüşen aralıklar birleştirilir;
+        # örtüşme iki kez sayılmaz (Down_Hours > 24 sa/gün olamaz).
+        per_key = defaultdict(list)
         for turb, s, e in zip(ev_df['Turbine'], ev_df[tf_c], ev_df[tt_c]):
-            if pd.isna(turb):
+            if pd.isna(turb) or pd.isna(s) or pd.isna(e):
+                continue
+            s, e = pd.Timestamp(s), pd.Timestamp(e)
+            if e <= s:
                 continue
             day = s.normalize()
             while day < e:
                 nxt = day + pd.Timedelta(days=1)
-                ov_h = (min(nxt, e) - max(day, s)).total_seconds() / 3600.0
-                if ov_h > 0:
-                    key = (day.date(), turb)
-                    split_map[key] = split_map.get(key, 0.0) + ov_h
+                a, b = max(day, s), min(nxt, e)
+                if b > a:
+                    per_key[(day.date(), turb)].append((a, b))
                 day = nxt
+        for key, ivs in per_key.items():
+            ivs.sort()
+            tot = 0.0
+            cs, ce = ivs[0]
+            for a, b in ivs[1:]:
+                if a <= ce:
+                    ce = max(ce, b)
+                else:
+                    tot += (ce - cs).total_seconds() / 3600.0
+                    cs, ce = a, b
+            tot += (ce - cs).total_seconds() / 3600.0
+            split_map[key] = round(tot, 3)
         return split_map
 
     if df_event is not None and not df_event.empty and 'Turbine' in df_event.columns:
         ev_tmp = df_event.copy()
         tf = next((c for c in ev_tmp.columns if 'time from' in c.lower() or 'start' in c.lower()), 'Time from')
-        tt = 'Time to' if 'Time to' in ev_tmp.columns else tf
+        tt = next((c for c in ev_tmp.columns if 'time to' in c.lower() or c.lower().strip() == 'end' or 'end' in c.lower()), tf)
         if tf in ev_tmp.columns and tt in ev_tmp.columns:
             ev_tmp[tf] = pd.to_datetime(ev_tmp[tf], errors='coerce')
             ev_tmp[tt] = pd.to_datetime(ev_tmp[tt], errors='coerce')

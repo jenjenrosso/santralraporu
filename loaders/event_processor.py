@@ -488,12 +488,12 @@ def filter_and_clip_event_data(df_event, start_date, end_date, df_scada=None, ma
     if df_filtered.empty:
         return df_filtered
         
-    orig_dur = (df_filtered['Time to'] - df_filtered['Time from']).dt.total_seconds() / 60.0
+    orig_dur = (df_filtered[end_col] - df_filtered[time_col]).dt.total_seconds() / 60.0
     orig_dur = orig_dur.replace(0, 1)
-    
-    df_filtered['Time from'] = df_filtered['Time from'].clip(lower=w_start)
-    df_filtered['Time to'] = df_filtered['Time to'].clip(upper=w_end)
-    df_filtered['Duration (Min)'] = (df_filtered['Time to'] - df_filtered['Time from']).dt.total_seconds() / 60.0
+
+    df_filtered[time_col] = df_filtered[time_col].clip(lower=w_start)
+    df_filtered[end_col] = df_filtered[end_col].clip(upper=w_end)
+    df_filtered['Duration (Min)'] = (df_filtered[end_col] - df_filtered[time_col]).dt.total_seconds() / 60.0
 
     # Lost kWh: doğrusal orantı (fallback)
     # Faz 3: apply(axis=1) yerine hizalı dizi + Python round (semantik birebir;
@@ -544,25 +544,26 @@ def filter_and_clip_event_data(df_event, start_date, end_date, df_scada=None, ma
                     dtype=float,
                 )
 
+        # 'Calculated Lost kWh (Selected)' HER ZAMAN use_density bayrağına göre
+        # kırpılmış (IEC) veya (Standart) sütundan üretilir; eski seçim korunmaz.
         if 'Calculated Lost kWh (Selected)' in df_filtered.columns:
             _calc = [float(v) for v in df_filtered['Calculated Lost kWh (Selected)'].fillna(0).to_numpy()]
             df_filtered['Calculated Lost kWh (Selected)'] = np.array(
                 [round(c * (d / o), 1) if o > 0 else c for c, d, o in zip(_calc, _dur2, _od2)],
                 dtype=float,
             )
-        else:
-            # Yukarıdaki döngüde IEC / Standart / Calculated Lost kWh zaten (d / o) ile kırpıldı;
-            # ikinci kez oranlayarak karesini almamak için doğrudan kırpılmış kaynak kopyalanır.
-            _sel_source = None
-            if use_density and 'Calculated Lost kWh (IEC)' in df_filtered.columns:
-                _sel_source = 'Calculated Lost kWh (IEC)'
-            elif not use_density and 'Calculated Lost kWh (Standart)' in df_filtered.columns:
-                _sel_source = 'Calculated Lost kWh (Standart)'
-            elif 'Calculated Lost kWh' in df_filtered.columns:
-                _sel_source = 'Calculated Lost kWh'
+        # Kaynak (IEC/Standart) sütun varsa yukarıdaki oranlanmış eski değerin
+        # üzerine yazılır (use_density bayrağına göre).
+        _sel_src = None
+        if use_density and 'Calculated Lost kWh (IEC)' in df_filtered.columns:
+            _sel_src = 'Calculated Lost kWh (IEC)'
+        elif not use_density and 'Calculated Lost kWh (Standart)' in df_filtered.columns:
+            _sel_src = 'Calculated Lost kWh (Standart)'
+        elif 'Calculated Lost kWh' in df_filtered.columns:
+            _sel_src = 'Calculated Lost kWh'
 
-            if _sel_source is not None:
-                df_filtered['Calculated Lost kWh (Selected)'] = df_filtered[_sel_source].to_numpy(dtype=float)
+        if _sel_src is not None:
+            df_filtered['Calculated Lost kWh (Selected)'] = df_filtered[_sel_src].to_numpy(dtype=float)
 
     def fmt_dur_str(m):
         tot_sec = int(round(m * 60))

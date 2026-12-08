@@ -19,6 +19,24 @@ def format_duration_hms(hours_float):
 
 
 
+def normalize_run_counter_to_seconds(series, col_name=None):
+    """Run sayacını saniyeye çeviren tek kural (saat/saniye 3600x koruması).
+
+    'run_hours' adlı veya maksimumu 24.5'i aşmayan sütunlar SAAT kabul edilir
+    (×3600); diğerleri zaten saniyedir. NaN korunur (çağıran doldurur).
+    """
+    vals = pd.to_numeric(series, errors="coerce")
+    name = str(col_name or "").lower()
+    try:
+        vmax = float(vals.max())
+    except (TypeError, ValueError):
+        vmax = float("nan")
+    is_hours = ("run_hours" in name) or (vmax == vmax and vmax <= 24.5)
+    if is_hours:
+        return (vals * 3600.0).to_numpy(dtype=float)
+    return vals.to_numpy(dtype=float)
+
+
 def _calculate_plant_deviations_and_champions_impl(
     _df_scada_filtered,
     turbines,

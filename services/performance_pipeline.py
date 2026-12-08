@@ -159,12 +159,20 @@ def apply_pure_normal_filter(
 
     mask = pd.Series(True, index=df.index)
     if run_col:
-        run_num = pd.to_numeric(df[run_col], errors='coerce')
+        from calculators.kpi_metrics import normalize_run_counter_to_seconds as _nrc
+        run_num = pd.Series(_nrc(df[run_col], run_col), index=df.index)
         mask &= (run_num >= min_run_seconds) | run_num.isna()
     if limit_col:
         lim_num = pd.to_numeric(df[limit_col], errors='coerce')
-        max_lim = lim_num.max()
-        mask &= (lim_num >= max_lim - 50.0) | lim_num.isna()
+        # Karma kapasiteli sahalarda filo geneli max yerine türbin-bazlı tavan
+        # kullanılır (küçük türbinlerin tamamı silinmez).
+        _tcol = 'Turbine' if 'Turbine' in df.columns else None
+        if _tcol is not None:
+            _gmax = lim_num.groupby(df[_tcol]).transform('max')
+            mask &= (lim_num >= _gmax - 50.0) | lim_num.isna()
+        else:
+            max_lim = lim_num.max()
+            mask &= (lim_num >= max_lim - 50.0) | lim_num.isna()
 
     df_pure = df[mask]
     if not df_pure.empty:

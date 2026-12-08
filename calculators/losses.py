@@ -198,20 +198,24 @@ def calculate_event_losses(df_event, df_scada, mapping, curves, use_density=True
         t2_arr = np.array([np.datetime64('NaT')] * len(df))
     turb_arr = df['Turbine'].values if 'Turbine' in df.columns else np.array([''] * len(df))
 
-    def _build_lookup(df_scada_x, density_mode=True):
+    def _build_lookup(df_scada_x, density_mode=True, precalc_mode=None):
         # Tek seferlik global sıralama; türbin grupları ayrıca kopyalanmaz.
+        # Calculated_Possible_Power_kW ön-hesabı YALNIZCA üretildiği yoğunluk
+        # moduyla (precalc_mode) istenen mod eşleşirse kullanılır; aksi halde
+        # rüzgar/sıcaklık + güç eğrisinden yeniden hesaplanır (IEC sızıntısı yok).
         lk = {}
         if df_scada_x is not None and not df_scada_x.empty and 'Turbine' in df_scada_x.columns:
             _w_col = _detect_wind_col(list(df_scada_x.columns))
             _t_col = _detect_temp_col(list(df_scada_x.columns))
             _has_kw = 'Calculated_Possible_Power_kW' in df_scada_x.columns
+            _precalc_ok = _has_kw and (precalc_mode is not None) and (bool(precalc_mode) == bool(density_mode))
             _pmeta = turbine_meta if isinstance(turbine_meta, dict) else {}
             if plant_name and plant_name in _pmeta and isinstance(_pmeta[plant_name], dict):
                 _pmeta = _pmeta[plant_name]
             grp_sorted = df_scada_x.sort_values(['Turbine', time_col])
             for turb, grp in grp_sorted.groupby('Turbine', sort=False):
                 w_arr = pd.to_numeric(grp[_w_col], errors='coerce').to_numpy(dtype=float) if _w_col else np.full(len(grp), np.nan)
-                if _has_kw:
+                if _precalc_ok:
                     kw_arr = pd.to_numeric(grp['Calculated_Possible_Power_kW'], errors='coerce').fillna(0.0).to_numpy(dtype=float)
                 else:
                     cw_cp = _curve_for(turb)
@@ -276,9 +280,19 @@ def calculate_event_losses(df_event, df_scada, mapping, curves, use_density=True
                 statuses.append("Kısa Süre")
                 continue
 
-            sub_kw = entry['kw'][idx1:idx2]
-            sub_times = entry['times'][idx1:idx2]
-            total_kwh = integrate_power_series_kwh(sub_kw, sub_times, default_dt_hours=10.0 / 60.0)
+            # Kesin slot çakışma süresi: her örnek [t_i, t_{i+1}) dilimini temsil
+            # eder; olayla kesişen kadar enerji sayılır (sınırda +1 slot yok).
+            _ts_all = entry['times'].astype('datetime64[s]').astype('int64')
+            _s0 = int(t_start.astype('datetime64[s]').astype('int64'))
+            _s1 = int(t_end.astype('datetime64[s]').astype('int64'))
+            _dd = np.diff(_ts_all)
+            _pos = _dd[_dd > 0]
+            _step = float(np.median(_pos)) if len(_pos) else 600.0
+            _ends = np.append(_ts_all[1:], _ts_all[-1] + _step)
+            # Tek örnek en fazla 1 saati temsil eder (boşluklar şişirilmez).
+            _ends = np.minimum(_ends, _ts_all + 3600.0)
+            _ov_h = np.maximum(0.0, (np.minimum(_s1, _ends) - np.maximum(_s0, _ts_all))) / 3600.0
+            total_kwh = float(np.sum(entry['kw'][idx1:idx2] * _ov_h[idx1:idx2]))
             losses.append(round(total_kwh, 1))
 
             if with_src:
@@ -368,7 +382,7 @@ def calculate_event_losses(df_event, df_scada, mapping, curves, use_density=True
             df_scada,
         )
 
-    lookup_iec = _build_lookup(df_scada_iec, density_mode=True)
+    lookup_iec = _build_lookup(df_scada_iec, density_mode=True, precalc_mode=use_density)
     if not has_precalc:
         del df_scada_iec
     losses_iec, statuses = _compute_losses(lookup_iec, with_src=True, density_mode=True)
@@ -383,7 +397,7 @@ def calculate_event_losses(df_event, df_scada, mapping, curves, use_density=True
             df_scada,
         )
 
-    lookup_std = _build_lookup(df_scada_std, density_mode=False)
+    lookup_std = _build_lookup(df_scada_std, density_mode=False, precalc_mode=use_density)
     if not has_precalc:
         del df_scada_std
     losses_std, _ = _compute_losses(lookup_std, with_src=False, fallback=losses_iec, density_mode=False)
@@ -513,50 +527,61 @@ def calculate_power_curve_anomalies_cached(
         pc_name = pc_mapping.get(turb, "—") if pc_mapping else "—"
         has_pc_curve = (pc_name in pc_curves) if (pc_curves and pc_name != "—") else False
         
-        if wind_speed_range is not None:
-            df_t_wind = df_t[(df_t[wind_col] >= wind_speed_range[0]) & (df_t[wind_col] <= wind_speed_range[1])].copy()
-        else:
-            df_t_wind = df_t.copy()
-
-        if df_t_wind.empty:
-            continue
-
-        # Zaman damgası serisi tespiti ve süreklilik için sıralama
+        # Zaman damgası serisi tespiti ve süreklilik için sıralama — rüzgar
+        # filtresinden ÖNCE tüm dilimlerde hesaplanır. Sakin rüzgar (cut-in altı)
+        # ne sahte "SCADA Veri Boşluğu" üretir ne de enerjiyi 2x sayar.
         t_col_found = None
-        for c in df_t_wind.columns:
+        for c in df_t.columns:
             if c.lower() in ['pctimestamp', 'timestamp', 'time', 'tarih']:
                 t_col_found = c
                 break
 
+        if t_col_found:
+            df_t = df_t.sort_values(t_col_found)
+        ts_all = pd.to_datetime(df_t[t_col_found]).values if t_col_found else np.array([])
+
         missing_gap_hours = 0.0
         data_avail_pct = 100.0
-        if t_col_found:
-            df_t_wind = df_t_wind.sort_values(t_col_found)
-            ts_all = pd.to_datetime(df_t_wind[t_col_found]).values
-            if len(ts_all) >= 2:
-                dt_sec = np.diff(ts_all).astype('timedelta64[s]').astype(float)
-                dt_sec = np.where(dt_sec <= 0, 600.0, dt_sec)
-                # Nominal adım medyan dt'dir (örneğin 10 dk = 600s)
-                med_sec = float(np.median(dt_sec[dt_sec > 0])) if np.any(dt_sec > 0) else 600.0
-                # Veri boşluğu (gap): Eğer dt, medyan adımın 2.5 katından büyükse (örn. 76 saatlik boşluk),
-                # bu nokta bir veri boşluğunun ardındaki ilk örnektir ve süresi boşluğu değil sadece kendi periyodunu (medyan) temsil eder
-                is_large_gap = (dt_sec > 2.5 * med_sec)
-                if np.any(is_large_gap):
-                    missing_gap_hours = float(np.sum(dt_sec[is_large_gap] - med_sec)) / 3600.0
-                dt_sec = np.where(is_large_gap, med_sec, dt_sec)
-                dt_hours = np.clip(dt_sec / 3600.0, 0.01, 1.0)
-                dt_full = np.concatenate([[med_sec / 3600.0], dt_hours])
-                
-                # Veri tamlığı yüzdesi (% Availability)
-                t_span_hours = float((ts_all[-1] - ts_all[0]).astype('timedelta64[s]').astype(float)) / 3600.0
-                if t_span_hours > 0:
-                    data_avail_pct = round(max(0.0, min(100.0, 100.0 * (1.0 - (missing_gap_hours / (t_span_hours + med_sec / 3600.0))))), 1)
-            elif len(ts_all) == 1:
-                dt_full = np.array([10.0 / 60.0])
-            else:
-                dt_full = np.array([])
+        dt_full_all = None
+        if t_col_found and len(ts_all) >= 2:
+            dt_sec = np.diff(ts_all).astype('timedelta64[s]').astype(float)
+            dt_sec = np.where(dt_sec <= 0, 600.0, dt_sec)
+            # Nominal adım medyan dt'dir (örneğin 10 dk = 600s)
+            med_sec = float(np.median(dt_sec[dt_sec > 0])) if np.any(dt_sec > 0) else 600.0
+            # Veri boşluğu (gap): Eğer dt, medyan adımın 2.5 katından büyükse (örn. 76 saatlik boşluk),
+            # bu nokta bir veri boşluğunun ardındaki ilk örnektir ve süresi boşluğu değil sadece kendi periyodunu (medyan) temsil eder
+            is_large_gap = (dt_sec > 2.5 * med_sec)
+            if np.any(is_large_gap):
+                missing_gap_hours = float(np.sum(dt_sec[is_large_gap] - med_sec)) / 3600.0
+            dt_sec = np.where(is_large_gap, med_sec, dt_sec)
+            dt_hours = np.clip(dt_sec / 3600.0, 0.01, 1.0)
+            dt_full_all = np.concatenate([[med_sec / 3600.0], dt_hours])
+
+            # Veri tamlığı yüzdesi (% Availability)
+            t_span_hours = float((ts_all[-1] - ts_all[0]).astype('timedelta64[s]').astype(float)) / 3600.0
+            if t_span_hours > 0:
+                data_avail_pct = round(max(0.0, min(100.0, 100.0 * (1.0 - (missing_gap_hours / (t_span_hours + med_sec / 3600.0))))), 1)
+        elif t_col_found and len(ts_all) == 1:
+            dt_full_all = np.array([10.0 / 60.0])
         else:
-            dt_full = np.full(len(df_t_wind), 10.0 / 60.0)
+            dt_full_all = None
+
+        if wind_speed_range is not None:
+            _wmask = ((df_t[wind_col] >= wind_speed_range[0]) & (df_t[wind_col] <= wind_speed_range[1])).to_numpy()
+            df_t_wind = df_t[_wmask].copy()
+            if dt_full_all is not None and len(dt_full_all) == len(df_t):
+                dt_full = dt_full_all[_wmask]
+            else:
+                dt_full = np.full(len(df_t_wind), 10.0 / 60.0)
+        else:
+            df_t_wind = df_t.copy()
+            if dt_full_all is not None and len(dt_full_all) == len(df_t_wind):
+                dt_full = dt_full_all
+            else:
+                dt_full = np.full(len(df_t_wind), 10.0 / 60.0)
+
+        if df_t_wind.empty:
+            continue
 
         if missing_gap_hours > 24.0 or data_avail_pct < 85.0:
             data_quality_flag = f"🔴 Veri Boşluğu ({missing_gap_hours:.1f} sa)"

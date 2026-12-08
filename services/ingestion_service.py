@@ -972,6 +972,8 @@ def prebuild_plant_summaries(plant_name: str, use_density: bool = True) -> bool:
                         pc_mapping,
                         c_all,
                         use_density=use_density,
+                        turbine_meta=plant_meta,
+                        plant_name=plant_name,
                     )
                 save_parquet_atomic(df_ev, str(_dp_event_yeni(plant_name)))
                 getattr(load_parquet_cached, 'clear', lambda: None)()

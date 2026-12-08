@@ -33,6 +33,9 @@ Kilit ATMASI DURUMUNDA yapılacaklar (sırayla):
    (harici + dahili limitin ayrı okunup minimumunun alınması) sonrası Ağustos
    Derate 127.5 -> 208.2, Underperf 1196.3 -> 1115.6 oldu (80.7 MWh sıfır
    toplamlı yeniden sınıflandırma; toplam kayıp ve enerji dengesi değişmedi).
+9. Güncelleme (09.12.2026, kullanıcı onaylı): Spike tavanı rated -> 1.15xrated
+   hizalaması (Overperf ve Prod_Clip aynı fiziksel tavanı kullanıyor) sonrası
+   Ağustos Overperf 1009.4 -> 1009.5 (+0.1 MWh; enerji bilançosu kapanıyor).
 """
 import datetime
 import pandas as pd
@@ -54,7 +57,7 @@ LOCK = {
     "Curtail_Derate_Loss_MWh": 0.0,
     "Derate_Loss_MWh": 208.2,
     "Underperf_MWh": 1115.6,
-    "Overperf_MWh": 1009.4,
+    "Overperf_MWh": 1009.5,
     "Run_Hours": 20105.0,
     "Down_Hours": 780.2,
     "CF_pct": 48.36,

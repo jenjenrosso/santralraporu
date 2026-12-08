@@ -378,7 +378,9 @@ def compute_hybrid_turbine_availability(df_daily_sub, df_scada, period_hours_sin
     t_df = df_daily_sub.groupby('Turbine', as_index=False).agg(**agg_spec)
     if 'Run_Hours' not in t_df.columns:
         if run_col and df_scada is not None and not df_scada.empty and 'Turbine' in df_scada.columns and run_col in df_scada.columns:
-            t_run = df_scada.groupby('Turbine')[run_col].sum() / 3600.0
+            from calculators.kpi_metrics import normalize_run_counter_to_seconds as _nrc
+            _run_s = pd.Series(_nrc(df_scada[run_col], run_col), index=df_scada.index)
+            t_run = _run_s.groupby(df_scada['Turbine']).sum() / 3600.0
             t_df['Run_Hours'] = t_df['Turbine'].map(t_run).fillna(0.0)
         else:
             t_df['Run_Hours'] = 0.0
