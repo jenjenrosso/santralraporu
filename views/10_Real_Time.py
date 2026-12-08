@@ -169,11 +169,13 @@ def _rt_govde():
         
         plants_data, status_data = [], {}
         total_power, total_cap = 0, 0
-        status_counts = {'AVAILABLE': 0, 'FAULT': 0, 'MAINTENANCE': 0, 'OUT_OF_COMM': 0, 'WARNING': 0, 'CURTAILMENT': 0}
+        status_counts = {'AVAILABLE': 0, 'FAULT': 0, 'MAINTENANCE': 0, 'OUT_OF_COMM': 0, 'WARNING': 0, 'CURTAILMENT': 0, 'NO_DATA': 0}
         bax_plants = bax_snapshot.get("plants", {})
         from utils.role_manager import filter_authorized_plants
         _auth_keys = set(filter_authorized_plants(list(bax_plants.keys())))
         bax_plants = {k: v for k, v in bax_plants.items() if k in _auth_keys}
+        _meta_shorts = [str(k).split(' - ')[-1].replace(' WPP', '').strip() for k in meta_all.keys()]
+        _auth_shorts = set(filter_authorized_plants(_meta_shorts))
     
         for plant_name, turbines in meta_all.items():
             lats, lons = [], []
@@ -182,6 +184,8 @@ def _rt_govde():
             
             # Santral kısa adını çözümle (örn: '1 - Balabanli WPP' -> 'Balabanli')
             p_short = str(plant_name).split(' - ')[-1].replace(' WPP', '').strip()
+            if p_short not in _auth_shorts:
+                continue
             bax_info = bax_plants.get(p_short)
             
             # Santral kurulu gücünü hesapla
@@ -295,18 +299,19 @@ def _rt_govde():
                     if not isinstance(t_info, dict): continue
                     desig = t_info.get('designation', t_id)
                     cap_kw = float(t_info.get('capacity_kw', 0) or 0)
-                    status_counts['AVAILABLE'] += 1
+                    status_counts['NO_DATA'] += 1
                     status_data[plant_name].append({
                         'id': desig,
-                        'status': 'AVAILABLE',
-                        'power_kw': cap_kw * 0.5,
+                        'status': 'NO_DATA',
+                        'power_kw': None,
                         'capacity_kw': cap_kw,
-                        'wind_speed': 7.0,
+                        'wind_speed': None,
                         'plant': p_short
                     })
             
             total_power += plant_power
-            total_cap += plant_cap
+            if bax_info:
+                total_cap += plant_cap
         
             if lats and lons:
                 plants_data.append({'name': plant_name, 'lat': np.mean(lats), 'lon': np.mean(lons), 'power': plant_power, 'generators': len(turbines)})
@@ -329,6 +334,7 @@ def _rt_govde():
     n_warn = status_counts.get('WARNING', 0)
     n_ooc = status_counts.get('OUT_OF_COMM', 0)
     n_curt = status_counts.get('CURTAILMENT', 0)
+    n_no = status_counts.get('NO_DATA', 0)
     n_top = sum(status_counts.values())
     k1, k2, k3, k4 = st.columns(4)
     with k1:
@@ -362,6 +368,7 @@ def _rt_govde():
         <span style='display:inline-flex; align-items:center;'><span style='width:12px; height:12px; border-radius:3px; background:#ee9a36; margin-right:6px;'></span>Uyarı (Warning): <b style='margin-left:4px; color:#ee9a36;'>{n_warn}</b></span>
         <span style='display:inline-flex; align-items:center;'><span style='width:12px; height:12px; border-radius:3px; background:#66717d; margin-right:6px;'></span>Haberleşme Yok: <b style='margin-left:4px; color:#66717d;'>{n_ooc}</b></span>
         <span style='display:inline-flex; align-items:center;'><span style='width:12px; height:12px; border-radius:3px; background:#8e44ad; margin-right:6px;'></span>Kısıntı (Curtailment): <b style='margin-left:4px; color:#8e44ad;'>{n_curt}</b></span>
+        <span style='display:inline-flex; align-items:center;'><span style='width:12px; height:12px; border-radius:3px; background:#334155; margin-right:6px;'></span>Veri Yok (Çevrimdışı): <b style='margin-left:4px; color:#334155;'>{n_no}</b></span>
     </div>
     """
     st.markdown(_legend_html, unsafe_allow_html=True)
@@ -379,7 +386,8 @@ def _rt_govde():
             'MAINTENANCE': '🔵 Bakımda',
             'WARNING': '🟠 Uyarı',
             'OUT_OF_COMM': '⚪ Haberleşme Yok',
-            'CURTAILMENT': '🟣 Kısıntı'
+            'CURTAILMENT': '🟣 Kısıntı',
+            'NO_DATA': '⚫ Veri Yok (Çevrimdışı)'
         }
 
         def _get_cls(s):
@@ -389,6 +397,7 @@ def _rt_govde():
             if s == 'MAINTENANCE': return 'rt-maint'
             if s == 'WARNING': return 'rt-warn'
             if s == 'CURTAILMENT': return 'rt-curt'
+            if s == 'NO_DATA': return 'rt-comm'
             return 'rt-comm'
 
         def _make_trb_box(t):
@@ -396,7 +405,7 @@ def _rt_govde():
             cls = _get_cls(s)
             p_kw = t.get('power_kw')
             c_kw = t.get('capacity_kw', 0)
-            w_spd = t.get('wind_speed', 0.0)
+            w_spd = t.get('wind_speed') or 0.0
             pl_name = t.get('plant', '')
             
             if p_kw is not None:
@@ -407,7 +416,7 @@ def _rt_govde():
                 else:
                     prod_str = f"{p_kw:,.0f} kW"
             else:
-                prod_str = "Haberleşme Yok"
+                prod_str = "Veri Yok" if s == 'NO_DATA' else "Haberleşme Yok"
                 
             d_label = _durum_tr.get(s, s)
             cap_str = f"{c_kw:,.0f} kW" if c_kw > 0 else "-"

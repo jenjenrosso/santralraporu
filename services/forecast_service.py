@@ -505,7 +505,14 @@ def get_active_major_downtime_constraints(plant_id: str) -> dict:
                 continue
             if pd.notna(s_ts) and s_ts > now_ts + pd.Timedelta(days=14):
                 continue
-            is_derate = bool(int(r.get("is_derate") or 0))
+            _raw_der = r.get("is_derate", None)
+            if _raw_der is None:
+                is_derate = str(r.get("event_type") or "Tam Duruş").strip() != "Tam Duruş"
+            else:
+                try:
+                    is_derate = bool(int(_raw_der))
+                except (TypeError, ValueError):
+                    is_derate = bool(_raw_der)
             lim_kw_raw = r.get("power_limit_kw")
             lim_kw = float(lim_kw_raw) if (lim_kw_raw is not None and pd.notna(lim_kw_raw)) else None
             mode = "derate" if is_derate else "stop"

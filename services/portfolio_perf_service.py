@@ -114,7 +114,7 @@ def _load_portfolio_perf_cached(
         if not os.path.exists(mx):
             mx = "data/PowerCurveMaster.xlsx"
         pc_mapping_all, pc_curves = load_power_curve_master(mx)
-        turbine_meta_all = load_turbine_metadata(mx)
+        turbine_meta_all = load_turbine_metadata()
     except Exception:
         pass
 

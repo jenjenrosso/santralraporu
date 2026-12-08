@@ -141,9 +141,11 @@ def _evaluate_consolidated_anomalies_impl(
             )
             if not df_y_res.empty:
                 for _, r in df_y_res.iterrows():
-                    b_val = abs(float(r.get('Abs_Bias_Deg', 0.0) or 0.0))
-                    l_val = float(r.get('Est_Loss_MWh', 0.0) or 0.0)
-                    if b_val >= yaw_threshold_deg or float(r.get('Loss_Pct', 0.0) or 0.0) >= yaw_threshold_deg:
+                    if str(r.get('Signal_Flag', 'ok') or 'ok').strip().lower() != 'ok':
+                        continue
+                    b_val = abs(float(r.get('Abs_Yaw_Bias', 0.0) or 0.0))
+                    l_val = float(r.get('Lost_MWh', 0.0) or 0.0)
+                    if b_val >= yaw_threshold_deg or float(r.get('Power_Loss_Pct', 0.0) or 0.0) >= yaw_threshold_deg:
                         t = r['Turbine']
                         sev = "🔴 Kritik" if b_val >= 8.0 or l_val >= 50 else ("🟠 Yüksek" if b_val >= 5.0 else "🟡 Orta")
                         consolidated.append({
@@ -156,8 +158,8 @@ def _evaluate_consolidated_anomalies_impl(
                             "severity": sev,
                             "impact_mwh": l_val,
                             "deviation_desc": f"{b_val:+.1f}° Yaw Hatası",
-                            "diagnosis": r.get('Diagnosis', 'Rüzgar Takip Sapması'),
-                            "action": r.get('Action', f"Önerilen PLC Ofseti: {r.get('Rec_Offset_Deg', 0.0):+.1f}°")
+                            "diagnosis": r.get('Status', 'Rüzgar Takip Sapması'),
+                            "action": f"Önerilen PLC Ofseti: {float(r.get('Rec_PLC_Offset', 0.0) or 0.0):+.1f}°"
                         })
     except Exception as ex_y:
         logger.warning("Yaw misalignment anomali tespiti uyarısı: %s", ex_y)
@@ -196,46 +198,59 @@ def _evaluate_consolidated_anomalies_impl(
     except Exception as ex_p:
         logger.warning("Blade Pitch anomali hesaplama uyarısı: %s", ex_p)
 
-    # 4. Utility Availability Anomalileri
+    # 4. Utility Availability Anomalileri (SSOT: kpi_engine hibrit availability + Down_Loss)
+    # Uydurma yasaktır: günlük özet yoksa/okunamazsa bu blok sessizce atlanır.
+    # Eski `power > 0` oranı ve sabit kW çarpanı ile sentetik kayıp üretilmez.
     try:
-        tot_cnt_s = df_f.groupby('Turbine')[power_col].count()
-        run_cnt_s = df_f[df_f[power_col] > 0.0].groupby('Turbine')[power_col].count()
-        running_df = df_f[df_f[power_col] > 0.0]
-        mean_kw_s = running_df.groupby('Turbine')[power_col].mean()
+        from services.kpi_engine import compute_turbine_kpis
+        from loaders.event_processor import get_or_load_daily_summary
+        df_daily = get_or_load_daily_summary(active_plant)
+        t_kpi = pd.DataFrame()
+        if df_daily is not None and not df_daily.empty and "Date" in df_daily.columns:
+            _dd = pd.to_datetime(df_daily["Date"], errors="coerce")
+            _amask = pd.Series(True, index=df_daily.index)
+            if start_date is not None:
+                _amask &= _dd >= pd.to_datetime(start_date)
+            if end_date is not None:
+                _amask &= _dd < (pd.to_datetime(end_date) + pd.Timedelta(days=1))
+            df_sub = df_daily[_amask]
+            if not df_sub.empty:
+                t_kpi = compute_turbine_kpis(
+                    active_plant,
+                    df_sub,
+                    use_density=bool(use_air_density),
+                    df_scada=df_f,
+                    pc_mapping=pc_mapping or {},
+                    pc_curves=pc_curves or {},
+                    strip_boundary_tails=False,
+                )
+        if t_kpi is None or t_kpi.empty:
+            t_kpi = pd.DataFrame()
+        _tset_av = set(all_turbines or [])
+        _av_rows = t_kpi.to_dict("records") if not t_kpi.empty else []
 
-        time_candidates = [c for c in df_f.columns if 'time' in c.lower() or 'date' in c.lower()]
-        global_step_hours = 10.0 / 60.0
-        if time_candidates:
-            try:
-                t_samp = pd.to_datetime(df_f[time_candidates[0]].iloc[:100]).sort_values().diff().dt.total_seconds().dropna()
-                if not t_samp.empty and t_samp.median() > 0:
-                    global_step_hours = float(t_samp.median()) / 3600.0
-            except Exception:
-                pass
-
-        for t in all_turbines:
-            tot_cnt = int(tot_cnt_s.get(t, 0))
-            if tot_cnt > 0:
-                run_cnt = int(run_cnt_s.get(t, 0))
-                ua_pct = (run_cnt / tot_cnt * 100.0)
-                if ua_pct < avail_threshold_pct:
-                    downtime_h = (tot_cnt - run_cnt) * global_step_hours
-                    t_mean_kw = float(mean_kw_s.get(t, 850.0)) if pd.notna(mean_kw_s.get(t)) else 850.0
-                    lost_mwh = round(float(downtime_h * (t_mean_kw / 1000.0)), 1)
-                    sev = "🔴 Kritik" if ua_pct < 85.0 else "🟠 Yüksek"
-                    consolidated.append({
-                        "id": f"AVAIL_{t}",
-                        "detection_timestamp": _get_ts("Utility Availability", t),
-                        "detection_type": "Otomatik Tespit",
-                        "detection_method": "🤖 Otomatik (SCADA)",
-                        "turbine": t,
-                        "category": "Utility Availability",
-                        "severity": sev,
-                        "impact_mwh": lost_mwh,
-                        "deviation_desc": f"%{ua_pct:.1f} UA ({downtime_h:,.1f} sa duruş)",
-                        "diagnosis": "Düşük Emreamadelik ve Yüksek Duruş",
-                        "action": "Duruş kök nedenleri ve servis logları incelenmelidir."
-                    })
+        for kr in _av_rows:
+            t = str(kr.get("Turbine", "") or "").strip()
+            if not t or (_tset_av and t not in _tset_av):
+                continue
+            ua_pct = float(kr.get("Availability_Pct", 100.0) or 100.0)
+            if ua_pct < avail_threshold_pct:
+                down_h = float(kr.get("Downtime_Hours", 0.0) or 0.0)
+                lost_mwh = round(float(kr.get("Down_Loss_MWh", 0.0) or 0.0), 1)
+                sev = "🔴 Kritik" if ua_pct < 85.0 else "🟠 Yüksek"
+                consolidated.append({
+                    "id": f"AVAIL_{t}",
+                    "detection_timestamp": _get_ts("Utility Availability", t),
+                    "detection_type": "Otomatik Tespit",
+                    "detection_method": "🤖 Otomatik (SCADA)",
+                    "turbine": t,
+                    "category": "Utility Availability",
+                    "severity": sev,
+                    "impact_mwh": lost_mwh,
+                    "deviation_desc": f"%{ua_pct:.1f} UA ({down_h:,.1f} sa duruş)",
+                    "diagnosis": "Düşük Emreamadelik ve Yüksek Duruş",
+                    "action": "Duruş kök nedenleri ve servis logları incelenmelidir."
+                })
     except Exception as ex_av:
         logger.warning("Utility Availability anomali hesaplama uyarısı: %s", ex_av)
 
@@ -383,12 +398,18 @@ def evaluate_dga_and_thermal_anomalies(active_plant: str) -> list:
                     trafo = str(r.get("trafo_name") or r.get("trafo_id") or "Trafo")
                     dt_str = str(r.get("sample_date") or "")[:10]
                     out.append({
-                        "Turbine": trafo,
-                        "Type": "DGA Yağ Anomalisi",
-                        "Severity": "🔴 Kritik",
-                        "Impact_MWh": 0.0,
-                        "Detail": f"DGA kritik bulgu ({r.get(s_col)}) — Numune: {dt_str}",
-                        "Timestamp": dt_str,
+                        "detection_timestamp": dt_str,
+                        "detection_type": "Otomatik Tespit",
+                        "detection_method": "🤖 Otomatik (DGA)",
+                        "turbine": trafo,
+                        "category": "DGA Yağ Anomalisi",
+                        "severity": "🔴 Kritik",
+                        "impact_mwh": 0.0,
+                        "deviation_desc": f"DGA kritik bulgu ({r.get(s_col)})",
+                        "diagnosis": f"DGA kritik bulgu ({r.get(s_col)}) — Numune: {dt_str}",
+                        "action": "Trafo yağ numunesi ve DGA trendi incelenmelidir.",
+                        "action_status": "⚪ Bildirilmedi",
+                        "action_state": "none",
                     })
     except Exception:
         pass
@@ -404,12 +425,18 @@ def evaluate_dga_and_thermal_anomalies(active_plant: str) -> list:
                 for _, r in crit_th.iterrows():
                     eq = str(r.get("Ekipman") or r.get("Trafo") or "Trafo Termal")
                     out.append({
-                        "Turbine": eq,
-                        "Type": "Trafo Termal Anomali",
-                        "Severity": "🟠 Yüksek",
-                        "Impact_MWh": 0.0,
-                        "Detail": f"Termal eşik aşımı ({int(r[al_col])} alarm)",
-                        "Timestamp": "",
+                        "detection_timestamp": "",
+                        "detection_type": "Otomatik Tespit",
+                        "detection_method": "🤖 Otomatik (Termal)",
+                        "turbine": eq,
+                        "category": "Trafo Termal Anomali",
+                        "severity": "🟠 Yüksek",
+                        "impact_mwh": 0.0,
+                        "deviation_desc": f"Termal eşik aşımı ({int(r[al_col])} alarm)",
+                        "diagnosis": f"Termal eşik aşımı ({int(r[al_col])} alarm)",
+                        "action": "Trafo termal kamerası ve yük geçmişi incelenmelidir.",
+                        "action_status": "⚪ Bildirilmedi",
+                        "action_state": "none",
                     })
     except Exception:
         pass

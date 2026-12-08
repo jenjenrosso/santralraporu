@@ -24,7 +24,7 @@ def test_evaluate_consolidated_anomalies_empty():
     )
     assert res == []
 
-def test_evaluate_consolidated_anomalies_pitch_and_availability():
+def test_evaluate_consolidated_anomalies_pitch_and_availability(monkeypatch):
     """Yapay SCADA verisiyle Pitch ve Availability anomali tespit servis mantığını doğrular."""
     # 60 adet 10 dakikalık kayıt üret
     base_time = datetime(2026, 1, 1, 0, 0, 0)
@@ -53,6 +53,17 @@ def test_evaluate_consolidated_anomalies_pitch_and_availability():
 
     df = pd.DataFrame(data)
 
+    # Availability SSOT'tan okunur (günlük özet); sentetik SCADA oranından uydurulmaz.
+    import services.kpi_engine as ke
+    import loaders.event_processor as ep
+    monkeypatch.setattr(ep, "get_or_load_daily_summary",
+                        lambda *a, **k: pd.DataFrame([{"Date": "2026-01-01",
+                                                       "Turbine": "T02"}]))
+    monkeypatch.setattr(ke, "compute_turbine_kpis",
+                        lambda *a, **k: pd.DataFrame(
+                            [{"Turbine": "T02", "Availability_Pct": 80.0,
+                              "Downtime_Hours": 4.0, "Down_Loss_MWh": 12.5}]))
+
     res = evaluate_consolidated_anomalies(
         df_scada=df,
         time_col="Timestamp",
@@ -72,6 +83,9 @@ def test_evaluate_consolidated_anomalies_pitch_and_availability():
     assert "T01" in turbines
     assert "Utility Availability" in categories
     assert "T02" in turbines
+    av = [r for r in res if r.get("category") == "Utility Availability"
+          and r.get("turbine") == "T02"]
+    assert len(av) == 1 and av[0]["impact_mwh"] == pytest.approx(12.5)
 
 def test_dispatch_anomaly_notification_and_action_creation():
     """Platform bağımsız bildirim servisi ve otomatik aksiyon oluşturulmasını test eder."""

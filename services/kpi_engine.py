@@ -236,10 +236,11 @@ def evaluate_kpi_sanity(k: Dict[str, Any]) -> List[Dict[str, str]]:
             ),
         })
 
-    # 4) Enerji bilançosu: Possible = Üretim + Kayıp - Overperf + İç Tüketim
+    # 4) Enerji bilançosu: Possible = Brüt Üretim + Kayıp - Overperf
+    # (prod_mwh zaten Brüt Prod_Clip_MWh değeridir; iç tüketim bunun içindedir.)
     # (SCADA verisi olmayan event_open_meteo fallback dönemlerinde atlanır.)
     if theo > 1.0 and k.get("loss_source") != "event_open_meteo":
-        expected = prod + loss - over + cons
+        expected = prod + loss - over
         gap = theo - expected
         tol = max(0.02 * theo, 5.0)
         if abs(gap) > tol:
@@ -248,7 +249,7 @@ def evaluate_kpi_sanity(k: Dict[str, Any]) -> List[Dict[str, str]]:
                 "severity": "warning",
                 "message": (
                     f"Enerji bilançosu kapanmıyor: Possible {theo:,.1f} MWh, "
-                    f"Üretim+Kayıp-Overperf+İçTüketim {expected:,.1f} MWh "
+                    f"Brüt Üretim+Kayıp-Overperf {expected:,.1f} MWh "
                     f"(fark {gap:+,.1f} MWh, tolerans ±{tol:,.1f}). "
                     "Kayıp kovalarından biri eksik veya çift sayılıyor."
                 ),
@@ -623,9 +624,9 @@ def compute_plant_kpis(
             if not df_maj.empty:
                 if turbs and "Türbin" in df_maj.columns:
                     _tset = set(turbs)
-                    _m_flt = df_maj[df_maj["Türbin"].astype(str).isin(_tset)]
-                    if not _m_flt.empty:
-                        df_maj = _m_flt
+                    df_maj = df_maj[df_maj["Türbin"].astype(str).isin(_tset)].copy()
+                if "Is_Derate" in df_maj.columns:
+                    df_maj = df_maj[~df_maj["Is_Derate"].fillna(False).astype(bool)].copy()
                 major_down_count = int(len(df_maj))
                 major_down_hours = float(pd.to_numeric(df_maj.get("Dönem İçi Duruş (Saat)", 0.0), errors="coerce").fillna(0.0).sum())
                 raw_maj_mwh = float(pd.to_numeric(df_maj.get("Dönem İçi Kayıp (MWh)", 0.0), errors="coerce").fillna(0.0).sum())
@@ -722,7 +723,9 @@ def compute_plant_kpis(
             and "Run_Hours" in df_daily_sub.columns
             and _safe_sum(df_daily_sub, "Run_Hours") > 0
         ):
-            eff_avail_hours = _safe_sum(df_daily_sub, "Run_Hours")
+            eff_avail_hours = _safe_sum(df_daily_sub, "Run_Hours") + _safe_sum(
+                df_daily_sub, "External_Grid_Hours"
+            )
             availability_pct = max(0.0, min(100.0, (eff_avail_hours / total_possible_farm_hours) * 100.0))
             availability_source = "active_power_fallback"
         else:

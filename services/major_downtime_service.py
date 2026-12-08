@@ -120,13 +120,20 @@ def _resolve_turbine_power_curve(
             rated_kw = float(np.max(pw)) if len(pw) else 3450.0
             return ws, pw, rated_kw
 
-        meta_all = load_turbine_metadata(master_xlsx)
+        meta_all = load_turbine_metadata()
         t_meta = resolve_turbine_meta(meta_all.get(plant_id, {}), turbine) or {}
-        rated_kw = float(t_meta.get("capacity_kw") or 3450.0)
+        rated_kw = float(t_meta.get("capacity_kw") or 0.0)
+        if rated_kw <= 0.0:
+            logger.warning(
+                "Anma gücü çözülemedi (%s / %s); 0.0 kW dönüldü.", plant_id, turbine
+            )
         return None, None, rated_kw
     except Exception as exc:
         logger.debug("Güç eğrisi yüklenemedi (%s / %s): %s", plant_id, turbine, exc)
-        return None, None, 3450.0
+        logger.warning(
+            "Güç eğrisi/metadata okunamadı (%s / %s); 0.0 kW dönüldü.", plant_id, turbine
+        )
+        return None, None, 0.0
 
 
 def _read_scada_wind_series(
@@ -643,6 +650,7 @@ def get_major_downtimes_summary_for_period(
                 "ID": rd["id"],
                 "Türbin": rd["turbine"],
                 "Tip": tip_lbl,
+                "Is_Derate": bool(is_der),
                 "Komponent": rd["component"],
                 "Hasar / Duruş Nedeni": rd["damage_reason"],
                 "Başlangıç": m_s.strftime("%d.%m.%Y %H:%M"),

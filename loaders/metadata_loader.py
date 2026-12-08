@@ -248,8 +248,8 @@ def load_curtailment_intervals(plant_name=None):
                 if p_clean and (s_low in p_clean or p_clean in s_low):
                     target_sheet = s
                     break
-            if not target_sheet and len(all_sheets) > 0:
-                target_sheet = all_sheets[0]
+            if not target_sheet:
+                return []
                 
             sub_df = df_p[df_p['sheet_name'] == target_sheet]
             if 'talimat_turu' in sub_df.columns:
@@ -272,7 +272,7 @@ def load_curtailment_intervals(plant_name=None):
                 sheet_target = s
                 break
         if not sheet_target:
-            sheet_target = xl.sheet_names[0]
+            return []
             
         df = pd.read_excel(excel_path, sheet_name=sheet_target)
         intervals = []
