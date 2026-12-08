@@ -392,6 +392,7 @@ def calculate_fleet_summary_kpis(plant_daily_map, use_density, total_days, plant
 
 def calculate_summary_kpis(df_daily_sub, df_scada, df_event, use_density, total_days, time_col, p_col, dur_col, loss_col, plant_name=None):
     """Yönetici özeti ekranı için tüm üretim, kayıp, bulunabilirlik ve overperformance metriklerini SSOT motoruyla hesaplar."""
+    k = None
     if not df_daily_sub.empty:
         from services.kpi_engine import compute_plant_kpis
         _pid = plant_name or st.session_state.get('selected_plant', '')
@@ -437,6 +438,8 @@ def calculate_summary_kpis(df_daily_sub, df_scada, df_event, use_density, total_
             'missing_power_days': k.get('missing_power_days', 0),
             'loss_source': k.get('loss_source', 'scada_slice'),
             'sanity_issues': k.get('sanity_issues', []),
+            'capacity_factor_pct': k.get('cf_pct', 0.0),
+            'farm_rated_mw': k.get('capacity_mw', 0.0),
         }
     else:
         total_net_prod_mwh = (df_scada[p_col].sum() * (10.0 / 60.0)) / 1000.0 if p_col in df_scada.columns else 0.0
@@ -509,7 +512,9 @@ def calculate_summary_kpis(df_daily_sub, df_scada, df_event, use_density, total_
         'total_overperf_mwh': total_overperf_mwh,
         'total_scada_possible_mwh': total_scada_possible_mwh,
         'turbine_count': turbine_count,
-        'period_hours_single': period_hours_single
+        'period_hours_single': period_hours_single,
+        'capacity_factor_pct': (k.get('cf_pct', 0.0) if isinstance(k, dict) else 0.0),
+        'farm_rated_mw': (k.get('capacity_mw', 0.0) if isinstance(k, dict) else 0.0),
     }
 
 

@@ -262,7 +262,7 @@ def main():
     # yeniden hesaplanmaz. Yalnızca SSOT üretemediyse eski yedek devreye girer.
     cf_pct = float(kpi_metrics.get('capacity_factor_pct', 0.0) or 0.0)
     farm_rated_mw = float(kpi_metrics.get('farm_rated_mw', 0.0) or 0.0)
-    if not (cf_pct > 0 and farm_rated_mw > 0):
+    if farm_rated_mw <= 0:
         rated_kw = 3450.0  # son çare yedek; metadata çözümü önceliklidir
         if pc_curves:
             c = list(pc_curves.values())[0]
