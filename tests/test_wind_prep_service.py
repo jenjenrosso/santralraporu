@@ -12,7 +12,9 @@ def test_get_sector_angle():
     assert get_sector_angle(0, sector_angles) == 0.0
     assert get_sector_angle(10, sector_angles) == 0.0
     assert get_sector_angle(25, sector_angles) == 22.5
-    assert get_sector_angle(np.nan, sector_angles) == 0.0
+    # Eksik yön Kuzey (0.0) uydurulmaz; NaN korunur ve sektör agregasyonundan
+    # hariç tutulur (M6 düzeltmesi, 09.12.2026 kullanıcı onaylı).
+    assert np.isnan(get_sector_angle(np.nan, sector_angles))
 
 def test_prepare_wind_scada_data_basic():
     dates = pd.date_range("2026-01-01 00:00", periods=6, freq="10min")

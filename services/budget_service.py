@@ -63,46 +63,47 @@ def get_annual_budget(plant_name, year):
 
 def get_monthly_budget_distribution(plant_name, year, df_daily_sub=None):
     """
-    Yıllık net bütçeyi aylara dağıtır.
-    
-    Dağıtım Mantığı:
-    ----------------
-    Eğer `df_daily_sub` mevcutsa, gerçekleşen aylık üretimin yıllık toplama oranını (profil)
-    kullanır. Aksi takdirde aylara eşit (1/12) dağıtır.
-    
+    Yıllık NET bütçeyi aylara dağıtır.
+
+    Dağıtım Mantığı (döngüsel değil):
+    ---------------------------------
+    Hedef yıla filtrelenir; her aya, o ayda kapsanan gün / yıldaki gün sayısı
+    oranında bütçe düşer. Gerçekleşen üretime orantılı dağıtım YOKTUR (aksi halde
+    her ay Gerçekleşme/Bütçe oranı yapay olarak eşit çıkardı).
+    Net tanım: Prod_MWh (Prod_Clip_MWh brüttür, burada kullanılmaz).
+
     Döndürür
     --------
-    dict: { '2026-01': MWh, '2026-02': MWh, ... }, toplam_donem_butcesi_mwh
+    dict: { '2026-01': MWh, ... }, toplam_donem_butcesi_mwh
     """
+    import calendar as _cal
     annual_mwh = get_annual_budget(plant_name, year)
     if annual_mwh <= 0:
         return {}, 0.0
 
-    all_months = [f"{year}-{m:02d}" for m in range(1, 13)]
+    year = int(year)
+    days_in_year = 366 if _cal.isleap(year) else 365
     monthly_budget = {}
 
     if df_daily_sub is not None and not df_daily_sub.empty and 'Date' in df_daily_sub.columns:
         df_c = df_daily_sub.copy()
         df_c['_dt'] = pd.to_datetime(df_c['Date'], errors='coerce')
-        df_c['_m'] = df_c['_dt'].dt.strftime('%Y-%m')
-        
-        # Filtrelenen dönemdeki aylık üretimler
-        prod_col = 'Prod_Clip_MWh' if 'Prod_Clip_MWh' in df_c.columns else 'Prod_MWh'
-        m_grouped = df_c.groupby('_m')[prod_col].sum()
-        total_act_mwh = m_grouped.sum()
-
-        if total_act_mwh > 0:
-            # Dönemdeki ayların profili
-            for m_str, m_prod in m_grouped.items():
-                ratio = m_prod / total_act_mwh
-                # Yıldan döneme düşen payın aylık dağılımı
-                monthly_budget[m_str] = ratio * (annual_mwh * (len(m_grouped) / 12.0))
-        else:
-            for m_str in all_months:
-                monthly_budget[m_str] = annual_mwh / 12.0
+        df_c = df_c[df_c['_dt'].notna() & (df_c['_dt'].dt.year == year)]
+        if not df_c.empty:
+            df_c['_m'] = df_c['_dt'].dt.strftime('%Y-%m')
+            m_days = df_c.groupby('_m')['_dt'].apply(lambda s: s.dt.date.nunique())
+            for m_str, cov in m_days.items():
+                try:
+                    _my, _mm = m_str.split('-')
+                    _dim = _cal.monthrange(int(_my), int(_mm))[1]
+                except (ValueError, IndexError):
+                    _dim = 30
+                _cov = max(0, min(int(cov), _dim))
+                monthly_budget[m_str] = annual_mwh * (_cov / days_in_year)
     else:
-        for m_str in all_months:
-            monthly_budget[m_str] = annual_mwh / 12.0
+        # Veri yoksa nötr eşit dağıtım (üretim bilgisi olmadığı için döngüsellik yok).
+        for m in range(1, 13):
+            monthly_budget[f"{year}-{m:02d}"] = annual_mwh / 12.0
 
     period_total_budget = sum(monthly_budget.values())
     return monthly_budget, period_total_budget

@@ -351,7 +351,8 @@ def _load_actual_hourly_scada(plant_id: str, min_dt: pd.Timestamp, max_dt: pd.Ti
 
         df_sc = df_sc.copy()
         df_sc["Hourly_Time"] = pd.to_datetime(df_sc[tc], errors="coerce").dt.floor("h")
-        df_sc[pc] = pd.to_numeric(df_sc[pc], errors="coerce")
+        # Brüt kıyas: negatif iç tüketim dilimleri 0'a kırpılır.
+        df_sc[pc] = pd.to_numeric(df_sc[pc], errors="coerce").clip(lower=0.0)
         agg = {pc: "sum"}
         if wc and wc in df_sc.columns:
             df_sc[wc] = pd.to_numeric(df_sc[wc], errors="coerce")
@@ -424,10 +425,14 @@ def evaluate_6slot_snapshots(
         df_w["Actual_MWh"] = np.nan
 
     if not df_w.empty:
+        # Tahmin yalnızca gerçekleşmesi gözlenen saatler üzerinden toplanır;
+        # gerçekleşmemiş 12-23 saatlik dilim yapay hata üretmez.
+        _dfw = df_w.copy()
+        _dfw["_pred_m"] = _dfw["pred_v2_mwh"].where(_dfw["Actual_MWh"].notna(), 0.0)
         win_summary = (
-            df_w.groupby(["run_date", "run_slot", "run_ts"], as_index=False)
+            _dfw.groupby(["run_date", "run_slot", "run_ts"], as_index=False)
             .agg(
-                Pred_24h_MWh=("pred_v2_mwh", "sum"),
+                Pred_24h_MWh=("_pred_m", "sum"),
                 Actual_24h_MWh=("Actual_MWh", lambda s: float(s.sum()) if s.notna().sum() >= 12 else np.nan),
                 Matched_Hours=("Actual_MWh", lambda s: int(s.notna().sum())),
             )

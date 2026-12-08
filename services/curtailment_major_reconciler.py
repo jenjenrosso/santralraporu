@@ -154,6 +154,7 @@ def _load_plant_scada_wind_batch(
             cols = pf.schema.names
             t_col = next((c for c in cols if any(k in c.lower() for k in ("pctimestamp", "timestamp", "time", "date"))), None)
             turb_col = next((c for c in cols if c.lower() in ("turbine", "türbin", "turbin")), None)
+            ta_col = next((c for c in cols if any(k in c.lower() for k in ("ambienttemp", "ambient temp", "sıcaklık", "sicaklik", "temperature")) and not any(ex in c.lower() for ex in ("phase", "bearing", "gear", "gen"))), None)
             w_col = next(
                 (
                     c for c in cols
@@ -174,11 +175,12 @@ def _load_plant_scada_wind_batch(
             if not t_col or not turb_col or not w_col:
                 continue
 
+            read_cols = [t_col, turb_col, w_col] + ([ta_col] if ta_col else [])
             filters = [(t_col, ">=", q_start), (t_col, "<=", q_end)]
             try:
-                df_w = pd.read_parquet(str(p), columns=[t_col, turb_col, w_col], filters=filters)
+                df_w = pd.read_parquet(str(p), columns=read_cols, filters=filters)
             except Exception:
-                df_w = pd.read_parquet(str(p), columns=[t_col, turb_col, w_col])
+                df_w = pd.read_parquet(str(p), columns=read_cols)
 
             if df_w.empty:
                 continue
@@ -200,6 +202,7 @@ def _load_plant_scada_wind_batch(
                 "turb": df_w.loc[valid, turb_col].to_numpy(),
                 "ts_ns": _series_to_ns(ts_s.loc[valid]),
                 "ws": ws_s.loc[valid].to_numpy(dtype=np.float64),
+                "ta": pd.to_numeric(df_w.loc[valid, ta_col], errors="coerce").to_numpy(dtype=np.float64) if ta_col else np.nan,
             })
             min_ns = _ts_to_ns(min_ts - pd.Timedelta(minutes=15))
             max_ns = _ts_to_ns(max_ts + pd.Timedelta(minutes=15))
@@ -212,6 +215,7 @@ def _load_plant_scada_wind_batch(
                 result[str(t_name)] = (
                     grp_s["ts_ns"].to_numpy(dtype=np.int64),
                     grp_s["ws"].to_numpy(dtype=np.float64),
+                    grp_s["ta"].to_numpy(dtype=np.float64),
                 )
             if result:
                 return result
@@ -233,9 +237,11 @@ def _merge_intervals_ns(intervals: List[Tuple[int, int, Optional[float]]]) -> Li
     merged: List[Tuple[int, int, Optional[float]]] = [sorted_iv[0]]
     for s, e, lim in sorted_iv[1:]:
         ps, pe, plim = merged[-1]
-        if s <= pe:
+        # Yalnızca aynı kısıt türü birleşir: Tam Duruş (None) Derate'i yutmaz;
+        # 30 dk stop + 2 sa derate iki ayrı parça olarak korunur.
+        same_kind = (plim is None) == (lim is None)
+        if s <= pe and same_kind:
             new_e = max(pe, e)
-            # İkisinden biri Tam Duruş (None) ise Tam Duruş kazanır; ikisi de derate ise düşük limit
             if plim is None or lim is None:
                 new_lim = None
             else:
@@ -418,6 +424,24 @@ def reconcile_curtailment_with_major_downtimes(
 
     pc_cache: Dict[Tuple[str, str], Tuple[Optional[np.ndarray], Optional[np.ndarray], float]] = {}
     scada_pot_cache: Dict[Tuple[str, str], Tuple[np.ndarray, np.ndarray]] = {}
+    _meta_by_plant: Dict[str, dict] = {}
+    try:
+        from loaders.metadata_loader import load_turbine_metadata as _lm, resolve_turbine_meta as _rtm
+        from domain.operational_limits import resolve_reference_density as _rrd
+        from calculators.atmospheric import normalize_wind_speed_iec as _nrm
+    except Exception:
+        _lm = _rtm = _rrd = _nrm = None
+
+    def _turb_h_rho(_pid, _turb):
+        try:
+            if _pid not in _meta_by_plant:
+                _meta_by_plant[_pid] = (_lm().get(_pid, {}) or {}) if _lm else {}
+            _tm = (_rtm(_meta_by_plant[_pid], _turb) or {}) if _rtm else {}
+            _h = float(_tm.get('total_hub_altitude_m', 550.0) or 550.0)
+            _r = float((_rrd(_tm) or 1.225)) if _rrd else 1.225
+            return _h, _r, _tm
+        except Exception:
+            return 550.0, 1.225, {}
 
     if use_scada:
         for pid, (t_set, min_ns, max_ns) in scada_requests.items():
@@ -429,11 +453,29 @@ def reconcile_curtailment_with_major_downtimes(
             )
             for turb in t_set:
                 ws_c, pw_c, rated_kw = _resolve_turbine_power_curve(pid, turb)
+                if not (rated_kw and rated_kw > 0):
+                    # Eğri yoksa metadata anma gücü (uydurma 3450 yerine).
+                    _, _, _tm0 = _turb_h_rho(pid, turb)
+                    try:
+                        rated_kw = float((_tm0 or {}).get('capacity_kw', 0) or 0)
+                    except (TypeError, ValueError):
+                        rated_kw = 0.0
                 pc_cache[(pid, turb)] = (ws_c, pw_c, rated_kw)
                 if turb in wind_map and ws_c is not None and pw_c is not None and len(ws_c) >= 2:
-                    ts_arr, ws_arr = wind_map[turb]
-                    # Vektörel güç eğrisi interpolasyonu (kW) — tek seferde!
-                    pot_kw_arr = np.interp(ws_arr, ws_c, pw_c, left=0.0, right=0.0)
+                    ts_arr = wind_map[turb][0]
+                    ws_arr = wind_map[turb][1]
+                    ta_arr = wind_map[turb][2] if len(wind_map[turb]) > 2 else np.full_like(ws_arr, np.nan, dtype=float)
+                    _h, _r, _ = _turb_h_rho(pid, turb)
+                    if _nrm is not None:
+                        try:
+                            _t_fill = np.where(np.isfinite(ta_arr), ta_arr, 15.0)
+                            _w_eff = np.asarray(_nrm(ws_arr, _t_fill, hub_altitude_m=_h, rho_ref=_r), dtype=float)
+                        except Exception:
+                            _w_eff = ws_arr
+                    else:
+                        _w_eff = ws_arr
+                    # Vektörel güç eğrisi interpolasyonu (kW, IEC-normal rüzgarla) — tek seferde!
+                    pot_kw_arr = np.interp(np.nan_to_num(_w_eff, nan=0.0), ws_c, pw_c, left=0.0, right=0.0)
                     scada_pot_cache[(pid, turb)] = (ts_arr, pot_kw_arr)
     else:
         for _, (pid, _, by_turb) in row_overlaps.items():
@@ -456,7 +498,7 @@ def reconcile_curtailment_with_major_downtimes(
 
         for turb in turbs_sorted:
             merged_ivs = _merge_intervals_ns(by_turb[turb])
-            _, _, rated_kw = pc_cache.get((pid, turb), (None, None, 3450.0))
+            _, _, rated_kw = pc_cache.get((pid, turb), (None, None, 0.0))
             turb_mw = max(0.1, rated_kw / 1000.0)
             cap_share = min(1.0, turb_mw / plant_cap_mw) if plant_cap_mw > 0 else 0.0
 
@@ -473,7 +515,7 @@ def reconcile_curtailment_with_major_downtimes(
                 if sc_pair is not None:
                     ts_arr, pot_kw_arr = sc_pair
                     idx_l = int(np.searchsorted(ts_arr, ov_s, side="left"))
-                    idx_r = int(np.searchsorted(ts_arr, ov_e, side="right"))
+                    idx_r = int(np.searchsorted(ts_arr, ov_e, side="left"))
                     if idx_r > idx_l:
                         slice_kw = pot_kw_arr[idx_l:idx_r]
                         if lim_kw is not None:

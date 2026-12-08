@@ -238,28 +238,28 @@ def get_or_create_bias_matrix(plant_name: str, df_scada: pd.DataFrame = None, fo
             existing_loaded = False
 
     if not existing_loaded:
-        # Build baseline 2D matrix (16 sectors x 25 speed bins)
-        # Bandirma has strong NE (poyraz) ridge speed-up (+15% to +25% at 5-10 m/s), 
-        # moderate SW (lodos) speed-up (+5% to +10%), and slight drop at extreme winds (>18 m/s).
+        # Baz matris: yalnızca Bandırma'ya Poyraz/Lodos yöresel ön-bilgisi;
+        # diğer sahalar nötr 1.0'dan başlar (amprik loglarla eğitilir).
         matrix = np.ones((16, 25), dtype=float)
-        
-        # 16 compass sectors (22.5 deg): 
-        # 0=N, 1=NNE (22.5), 2=NE (45 - Poyraz), 3=ENE, 4=E, 5=ESE, 6=SE, 7=SSE,
-        # 8=S, 9=SSW, 10=SW (225 - Lodos), 11=WSW, 12=W, 13=WNW, 14=NW, 15=NNW
+        _is_bandirma = "bandirma" in str(plant_name or "").lower()
         for s in range(16):
             # Directional multiplier based on local prevailing winds
-            if s in [1, 2, 3]: # NE / Poyraz sectors
+            if _is_bandirma and s in [1, 2, 3]: # NE / Poyraz sectors
                 dir_factor = 1.20 # Ridge acceleration: +20%
-            elif s in [9, 10, 11]: # SW / Lodos sectors
+            elif _is_bandirma and s in [9, 10, 11]: # SW / Lodos sectors
                 dir_factor = 1.10 # +10%
-            elif s in [0, 15]: # North
+            elif _is_bandirma and s in [0, 15]: # North
                 dir_factor = 1.12
+            elif not _is_bandirma:
+                dir_factor = 1.0 # nötr başlangıç
             else: # East/West cross-winds
                 dir_factor = 0.95
                 
             for b in range(25):
                 speed_val = b + 0.5 # midpoint of speed bin
-                if speed_val <= 3.0:
+                if not _is_bandirma:
+                    speed_scale = 1.0 # nötr başlangıç
+                elif speed_val <= 3.0:
                     speed_scale = 1.05 # Low winds
                 elif 3.0 < speed_val <= 11.0:
                     speed_scale = 1.0 # Linear peak zone
@@ -286,11 +286,26 @@ def get_or_create_bias_matrix(plant_name: str, df_scada: pd.DataFrame = None, fo
                     
                     df_logs["H_Time"] = pd.to_datetime(df_logs["Target_Time"]).dt.floor("h")
                     merged = pd.merge(df_logs, scada_mean, on="H_Time", how="inner")
+                    # Watermark: yalnızca daha önce eğitilmemiş log satırları işlenir;
+                    # aynı geçmiş tekrar tekrar EMA'dan geçirilmez.
+                    _wm_file = bias_file + ".watermark.json"
+                    _wm_last = None
+                    try:
+                        import json as _json_wm
+                        if os.path.exists(_wm_file):
+                            with open(_wm_file, "r", encoding="utf-8") as _wf:
+                                _wm_last = pd.to_datetime((_json_wm.load(_wf) or {}).get("last_h_time"), errors="coerce")
+                    except Exception:
+                        _wm_last = None
+                    if _wm_last is not None and pd.notna(_wm_last):
+                        merged = merged[pd.to_datetime(merged["H_Time"], errors="coerce") > _wm_last]
                     if len(merged) >= 20:
                         for _, row in merged.iterrows():
                             fc_w = float(row["Forecast_Wind_100m"])
                             fc_d = float(row.get("Forecast_Wind_Dir", 0.0))
                             act_w = float(row["SCADA_Wind"])
+                            if not (np.isfinite(fc_w) and np.isfinite(fc_d) and np.isfinite(act_w)):
+                                continue
                             
                             s_idx = int(((fc_d + 11.25) % 360) // 22.5) % 16
                             b_idx = int(np.clip(fc_w, 0, 24))
@@ -299,6 +314,12 @@ def get_or_create_bias_matrix(plant_name: str, df_scada: pd.DataFrame = None, fo
                                 ratio = act_w / fc_w
                                 # Exponential moving average update (90% prior, 10% new sample)
                                 matrix[s_idx, b_idx] = 0.90 * matrix[s_idx, b_idx] + 0.10 * np.clip(ratio, 0.6, 1.5)
+                    try:
+                        import json as _json_wm2
+                        with open(_wm_file, "w", encoding="utf-8") as _wf2:
+                            _json_wm2.dump({"last_h_time": str(pd.to_datetime(merged["H_Time"]).max())}, _wf2)
+                    except Exception:
+                        pass
                     del merged, scada_mean, df_logs
         except (TypeError, ValueError, KeyError, IndexError) as e:
             logger.warning("Deneysel oran güncellemesi atlandı, mevcut matris korunuyor: %s", e)
@@ -395,8 +416,12 @@ def compute_spatial_directional_ratios(df_scada: pd.DataFrame, plant_name: str, 
         "B (W)", "B-KB (WNW)", "KB (NW)", "K-KB (NNW)"
     ]
     
-    sector_indices = np.digitize((c_dir + 11.25) % 360, sector_bins) - 1
-    sector_indices = np.clip(sector_indices, 0, 15)
+    c_dir_num = pd.to_numeric(c_dir, errors='coerce')
+    sector_indices = pd.Series(-1, index=c_dir.index)
+    _fin_d = c_dir_num.notna()
+    if _fin_d.any():
+        sector_indices[_fin_d] = np.clip(
+            np.digitize(((c_dir_num[_fin_d] + 11.25) % 360).to_numpy(), sector_bins) - 1, 0, 15)
     
     ratio_records = []
     for sec_idx, sec_name in enumerate(sector_labels):
@@ -522,6 +547,7 @@ def get_active_major_downtime_constraints(plant_id: str) -> dict:
                 constraints[turb] = {
                     "mode": mode,
                     "limit_kw": lim_kw if mode == "derate" else 0.0,
+                    "start_ts": s_ts if pd.notna(s_ts) else None,
                     "end_ts": None if is_ongoing else e_ts,
                     "is_ongoing": is_ongoing,
                 }

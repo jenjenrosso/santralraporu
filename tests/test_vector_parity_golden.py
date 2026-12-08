@@ -22,8 +22,11 @@ SECTOR_ANGLES = np.linspace(0, 337.5, 16)
 
 
 def _vector_sector(deg_series: pd.Series) -> pd.Series:
-    """Referans vektör formül (gelecekteki実装 ile birebir olmalı)."""
-    out = pd.Series(np.zeros(len(deg_series)), index=deg_series.index, dtype=float)
+    """Referans vektör formül (gelecekteki実装 ile birebir olmalı).
+
+    NaN korunur (M6, 09.12.2026 kullanıcı onaylı); skaler yolla parite korunur.
+    """
+    out = pd.Series(np.full(len(deg_series), np.nan), index=deg_series.index, dtype=float)
     mask = deg_series.notna()
     d = deg_series[mask] % 360
     idx = (np.floor((d + 11.25) / 22.5) % 16).astype(int)
@@ -38,9 +41,9 @@ def test_sector_mapping_full_range_parity():
     expected = pd.Series([get_sector_angle(d, SECTOR_ANGLES) for d in s], dtype=float)
     got = _vector_sector(s)
     pd.testing.assert_series_equal(got, expected, check_names=False)
-    # NaN/None -> 0.0 mühürlendi (Ajan-4 şartı)
-    assert got.iloc[-2] == 0.0
-    assert got.iloc[-1] == 0.0
+    # NaN/None korunur (Kuzey/0.0 uydurulmaz — M6, 09.12.2026 kullanıcı onaylı);
+    # skaler ve vektör yol hâlâ birebir aynı sonucu verir.
+    assert pd.isna(got.iloc[-2]) and pd.isna(got.iloc[-1])
 
 
 def test_sector_mapping_boundaries():
@@ -117,7 +120,8 @@ def test_sector_mapping_production_helper_parity():
     s = pd.Series(degs, dtype="float64")
     expected = pd.Series([scalar(d, sector_angles) for d in s], dtype=float)
     pd.testing.assert_series_equal(vector_sector_angles(s, sector_angles), expected, check_names=False)
-    # Sayısal-olmayan girdiler eskiden KİLİTLENİRDİ, artık 0.0 (fail-closed iyileşmesi)
+    # Sayısal-olmayan girdiler NaN'e düşer ve NaN korunur (0.0 uydurulmaz).
     mixed = pd.to_numeric(pd.Series([45.0, "bozuk", None], dtype=object), errors="coerce")
     got = vector_sector_angles(mixed, sector_angles)
-    assert list(got) == [45.0, 0.0, 0.0]
+    assert got.iloc[0] == 45.0
+    assert pd.isna(got.iloc[1]) and pd.isna(got.iloc[2])

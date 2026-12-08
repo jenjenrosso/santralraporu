@@ -338,6 +338,16 @@ def _load_clean_daily_from_summary(plant_id: str, min_daily_theo_mwh: float = 5.
     if df.empty:
         return pd.DataFrame()
     df["Net_Dev_Pct"] = np.clip(((over.loc[valid] - under.loc[valid]) / theo.loc[valid]) * 100.0, -40.0, 40.0)
+    # Sapma paydası: duruşlu toplam Theo değil, beklenen underperformans tabanı.
+    _exp_col = "Underperf_Exp_MWh_IEC" if "Underperf_Exp_MWh_IEC" in df.columns else ("Underperf_Exp_MWh" if "Underperf_Exp_MWh" in df.columns else None)
+    if _exp_col is not None:
+        _exp = pd.to_numeric(df.loc[valid, _exp_col], errors="coerce").fillna(0.0)
+        _use_exp = _exp > 0
+        df.loc[valid, "Net_Dev_Pct"] = np.where(
+            _use_exp,
+            np.clip(((over.loc[valid] - under.loc[valid]) / _exp.where(_use_exp, 1.0)) * 100.0, -40.0, 40.0).to_numpy(),
+            df.loc[valid, "Net_Dev_Pct"].to_numpy(),
+        )
     df["PC_Model"] = "ALL"
     return df[["Date", "Turbine", "PC_Model", "Prod_MWh", "Theo_MWh", "Net_Dev_Pct"]]
 

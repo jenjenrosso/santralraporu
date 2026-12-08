@@ -267,15 +267,22 @@ def fetch_epias_yat_orders(start_dt: datetime.datetime, end_dt: datetime.datetim
         resp = client.session.post(url, headers=headers, json=payload, timeout=10)
         if resp.status_code == 200:
             items = resp.json().get("items", [])
-            s_hour = start_dt.hour
-            e_hour = end_dt.hour
+            _s_ts = pd.Timestamp(start_dt)
+            _e_ts = pd.Timestamp(end_dt)
             active_list = []
             for it in items:
                 try:
-                    h_val = int(str(it.get("hour", "0")).split(":")[0])
+                    _parts = str(it.get("hour", "0")).split(":")
+                    h_val = int(_parts[0])
+                    m_val = int(_parts[1]) if len(_parts) > 1 else 0
                 except Exception:
                     continue
-                if s_hour <= h_val <= e_hour:
+                # Gece yarısını geçen pencerelerde tarih kaydırılır (22<=h<=2 boş dönmez).
+                h_dt = _s_ts.replace(hour=h_val, minute=m_val, second=0, microsecond=0)
+                if h_dt < _s_ts - pd.Timedelta(hours=12):
+                    h_dt = h_dt + pd.Timedelta(days=1)
+                if not (_s_ts <= h_dt < _e_ts):
+                    continue
                     zero_c = float(it.get("downRegulationZeroCoded", 0.0) or 0.0)
                     one_c = float(it.get("downRegulationOneCoded", 0.0) or 0.0)
                     two_c = float(it.get("downRegulationTwoCoded", 0.0) or 0.0)
@@ -343,12 +350,12 @@ def estimate_smart_curtailment(
     if cap_mw is None:
         cap_mw = 50.0
 
-    # Possible Power Tahmini:
-    # Eğer kısıntı tam duruşsa (limit_mw == 0): Normal çalışma beklentisi (~%45 kapasite faktörü veya SCADA rüzgarı)
-    # Eğer limit_mw > 0 ise: Beklenen potansiyel en az limit_mw * süre kadar olmalıdır.
-    possible_mwh = round(max(epias_gen_mwh * 1.35, cap_mw * 0.40 * duration_hours), 2)
-    if limit_mw > 0:
-        possible_mwh = round(max(possible_mwh, (limit_mw * 1.25) * duration_hours), 2)
+    # Possible Power Tahmini (uydurma çarpansız alt sınır):
+    # - Üretim, fiziksel olarak limitli çalışmanın altına inemez:
+    #   possible >= limit_mw * süre.
+    # - Tam duruşta (limit 0) giriş anında EPİAŞ gerçekleşmesi baz alınır;
+    #   gerçek kayıp, uzlaştırma hattında (SCADA + güç eğrisi) hesaplanır.
+    possible_mwh = round(max(float(epias_gen_mwh), float(limit_mw or 0.0) * duration_hours), 2)
 
     # Otomatik Kayıp Hesabı:
     if limit_mw > 0:
@@ -471,7 +478,8 @@ def add_curtailment_entry(
         "end_dt": e_dt,
         "tarih": int(s_dt.timestamp() * 1_000_000),
         "baslangic_saat": float(s_dt.hour + s_dt.minute / 60.0),
-        "bitis_saat": float(e_dt.hour + e_dt.minute / 60.0),
+        # 23:00-00:00 bitişi 0.0 değil 24.0 kaydedilir.
+        "bitis_saat": float(24.0 if (e_dt.hour == 0 and e_dt.minute == 0 and e_dt.normalize() > s_dt.normalize()) else (e_dt.hour + e_dt.minute / 60.0)),
         "possible_power_mwh": pos_val,
         "kgup_mwh": float(kgup_mwh) if kgup_mwh > 0 else None,
         "yat_talimati_mwh": yat_val,

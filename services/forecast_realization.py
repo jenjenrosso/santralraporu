@@ -48,10 +48,15 @@ def _resolve_aux_mtime(plant_id: str) -> float:
     if ev_p and os.path.exists(ev_p):
         mtimes.append(os.path.getmtime(ev_p))
     try:
-        from config.data_paths import santral_dir
+        from config.data_paths import santral_dir, oku_ortak
         maj_p = str(santral_dir(plant_id) / "major_downtimes.json")
         if os.path.exists(maj_p):
             mtimes.append(os.path.getmtime(maj_p))
+        db_p = str(oku_ortak("major_downtimes.db"))
+        if os.path.exists(db_p):
+            mtimes.append(os.path.getmtime(db_p))
+            if os.path.exists(db_p + "-wal"):
+                mtimes.append(os.path.getmtime(db_p + "-wal"))
     except Exception:
         pass
     return max(mtimes) if mtimes else 0.0
@@ -740,6 +745,7 @@ def apply_forecast_v2_realization(
     min_apply_wind: float = 0.0,
     icing_matrix_df: pd.DataFrame = None,
     use_icing_calibration: bool = True,
+    plant_meta: dict = None,
 ) -> tuple:
     """
     Üretim Tahmini v2 motoru (Düzey 2 Buzlanma Destekli):
@@ -764,7 +770,16 @@ def apply_forecast_v2_realization(
 
     fc_times_ts = pd.to_datetime(df_fc["time"], errors="coerce")
     air_dens = pd.to_numeric(df_fc["air_density"], errors="coerce").fillna(1.225).to_numpy(dtype=float)
-    dens_scale = np.cbrt(air_dens / 1.225)
+    # Yoğunluk ölçeği türbin-bazlı referansla hesaplanır (eğitimle aynı kural);
+    # plant_meta yoksa güvenli varsayılan 1.225 kullanılır.
+    from domain.operational_limits import resolve_reference_density as _rrd
+    from loaders.metadata_loader import resolve_turbine_meta as _rtm
+    _rho_ref_map = {}
+    for _t in (turbines or []):
+        try:
+            _rho_ref_map[str(_t)] = float(_rrd((_rtm(plant_meta or {}, str(_t)) or {})))
+        except Exception:
+            _rho_ref_map[str(_t)] = 1.225
     fc_icing_pct = (
         pd.to_numeric(df_fc["icing_risk_pct"], errors="coerce").fillna(0.0).to_numpy(dtype=float)
         if "icing_risk_pct" in df_fc.columns
@@ -789,7 +804,9 @@ def apply_forecast_v2_realization(
             t_curve = curves[pc_id]
 
         t_wind_cal = np.asarray(turb_wind_dict.get(t, np.zeros(len(df_fc))), dtype=float)
-        v_norm = t_wind_cal * dens_scale
+        _rho_t = float(_rho_ref_map.get(str(t), 1.225) or 1.225)
+        dens_scale_t = np.cbrt(air_dens / _rho_t)
+        v_norm = t_wind_cal * dens_scale_t
 
         if t_curve is not None and not t_curve.empty:
             cw = pd.to_numeric(t_curve[t_curve.columns[0]], errors="coerce").to_numpy(dtype=float)
@@ -823,11 +840,14 @@ def apply_forecast_v2_realization(
         mc = (major_constraints or {}).get(t)
         if mc is not None:
             mc_end = mc.get("end_ts")
-            active_mask = (
-                np.ones(len(df_fc), dtype=bool)
-                if (mc.get("is_ongoing") or mc_end is None)
-                else (fc_times_ts <= mc_end).to_numpy()
-            )
+            mc_start = mc.get("start_ts")
+            if mc.get("is_ongoing") or mc_end is None:
+                active_mask = np.ones(len(df_fc), dtype=bool)
+            elif mc_start is not None and pd.notna(mc_start):
+                # Gelecekte başlayacak duruş bugünü sıfırlamaz.
+                active_mask = ((fc_times_ts >= mc_start) & (fc_times_ts <= mc_end)).to_numpy()
+            else:
+                active_mask = (fc_times_ts <= mc_end).to_numpy()
             if active_mask.any():
                 if mc["mode"] == "stop":
                     p_base = np.where(active_mask, 0.0, p_base)

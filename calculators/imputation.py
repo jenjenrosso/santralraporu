@@ -221,7 +221,9 @@ def get_imputed_scada_with_possible_power(
         if pc_name and curves and pc_name in curves:
             c = curves[pc_name]
             w_vals = piv_wind[t].values
-            t_vals = piv_temp[t].values if temp_col else None
+            # Sıcaklık sütunu yoksa piv_temp zaten 15.0 yedeğiyle doludur (M1);
+            # rakım düzeltmesi temp yokluğunda da kapanmaz.
+            t_vals = piv_temp[t].values
             t_meta_entry = resolve_turbine_meta(plant_meta, t) if plant_meta else {}
             _raw_tot_alt = t_meta_entry.get('total_hub_altitude_m')
             if _raw_tot_alt is not None:
@@ -232,7 +234,7 @@ def get_imputed_scada_with_possible_power(
                 h_alt = 550.0
             rho_ref = resolve_reference_density(t_meta_entry)
 
-            if use_density and t_vals is not None:
+            if use_density:
                 w_calc = normalize_wind_speed_iec(w_vals, t_vals, hub_altitude_m=h_alt, rho_ref=rho_ref)
             else:
                 w_calc = w_vals

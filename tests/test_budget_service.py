@@ -20,11 +20,12 @@ def test_distribution_proportional_and_period_total(monkeypatch, tmp_path):
     assert bs.save_budget_targets({'P': {'2026': 12000.0}})
     assert bs.get_annual_budget('P', 2026) == 12000.0
     dist, total = bs.get_monthly_budget_distribution('P', 2026, _daily())
-    # Gozlenen 2 ay: toplam donem payi 12000 x 2/12 = 2000.
-    assert abs(total - 2000.0) < 1e-9
-    # Ocak:Subat uretimi 310:560 -> oranlar korunur.
-    assert abs(dist['2026-01'] - 2000.0 * 310.0 / 870.0) < 1e-9
-    assert abs(dist['2026-02'] - 2000.0 * 560.0 / 870.0) < 1e-9
+    # Döngüsel dağıtım kaldırıldı (09.12.2026 kullanıcı onaylı): bütçe gerçekleşen
+    # üretime ORANTILI DEĞİL, kapsanan gün / yıldaki gün oranıyla dağıtılır.
+    # Ocak 31 gün -> 12000*31/365, Şubat 28 gün -> 12000*28/365.
+    assert abs(dist['2026-01'] - 12000.0 * 31 / 365.0) < 1e-9
+    assert abs(dist['2026-02'] - 12000.0 * 28 / 365.0) < 1e-9
+    assert abs(total - 12000.0 * 59 / 365.0) < 1e-9
     assert abs(sum(dist.values()) - total) < 1e-9
 
 

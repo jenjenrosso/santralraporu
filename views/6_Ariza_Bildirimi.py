@@ -18,6 +18,18 @@ from services.anomaly_detection_service import evaluate_consolidated_anomalies
 from services.fault.notification import dispatch_anomaly_notification
 from utils.action_tracker import load_actions
 from navigation.sidebar import render_page_header_with_plant
+try:
+    from config.constants import (
+        YAW_THRESHOLD_DEG_DEFAULT,
+        PITCH_THRESHOLD_DEG_DEFAULT,
+        AVAIL_THRESHOLD_PCT_DEFAULT,
+        PC_THRESHOLD_PCT_DEFAULT,
+    )
+except Exception:
+    YAW_THRESHOLD_DEG_DEFAULT = 5.0
+    PITCH_THRESHOLD_DEG_DEFAULT = 2.5
+    AVAIL_THRESHOLD_PCT_DEFAULT = 95.0
+    PC_THRESHOLD_PCT_DEFAULT = 10.0
 
 inject_corporate_css()
 
@@ -185,11 +197,11 @@ def build_consolidated_anomalies(df_scada, time_col, wind_col, power_col, active
         pc_mapping=st.session_state.get('pc_mapping', {}),
         pc_curves=st.session_state.get('pc_curves', {}),
         plant_meta=st.session_state.get('turbine_metadata', {}).get(active_plant, {}),
-        pc_threshold_pct=st.session_state.get('pc_threshold_pct', 10.0),
-        use_air_density=st.session_state.get('use_air_density_correction', False),
-        yaw_threshold_deg=st.session_state.get('yaw_threshold_deg', 5.0),
-        pitch_threshold_deg=st.session_state.get('pitch_threshold_deg', 2.5),
-        avail_threshold_pct=st.session_state.get('avail_threshold_pct', 95.0),
+        pc_threshold_pct=st.session_state.get('pc_threshold_pct', PC_THRESHOLD_PCT_DEFAULT),
+        use_air_density=st.session_state.get('use_air_density_correction', True),
+        yaw_threshold_deg=st.session_state.get('yaw_threshold_deg', YAW_THRESHOLD_DEG_DEFAULT),
+        pitch_threshold_deg=st.session_state.get('pitch_threshold_deg', PITCH_THRESHOLD_DEG_DEFAULT),
+        avail_threshold_pct=st.session_state.get('avail_threshold_pct', AVAIL_THRESHOLD_PCT_DEFAULT),
         existing_timestamps=st.session_state.get('_anom_detection_timestamps')
     )
 

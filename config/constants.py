@@ -51,6 +51,12 @@ PURE_RUN_THRESHOLD_SEC = 595.0   # 10 dakikalık normal çalışma eşiği (sn)
 PURE_NORMAL_LIMIT_OFFSET_KW = 50.0
 PURE_NORMAL_POSSIBLE_OFFSET_KW = 20.0
 
+# Anomali Tespit Eşikleri (6_Ariza_Bildirimi + fault_notification sekmeleriyle ortak)
+YAW_THRESHOLD_DEG_DEFAULT = 5.0
+PITCH_THRESHOLD_DEG_DEFAULT = 2.5
+AVAIL_THRESHOLD_PCT_DEFAULT = 95.0
+PC_THRESHOLD_PCT_DEFAULT = 10.0
+
 # Türbülans ve Omuz Bölgesi Kompanzasyon Sabitleri
 TI_SHOULDER_CENTER_WS = 12.2
 TI_SHOULDER_WIDTH = 1.8

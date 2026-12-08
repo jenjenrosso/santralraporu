@@ -354,6 +354,7 @@ def render(**kwargs):
             actual_pow_s = df_filtered_run[power_col[0]] if power_col and power_col[0] in df_filtered_run.columns else pd.Series(dtype=float)
             t_actual_mwh = float(actual_pow_s.sum() * (10.0 / 60.0) / 1000.0)
             t_expected_mwh = 0.0
+            exp_kw = None
 
             if has_theo and not df_filtered_run.empty:
                 d_pc_calc = st.session_state['pc_curves'][m_pc]
@@ -382,6 +383,15 @@ def render(**kwargs):
                 t_expected_mwh = t_actual_mwh
 
             t_loss_mwh = max(0.0, t_expected_mwh - t_actual_mwh)
+            # Kırpılmış kayıp dilim bazlıdır: sum(max(0, exp - act)) — net fark
+            # fazla üretimi eksikten düşürmez.
+            try:
+                _act_arr = pd.to_numeric(actual_pow_s, errors='coerce').fillna(0.0).to_numpy(dtype=float)
+                _exp_arr = np.asarray(exp_kw, dtype=float) if exp_kw is not None else np.array([])
+                if _exp_arr.size == _act_arr.size and _act_arr.size:
+                    t_loss_mwh = float(np.nansum(np.maximum(0.0, _exp_arr - _act_arr)) * (10.0 / 60.0) / 1000.0)
+            except Exception:
+                pass
             t_dev_pct = (t_loss_mwh / t_expected_mwh * 100.0) if t_expected_mwh > 0 else 0.0
             # İşaretli net sapma: fazla üretim eksikten düşer (muhasebe bakışı).
             t_net_pct = ((t_expected_mwh - t_actual_mwh) / t_expected_mwh * 100.0) if t_expected_mwh > 0 else 0.0

@@ -167,6 +167,7 @@ def render_performance_loss_report(
     total_plant_loss_mwh = 0.0
     total_plant_act_mwh = 0.0
     total_plant_exp_mwh = 0.0
+    skipped_no_curve = []
 
     dt_hours = 10.0 / 60.0  # Standart 10-dakikalık SCADA adımı
 
@@ -201,9 +202,10 @@ def render_performance_loss_report(
             pc_y = d_pc[d_pc.columns[1]].values
             p_exp = np.interp(w_eval, pc_x, pc_y, left=0.0, right=0.0)
         else:
-            # Model bulunamazsa varsayılan güç platosu
-            rated_kw = float(np.percentile(p_act, 99)) if len(p_act) > 0 else 2300.0
-            p_exp = np.clip(p_act * 1.05, 0.0, rated_kw)
+            # Güç eğrisi yoksa uydurma kayıp üretilmez (p_act * 1.05 YASAK);
+            # türbin dışlanır ve uyarı listesine eklenir.
+            skipped_no_curve.append(f"{t_name} ({t_model})")
+            continue
 
         # Dilim bazında kayıp (Underperformance) kW
         p_loss_kw = np.maximum(0.0, p_exp - p_act)
@@ -298,6 +300,9 @@ def render_performance_loss_report(
             "Record_Count": len(df_t)
         })
 
+    if skipped_no_curve:
+        st.warning("Güç eğrisi bulunamadığı için dışlanan türbinler (kayıp uydurulmadı): " + ", ".join(skipped_no_curve))
+
     if not turbine_metrics:
         st.warning("Türbinler için hesaplanabilir metrik bulunamadı.")
         return
@@ -326,7 +331,7 @@ def render_performance_loss_report(
     with kp4:
         render_metric_card("En Kritik Rüzgar Bandı", f"{peak_plant_bin.split('(')[0].strip()}", f"%{peak_plant_bin_pct:.1f} kayıp payı", "blue")
     with kp5:
-        render_metric_card("Toplam Fiili Üretim", f"{total_plant_act_mwh:,.1f}", "MWh brüt", "green")
+        render_metric_card("Seçili Dilim Üretimi", f"{total_plant_act_mwh:,.1f}", "MWh (saf-normal + rüzgar aralığı)", "green")
 
     st.markdown("<div style='margin-bottom: 20px;'></div>", unsafe_allow_html=True)
 

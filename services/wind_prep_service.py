@@ -9,20 +9,20 @@ from typing import Tuple, List, Optional, Any
 
 
 def get_sector_angle(deg: float, sector_angles: np.ndarray) -> float:
-    """Açı değerini (0-360) 16 yön sektörünün merkez açısına yuvarlar."""
+    """Açı değerini (0-360) 16 yön sektörünün merkez açısına yuvarlar.
+
+    NaN korunur (kuzey/0° uydurulmaz); sektör agregasyonları NaN'i hariç tutar.
+    """
     if pd.isna(deg):
-        return 0.0
+        return float("nan")
     deg = deg % 360
     idx = int(np.floor((deg + 11.25) / 22.5)) % 16
     return float(sector_angles[idx])
 
 
 def vector_sector_angles(deg_series: pd.Series, sector_angles: np.ndarray) -> pd.Series:
-    """get_sector_angle'ın vektör eşdeğeri (NaN -> 0.0 dahil birebir aynı).
-
-    Golden: tests/test_vector_parity_golden.py::test_sector_mapping_full_range_parity
-    """
-    out = pd.Series(np.zeros(len(deg_series)), index=deg_series.index, dtype=float)
+    """get_sector_angle'ın vektör eşdeğeri (NaN korunur, agregasyondan hariç tutulur)."""
+    out = pd.Series(np.full(len(deg_series), np.nan), index=deg_series.index, dtype=float)
     mask = deg_series.notna()
     if mask.any():
         d = deg_series[mask].astype(float) % 360
