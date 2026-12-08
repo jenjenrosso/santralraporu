@@ -136,6 +136,7 @@ def render():
     days = daily_breakdown(df_m, turb)
 
     prod = float(mrow.get("Prod_MWh", 0.0) or 0.0)
+    gross = float(mrow.get("Prod_Clip_MWh", 0.0) or 0.0) or prod
     theo_c = _col(monthly, "Theo_MWh", use_density)
     theo = float(mrow.get(theo_c, 0.0) or 0.0) if theo_c else 0.0
 
@@ -143,19 +144,32 @@ def render():
         c = _col(monthly, base, use_density)
         return float(mrow.get(c, 0.0) or 0.0) if c else 0.0
 
-    down, micro = _m("Down_Loss_MWh"), _m("Micro_Down_Loss_MWh")
-    curt = _m("Curtail_Loss_MWh") + _m("Event_Curtail_Loss_MWh")
+    # Down_Loss zaten Event_Down + Micro toplamıdır; Curtail_Loss zaten
+    # Event_Curtail + Curtail_Derate toplamıdır (tekrar ekleme yok).
+    down = _m("Down_Loss_MWh")
+    curt = _m("Curtail_Loss_MWh")
     der = _m("Derate_Loss_MWh")
     under = _m("Underperf_MWh")
     over = _m("Overperf_MWh")
     run_h = float(mrow.get("Run_Hours", 0.0) or 0.0)
     down_h = float(mrow.get("Down_Hours", 0.0) or 0.0)
-    internal = float(mrow.get("Internal_Cons_MWh", 0.0) or 0.0)
     cf = float(mrow.get("CF", 0.0) or 0.0)
     month_hours = pd.Period(cur_m, freq="M").days_in_month * 24.0
-    avail = round(run_h / month_hours * 100.0, 1) if month_hours > 0 else 0.0
-    cf_eff = cf_effective(prod, cap_mw, month_hours, down_h) if cap_mw else 0.0
-    net_prod = max(0.0, prod - internal)
+    # SSOT hibrit availability + CF (kpi_engine); düşerse aylık özet yedeği.
+    # (SCADA sayacı yoksa event-log dalı çalışır; yine SSOT kuralıdır.)
+    try:
+        from services.kpi_engine import compute_turbine_kpis
+        _df_ssot = df_m[df_m["Turbine"].astype(str) == str(turb)] if "Turbine" in df_m.columns else df_m
+        _tk = compute_turbine_kpis(active_plant, _df_ssot, use_density=bool(use_density),
+                                   strip_boundary_tails=False)
+        _trow = _tk[_tk["Turbine"].astype(str) == str(turb)]
+        if _trow.empty:
+            raise ValueError("SSOT türbin satırı yok")
+        avail = float(_trow.iloc[0].get("Availability_Pct", 0.0) or 0.0)
+        cf = float(_trow.iloc[0].get("Capacity_Factor_Pct", cf) or 0.0)
+    except Exception:
+        avail = round(run_h / month_hours * 100.0, 1) if month_hours > 0 else 0.0
+    cf_eff = cf_effective(gross, cap_mw, month_hours, down_h) if cap_mw else 0.0
 
     # Bilgi kartları
     st.markdown(f"## {active_plant} - {turb}")
@@ -192,13 +206,13 @@ def render():
     # KPI kartları
     k1, k2, k3, k4 = st.columns(4)
     with k1:
-        render_metric_card("Üretim", f"{prod:,.1f}", "MWh", "green")
+        render_metric_card("Üretim (Net)", f"{prod:,.1f}", "MWh", "green")
     with k2:
         render_metric_card("Beklenen", f"{theo:,.1f}", "MWh", "purple")
     with k3:
-        render_metric_card("Kayıp", f"{down + micro + curt + der + under:,.1f}", "MWh", "red")
+        render_metric_card("Kayıp", f"{down + curt + der + under:,.1f}", "MWh", "red")
     with k4:
-        render_metric_card("Net Üretim", f"{net_prod:,.1f}", "MWh", "blue")
+        render_metric_card("Brüt Üretim", f"{gross:,.1f}", "MWh", "blue")
     g1, g2, g3, g4 = st.columns(4)
     for _col_i, _title, _val in (
         (g1, "Capacity Factor", cf), (g2, "CF Effective", cf_eff),
@@ -214,7 +228,7 @@ def render():
 
     # Kayıp pastası
     st.markdown("### Kayıplar")
-    _pie_vals = [("Arıza", down + micro), ("Kısıntı", curt), ("Derate", der), ("Performans", under)]
+    _pie_vals = [("Arıza", down), ("Kısıntı", curt), ("Derate", der), ("Performans", under)]
     _pie_vals = [(a, b) for a, b in _pie_vals if b > 0.05]
     if _pie_vals:
         _figp = go.Figure(go.Pie(labels=[a for a, _ in _pie_vals],

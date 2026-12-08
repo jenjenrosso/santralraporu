@@ -148,7 +148,7 @@ def render_category_distribution(df_event, dur_col, loss_col, has_loss):
 
 
 def render_turbine_downtime_and_loss(df_event, turb_col, dur_col, loss_col, has_loss, g_start, g_end,
-                                     turbine_period_hours_map=None):
+                                     turbine_period_hours_map=None, ssot_avail_map=None):
     """Türbin bazlı duruş ve üretim kaybı grafikleri ile güvenilirlik matrisini render eder."""
     if turb_col not in df_event.columns or dur_col not in df_event.columns:
         return
@@ -235,7 +235,12 @@ def render_turbine_downtime_and_loss(df_event, turb_col, dur_col, loss_col, has_
         df_rel['Running_Hours'] = np.maximum(0.0, t_per_hrs - df_rel['Duration (Hours)'].to_numpy(dtype=float))
         df_rel['MTBF_Hours'] = np.where(df_rel['Event_Count'] > 0, df_rel['Running_Hours'] / df_rel['Event_Count'], t_per_hrs)
         df_rel['MTTR_Hours'] = np.where(df_rel['Event_Count'] > 0, df_rel['Duration (Hours)'] / df_rel['Event_Count'], 0.0)
-        df_rel['Availability_Pct'] = np.clip((1.0 - (df_rel['Duration (Hours)'].to_numpy(dtype=float) / t_per_hrs)) * 100.0, 0, 100)
+        # SSOT hibrit availability varsa onu kullan; yoksa olay-penceresi yedeği.
+        _ev_avail = np.clip((1.0 - (df_rel['Duration (Hours)'].to_numpy(dtype=float) / t_per_hrs)) * 100.0, 0, 100)
+        if ssot_avail_map:
+            df_rel['Availability_Pct'] = df_rel[turb_col].astype(str).map(ssot_avail_map).astype(float).fillna(pd.Series(_ev_avail, index=df_rel.index)).to_numpy(dtype=float)
+        else:
+            df_rel['Availability_Pct'] = _ev_avail
 
         df_rel = df_rel.sort_values(by='Lost (MWh)' if (has_loss and 'Lost (MWh)' in df_rel.columns) else 'Duration (Hours)', ascending=False).reset_index(drop=True)
 
@@ -557,11 +562,12 @@ def main():
     with _tcol2:
         include_external_grid = st.toggle(
             "⚡ YAT / RCS (Talimat) Duruşlarını Dahil Et",
-            value=st.session_state.get("downtime_include_external_grid_v2", True),
+            value=st.session_state.get("downtime_include_external_grid_v2", False),
             key="downtime_include_external_grid_v2",
             help=(
-                "Varsayılan olarak YAT / RCS talimat duruşları dahildir ve pasta grafiğinde Utility'den ayrı gösterilir. "
-                "Kapatıldığında YAT / RCS talimat duruşları hariç tutulur; YAT dışı şebeke/diğer Utility duruşları ise dahildir."
+                "Kapalıyken YAT / RCS talimat duruşları hariç tutulur (Metodoloji notuyla uyumlu varsayılan); "
+                "YAT dışı şebeke/diğer Utility duruşları ise dahildir. "
+                "Açıldığında YAT / RCS talimat duruşları dahildir ve pasta grafiğinde Utility'den ayrı gösterilir."
             ),
         )
     om_notice_slot = _tcol3.empty()
@@ -841,6 +847,30 @@ def main():
 
     st.markdown("<div style='margin-bottom: 12px;'></div>", unsafe_allow_html=True)
 
+    # Tek-santral modu: türbin dönem saatleri + SSOT hibrit availability
+    # güvenilirlik matrisine taşınır (kapsama farkı ve sayaç kuralı kapanır).
+    turb_period_map_single = None
+    ssot_avail_map_single = None
+    try:
+        if df_daily_sub is not None and not df_daily_sub.empty and "Turbine" in df_daily_sub.columns:
+            _cov = df_daily_sub.groupby("Turbine")["Date"].nunique() * 24.0
+            turb_period_map_single = {str(k): float(v) for k, v in _cov.items()}
+            from services.kpi_engine import compute_hybrid_turbine_availability
+            try:
+                _per_single = max(1, (g_end - g_start).days + 1) * 24.0
+            except Exception:
+                _per_single = 0.0
+            if _per_single > 0:
+                _tav, _ = compute_hybrid_turbine_availability(
+                    df_daily_sub,
+                    _df_scada if (_df_scada is not None and not _df_scada.empty) else pd.DataFrame(),
+                    float(_per_single), plant_name=active_plant)
+                if _tav is not None and not _tav.empty:
+                    ssot_avail_map_single = {str(r["Turbine"]): float(r["Availability_Pct"])
+                                             for _, r in _tav.iterrows()}
+    except Exception:
+        turb_period_map_single, ssot_avail_map_single = None, None
+
     if active_ariza_tab == tab_options[0]:
         if dur_col in df_event.columns:
             render_downtime_kpis(
@@ -850,7 +880,9 @@ def main():
                 total_possible_farm_hours_override=single_poss_hours,
             )
         render_category_distribution(df_event, dur_col, loss_col, has_loss)
-        render_turbine_downtime_and_loss(df_event, turb_col, dur_col, loss_col, has_loss, g_start, g_end)
+        render_turbine_downtime_and_loss(df_event, turb_col, dur_col, loss_col, has_loss, g_start, g_end,
+                                         turbine_period_hours_map=turb_period_map_single,
+                                         ssot_avail_map=ssot_avail_map_single)
 
         from services.plant_data_service import session_plant_desc
         _p_desc = session_plant_desc()

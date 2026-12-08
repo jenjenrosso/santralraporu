@@ -162,9 +162,11 @@ def render_executive_overview_widgets(metrics, df_daily_sub, df_scada, df_event,
     with col_loss:
         with st.container(border=True):
             loss_data = []
-            ev_down = float(metrics.get('total_event_down_mwh', metrics.get('total_lost_mwh', 0.0)))
-            if ev_down > 0.05:
-                loss_data.append(('Arıza Duruşları (Unavailability)', ev_down, '#e11d48'))
+            # Donut, KPI kartı ve Waterfall ile aynı Arıza Kaybı'nı çizer
+            # (Down_Loss = Event + Micro toplamı; micro ayrıca eklenmez).
+            down_tot = float(metrics.get('total_lost_mwh', 0.0))
+            if down_tot > 0.05:
+                loss_data.append(('Arıza Duruşları (Unavailability)', down_tot, '#e11d48'))
 
             under = float(metrics.get('total_underperf_mwh', 0.0))
             if under > 0.05:

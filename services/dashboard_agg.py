@@ -18,6 +18,8 @@ _SUM_COLS = [
     "Prod_MWh", "Prod_Clip_MWh", "Internal_Cons_MWh",
     "Theo_MWh", "Theo_MWh_IEC",
     "Underperf_MWh", "Underperf_MWh_IEC",
+    "Curtail_Loss_MWh", "Curtail_Loss_MWh_IEC",
+    "Curtail_Down_Loss_MWh", "Curtail_Down_Loss_MWh_IEC",
     "Curtail_Derate_Loss_MWh", "Curtail_Derate_Loss_MWh_IEC",
     "Event_Curtail_Loss_MWh", "Event_Curtail_Loss_MWh_IEC",
     "Derate_Loss_MWh", "Derate_Loss_MWh_IEC",
@@ -26,16 +28,20 @@ _SUM_COLS = [
     "Down_Loss_MWh", "Down_Loss_MWh_IEC", "Down_Loss_MWh_Standart",
     "Overperf_MWh", "Overperf_MWh_IEC", "OEM_Poss_MWh",
     "Underperf_Exp_MWh", "Underperf_Exp_MWh_IEC",
-    "Run_Hours", "Alarm_Hours", "Down_Hours", "Fault_Count", "Lost_MWh",
-    "Missing_Power_Count",
+    "Run_Hours", "Alarm_Hours", "Down_Hours", "External_Grid_Hours",
+    "Scada_Count", "Fault_Count", "Missing_Power_Count",
 ]
 
 
-def aggregate_monthly(df_daily, turbine=None, capacity_mw=None):
+def aggregate_monthly(df_daily, turbine=None, capacity_mw=None, rated_map=None):
     """Günlük özeti türbin-ay tanesine indirger.
 
     turbine verilirse yalnızca o türbin; None ise türbinler ayrı satırlarda.
-    capacity_mw verilirse CF (%) kolonu eklenir.
+    capacity_mw verilirse CF (%) kolonu eklenir:
+    - tek türbin çağrısında payda takvim ayıdır (kilitli davranış);
+    - türbin-ay satırlarında her türbin kendi rated gücü (rated_map) ve kendi
+      kapsanan günü (Gun × 24 sa) ile bölünür; rated çözülemeyen satırda CF
+      üretilmez (uydurma yok).
     Döndürür: [Turbine, Month, Ay, Gun, <toplamlar...>, (CF)].
     """
     cols = ["Turbine", "Month", "Ay", "Gun"]
@@ -62,8 +68,22 @@ def aggregate_monthly(df_daily, turbine=None, capacity_mw=None):
     grouped["Ay"] = (grouped["Month"].dt.month.apply(lambda m: AY_ADLARI_TR[m - 1])
                      + " " + grouped["Month"].dt.year.astype(str))
     if capacity_mw and "Prod_MWh" in grouped.columns:
-        hours = grouped["Month"].dt.days_in_month * 24.0
-        grouped["CF"] = (grouped["Prod_MWh"] / (float(capacity_mw) * hours) * 100.0).clip(lower=0.0, upper=100.0).round(2)
+        if turbine is not None or "Turbine" not in grouped.columns:
+            hours = grouped["Month"].dt.days_in_month * 24.0
+            grouped["CF"] = (grouped["Prod_MWh"] / (float(capacity_mw) * hours) * 100.0).clip(lower=0.0, upper=100.0).round(2)
+        else:
+            _rm = dict(rated_map or {})
+            _n_t = max(1, grouped["Turbine"].nunique())
+            _cf_vals = []
+            for _, _gr in grouped.iterrows():
+                _t = str(_gr.get("Turbine", ""))
+                _rated = float(_rm.get(_t, 0.0) or 0.0) if _t in _rm else (float(capacity_mw) / _n_t if _n_t else 0.0)
+                _hrs = float(_gr.get("Gun", 0) or 0) * 24.0
+                if _rated > 0 and _hrs > 0:
+                    _cf_vals.append(round(max(0.0, min(100.0, float(_gr.get("Prod_MWh", 0.0) or 0.0) / (_rated * _hrs) * 100.0)), 2))
+                else:
+                    _cf_vals.append(float("nan"))
+            grouped["CF"] = _cf_vals
         cols = cols + ["CF"]
     ordered = [c for c in (["Turbine", "Month", "Ay", "Gun"] + present + (["CF"] if "CF" in grouped.columns else []))
                if c in grouped.columns]
@@ -209,8 +229,9 @@ def binned_median(x, y, bin_width=0.5, x_min=0.0, x_max=25.0, min_count=3):
 def daily_kpis(df_days, capacity_mw):
     """Günlük satırlara availability (%) ve CF (%) kolonları ekler.
 
-    availability = Run_Hours / 24; CF = Prod / (kapasite × 24).
-    Kayıp CF = kayıp kolonları toplamı / (kapasite × 24).
+    availability = (Run_Hours + External_Grid_Hours) / 24 (SSOT hibrit payla
+    hizalı; şebeke saati sütunu yoksa yalnızca Run_Hours).
+    CF = Prod / (kapasite × 24); Kayıp CF = kayıp kolonları toplamı / (kapasite × 24).
     Girdi değişmez (kopya üzerinde çalışır).
     """
     out = df_days.copy()
@@ -219,9 +240,11 @@ def daily_kpis(df_days, capacity_mw):
     except (TypeError, ValueError):
         cap = 0.0
     hours = 24.0
-    if "Run_Hours" in out.columns:
-        out["Availability"] = (pd.to_numeric(out["Run_Hours"], errors="coerce").fillna(0.0)
-                               / hours * 100.0).round(1)
+    _run = pd.to_numeric(out["Run_Hours"], errors="coerce").fillna(0.0) if "Run_Hours" in out.columns else 0.0
+    if "External_Grid_Hours" in out.columns:
+        _run = _run + pd.to_numeric(out["External_Grid_Hours"], errors="coerce").fillna(0.0)
+    if "Run_Hours" in out.columns or "External_Grid_Hours" in out.columns:
+        out["Availability"] = (_run / hours * 100.0).clip(lower=0.0, upper=100.0).round(1)
     else:
         out["Availability"] = 100.0
     if cap > 0 and "Prod_MWh" in out.columns:

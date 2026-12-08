@@ -39,6 +39,14 @@ def main():
     df_scada = ctx['df_scada']
     df_event = ctx['df_event']
     df_daily_sub = ctx['df_daily_sub']
+    # Tek-santral grafik/tablolarına da kuyruk-günü temizliği uygulanır
+    # (SSOT içi hesap zaten kırpılmış dilimle çalışır).
+    try:
+        from services.kpi_engine import strip_boundary_tail_days as _strip_t
+        if df_daily_sub is not None and not df_daily_sub.empty and "Date" in df_daily_sub.columns:
+            df_daily_sub, _ = _strip_t(df_daily_sub)
+    except Exception:
+        pass
     time_col = ctx['time_col']
     p_col = ctx['p_col']
     w_col = ctx['w_col']
@@ -250,37 +258,42 @@ def main():
     turbine_count = kpi_metrics['turbine_count']
     period_hours_single = kpi_metrics['period_hours_single']
 
-    rated_kw = 3450.0
-    if pc_curves:
-        c = list(pc_curves.values())[0]
-        rated_kw = c[c.columns[1]].max()
-    elif p_col in df_scada.columns:
-        rated_kw = df_scada[p_col].quantile(0.99)
-    # Karışık filo düzeltmesi: tek eğri × tüm türbin yerine türbin bazında
-    # kapasitelerin toplamı (örn. Bandırma: 20×3.0 + 9×3.45 = 91.05 MW).
-    try:
-        _meta_all = st.session_state.get('turbine_metadata', {}) or {}
-        _pmeta = _meta_all.get(active_plant, {}) or {}
-    except Exception:
-        _pmeta = {}
-    _turbs = sorted(df_daily_sub['Turbine'].dropna().unique().tolist()) if not df_daily_sub.empty else (sorted(df_scada['Turbine'].dropna().unique().tolist()) if 'Turbine' in df_scada.columns else [])
-    from loaders.metadata_loader import resolve_turbine_meta as _resolve_tmeta
-    _caps = []
-    for _t in _turbs:
+    # SSOT ilk kaynaktır: kpi_engine çıktısındaki cf/capacity doğrudan kullanılır,
+    # yeniden hesaplanmaz. Yalnızca SSOT üretemediyse eski yedek devreye girer.
+    cf_pct = float(kpi_metrics.get('capacity_factor_pct', 0.0) or 0.0)
+    farm_rated_mw = float(kpi_metrics.get('farm_rated_mw', 0.0) or 0.0)
+    if not (cf_pct > 0 and farm_rated_mw > 0):
+        rated_kw = 3450.0  # son çare yedek; metadata çözümü önceliklidir
+        if pc_curves:
+            c = list(pc_curves.values())[0]
+            rated_kw = c[c.columns[1]].max()
+        elif p_col in df_scada.columns:
+            rated_kw = df_scada[p_col].quantile(0.99)
+        # Karışık filo düzeltmesi: tek eğri × tüm türbin yerine türbin bazında
+        # kapasitelerin toplamı (örn. Bandırma: 20×3.0 + 9×3.45 = 91.05 MW).
         try:
-            _caps.append(float((_resolve_tmeta(_pmeta, _t) or {}).get('capacity_kw', 0) or 0))
-        except (TypeError, ValueError):
-            _caps.append(0.0)
-    if _turbs and _caps and all(_c > 0 for _c in _caps):
-        farm_rated_mw = sum(_caps) / 1000.0
-    else:
-        farm_rated_mw = (rated_kw * turbine_count) / 1000.0
+            _meta_all = st.session_state.get('turbine_metadata', {}) or {}
+            _pmeta = _meta_all.get(active_plant, {}) or {}
+        except Exception:
+            _pmeta = {}
+        _turbs = sorted(df_daily_sub['Turbine'].dropna().unique().tolist()) if not df_daily_sub.empty else (sorted(df_scada['Turbine'].dropna().unique().tolist()) if 'Turbine' in df_scada.columns else [])
+        from loaders.metadata_loader import resolve_turbine_meta as _resolve_tmeta
+        _caps = []
+        for _t in _turbs:
+            try:
+                _caps.append(float((_resolve_tmeta(_pmeta, _t) or {}).get('capacity_kw', 0) or 0))
+            except (TypeError, ValueError):
+                _caps.append(0.0)
+        if _turbs and _caps and all(_c > 0 for _c in _caps):
+            farm_rated_mw = sum(_caps) / 1000.0
+        else:
+            farm_rated_mw = (rated_kw * turbine_count) / 1000.0
 
-    tot_rated_energy = farm_rated_mw * period_hours_single
-    if tot_rated_energy > 0:
-        cf_pct = min(100.0, max(0.0, (kpi_metrics['total_production_mwh'] / tot_rated_energy) * 100.0))
-    else:
-        cf_pct = 0.0
+        tot_rated_energy = farm_rated_mw * period_hours_single
+        if tot_rated_energy > 0:
+            cf_pct = min(100.0, max(0.0, (kpi_metrics['total_production_mwh'] / tot_rated_energy) * 100.0))
+        else:
+            cf_pct = 0.0
     kpi_metrics['capacity_factor_pct'] = cf_pct
     kpi_metrics['farm_rated_mw'] = farm_rated_mw
 

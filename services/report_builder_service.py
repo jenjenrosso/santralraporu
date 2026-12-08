@@ -123,21 +123,48 @@ def _load_daily_summary_slice(plant_id: str, start_date: datetime.date, end_date
         return pd.DataFrame()
 
 
-def _load_event_slice(plant_id: str, start_date: datetime.date, end_date: datetime.date) -> pd.DataFrame:
+def _load_event_slice(plant_id: str, start_date: datetime.date, end_date: datetime.date,
+                      use_density: bool = True) -> pd.DataFrame:
     fp = str(oku_event(plant_id))
     if not os.path.exists(fp):
         return pd.DataFrame()
     try:
         from services.kpi_engine import load_clipped_event_window
-        return load_clipped_event_window(plant_id, start_date, end_date, use_density=True)
+        return load_clipped_event_window(plant_id, start_date, end_date, use_density=use_density)
     except Exception as exc:
         logger.warning("event.parquet okunamadı (%s): %s", plant_id, exc)
         return pd.DataFrame()
 
 
-def _compute_plant_kpis(plant_id: str, df_ds: pd.DataFrame, period_days: int) -> Dict[str, Any]:
+def _dens_col(df: pd.DataFrame, base: str, use_density: bool) -> Optional[str]:
+    """Yoğunluk moduna göre IEC/Standart kolon seçer (yoksa diğerini dener)."""
+    pref = f"{base}_IEC" if use_density else base
+    alt = base if use_density else f"{base}_IEC"
+    if pref in df.columns:
+        return pref
+    if alt in df.columns:
+        return alt
+    return None
+
+
+def _weighted_wind_mean(df: pd.DataFrame) -> float:
+    """Türbin-gün ağırlıklı rüzgar ortalaması (ağırlık: Run_Hours, yoksa eşit)."""
+    if df is None or df.empty or "Wind_Mean" not in df.columns:
+        return 0.0
+    w = pd.to_numeric(df["Wind_Mean"], errors="coerce")
+    if "Run_Hours" in df.columns:
+        h = pd.to_numeric(df["Run_Hours"], errors="coerce").fillna(0.0)
+        tot = float(h.sum())
+        if tot > 0:
+            return round(float((w.fillna(0.0) * h).sum() / tot), 2)
+    v = w.dropna()
+    return round(float(v.mean()), 2) if not v.empty else 0.0
+
+
+def _compute_plant_kpis(plant_id: str, df_ds: pd.DataFrame, period_days: int,
+                        use_density: bool = True) -> Dict[str, Any]:
     from services.kpi_engine import compute_plant_kpis
-    k = compute_plant_kpis(plant_id, df_ds, requested_days=period_days, use_density=True)
+    k = compute_plant_kpis(plant_id, df_ds, requested_days=period_days, use_density=use_density)
     down_tot = k["down_loss_mwh"]
     curt_tot = k["curtail_loss_mwh"]
     derate = k["derate_loss_mwh"]
@@ -153,6 +180,7 @@ def _compute_plant_kpis(plant_id: str, df_ds: pd.DataFrame, period_days: int) ->
         "period_days": period_days,
         "possible_mwh": round(possible, 1),
         "prod_mwh": round(k["prod_mwh"], 1),
+        "net_prod_mwh": round(k["net_prod_mwh"], 1),
         "down_loss_mwh": round(down_tot, 1),
         "curtail_loss_mwh": round(curt_tot, 1),
         "derate_loss_mwh": round(derate, 1),
@@ -191,7 +219,7 @@ def _collect_wind_rose_16(plants: List[str], start_date: datetime.date, end_date
                 columns=cols,
                 filters=[
                     (sc.time_col, ">=", pd.Timestamp(start_date)),
-                    (sc.time_col, "<=", pd.Timestamp(end_date) + pd.Timedelta(days=1)),
+                    (sc.time_col, "<", pd.Timestamp(end_date) + pd.Timedelta(days=1)),
                 ],
             )
             if df.empty:
@@ -230,6 +258,7 @@ def build_report_bundle(
     generated_by: str = "Kullanıcı",
     report_title: str = "Kurumsal Santral Performans ve Operasyon Raporu",
     progress_cb: Optional[Callable[[float, str], None]] = None,
+    use_density: bool = True,
 ) -> Dict[str, Any]:
     """Seçilen kapsam ve bloklar için tek geçişli ReportBundle üretir."""
     block_map = get_block_map()
@@ -260,7 +289,7 @@ def build_report_bundle(
         if need_ds:
             df_ds = _load_daily_summary_slice(pid, start_date, end_date)
             ds_by_plant[pid] = df_ds
-            kpi = _compute_plant_kpis(pid, df_ds, period_days)
+            kpi = _compute_plant_kpis(pid, df_ds, period_days, use_density=use_density)
             kpi_by_plant[pid] = kpi
             if df_ds.empty:
                 warnings_list.append(f"{_plant_short_name(pid)}: Seçili dönemde ({start_date:%d.%m.%Y}–{end_date:%d.%m.%Y}) SCADA / günlük özet verisi bulunamadı.")
@@ -268,7 +297,7 @@ def build_report_bundle(
                 miss = period_days - kpi["days_covered"]
                 warnings_list.append(f"{_plant_short_name(pid)}: Dönemde {miss} gün SCADA verisi eksik ({kpi['days_covered']}/{period_days} gün mevcut).")
         if need_ev:
-            df_ev = _load_event_slice(pid, start_date, end_date)
+            df_ev = _load_event_slice(pid, start_date, end_date, use_density=use_density)
             ev_by_plant[pid] = df_ev
             if df_ev.empty:
                 warnings_list.append(f"{_plant_short_name(pid)}: Seçili dönemde arıza/duruş (Event) kaydı bulunamadı.")
@@ -289,7 +318,8 @@ def build_report_bundle(
                 "Kurulu Güç (MW)": k["capacity_mw"],
                 "Kapsanan Gün": f"{k['days_covered']}/{k['period_days']}",
                 "Possible Power (MWh)": k["possible_mwh"],
-                "Net Üretim (MWh)": k["prod_mwh"],
+                "Net Üretim (MWh)": k["net_prod_mwh"],
+                "Brüt Üretim (MWh)": k["prod_mwh"],
                 "Toplam Kayıp (MWh)": k["total_loss_mwh"],
                 "Kapasite Faktörü (%)": k["cf_pct"],
                 "Emre Amadelik (%)": k["avail_pct"],
@@ -315,12 +345,12 @@ def build_report_bundle(
             "id": "fleet_prod_loss_chart",
             "title": "Santral Bazlı Üretim & Kayıp Karşılaştırması (MWh)",
             "group": "Filo Özeti",
-            "table_df": df_fleet[["Santral", "Net Üretim (MWh)", "Toplam Kayıp (MWh)", "Kapasite Faktörü (%)"]],
+            "table_df": df_fleet[["Santral", "Brüt Üretim (MWh)", "Toplam Kayıp (MWh)", "Kapasite Faktörü (%)"]],
             "chart_spec": {
                 "type": "grouped_bar",
                 "x": df_fleet["Santral"].tolist(),
                 "series": [
-                    {"name": "Net Üretim (MWh)", "y": df_fleet["Net Üretim (MWh)"].tolist(), "color": BLUE},
+                    {"name": "Brüt Üretim (MWh)", "y": df_fleet["Brüt Üretim (MWh)"].tolist(), "color": BLUE},
                     {"name": "Toplam Kayıp (MWh)", "y": df_fleet["Toplam Kayıp (MWh)"].tolist(), "color": ORANGE},
                 ],
                 "ylabel": "Enerji (MWh)",
@@ -333,9 +363,10 @@ def build_report_bundle(
     # ------------------------------------------------------------------
     if kpi_by_plant:
         from services.kpi_engine import compute_fleet_kpis
-        fk = compute_fleet_kpis(ds_by_plant, requested_days=period_days, use_density=True)
+        fk = compute_fleet_kpis(ds_by_plant, requested_days=period_days, use_density=use_density)
         tot_possible = round(fk["theo_mwh"], 1) if fk["theo_mwh"] > 0 else round(fk["prod_mwh"] + fk["total_loss_mwh"], 1)
         tot_prod = round(fk["prod_mwh"], 1)
+        tot_net = round(fk["net_prod_mwh"], 1)
         tot_down = round(fk["down_loss_mwh"], 1)
         tot_curt = round(fk["curtail_loss_mwh"], 1)
         tot_derate = round(fk["derate_loss_mwh"], 1)
@@ -352,7 +383,8 @@ def build_report_bundle(
                 "group": "Performans & Üretim Özeti",
                 "kpis": [
                     ("Possible Power", f"{tot_possible:,.1f} MWh"),
-                    ("Net Üretim", f"{tot_prod:,.1f} MWh"),
+                    ("Brüt Üretim", f"{tot_prod:,.1f} MWh"),
+                    ("Net Üretim", f"{tot_net:,.1f} MWh"),
                     ("Kapasite Faktörü", f"%{agg_cf:.1f}"),
                     ("Emre Amadelik", f"%{agg_avail:.2f}"),
                     ("Arıza & Duruş Kaybı", f"{tot_down:,.1f} MWh"),
@@ -362,7 +394,8 @@ def build_report_bundle(
                 ],
                 "table_df": pd.DataFrame([
                     {"Metrik": "Possible Power (Teorik Potansiyel)", "Değer": f"{tot_possible:,.1f} MWh"},
-                    {"Metrik": "Gerçekleşen Net Üretim", "Değer": f"{tot_prod:,.1f} MWh"},
+                    {"Metrik": "Gerçekleşen Brüt Üretim", "Değer": f"{tot_prod:,.1f} MWh"},
+                    {"Metrik": "Gerçekleşen Net Üretim", "Değer": f"{tot_net:,.1f} MWh"},
                     {"Metrik": "Kapasite Faktörü", "Değer": f"%{agg_cf:.1f}"},
                     {"Metrik": "SCADA Emre Amadelik", "Değer": f"%{agg_avail:.2f}"},
                     {"Metrik": "Arıza & Operasyonel Duruş Kaybı", "Değer": f"{tot_down:,.1f} MWh"},
@@ -388,11 +421,11 @@ def build_report_bundle(
                     {"Kalem": "Dahili Derate Kaybı", "MWh": round(-tot_derate, 1)},
                     {"Kalem": "Güç Eğrisi Kaybı", "MWh": round(-tot_under, 1)},
                     {"Kalem": "Overperformance Kazancı", "MWh": round(tot_over, 1)},
-                    {"Kalem": "Gerçekleşen Net Üretim", "MWh": round(tot_prod, 1)},
+                    {"Kalem": "Gerçekleşen Brüt Üretim", "MWh": round(tot_prod, 1)},
                 ]),
                 "chart_spec": {
                     "type": "waterfall",
-                    "x": ["Possible Power", "Arıza & Duruş", "YAT / Kısıntı", "Derate", "Güç Eğrisi", "Overperf", "Net Üretim"],
+                    "x": ["Possible Power", "Arıza & Duruş", "YAT / Kısıntı", "Derate", "Güç Eğrisi", "Overperf", "Brüt Üretim"],
                     "y": [round(tot_possible, 1), round(-tot_down, 1), round(-tot_curt, 1), round(-tot_derate, 1), round(-tot_under, 1), round(tot_over, 1), round(tot_prod, 1)],
                     "measure": ["absolute", "relative", "relative", "relative", "relative", "relative", "total"],
                     "ylabel": "Enerji (MWh)",
@@ -400,15 +433,21 @@ def build_report_bundle(
             })
 
     if "perf_monthly_trend" in sel_set and not df_ds_all.empty:
-        tmp = df_ds_all.copy()
+        from services.kpi_engine import strip_boundary_tail_days as _strip_tails
+        try:
+            _tmp_ds, _ = _strip_tails(df_ds_all)
+        except Exception:
+            _tmp_ds = df_ds_all
+        tmp = _tmp_ds.copy()
         tmp["Ay"] = tmp["Date"].dt.strftime("%Y-%m")
-        theo_col = "Theo_MWh_IEC" if "Theo_MWh_IEC" in tmp.columns else "Theo_MWh"
-        prod_col = "Prod_Clip_MWh" if "Prod_Clip_MWh" in tmp.columns else "Prod_MWh"
+        theo_col = _dens_col(tmp, "Theo_MWh", use_density) or "Theo_MWh"
+        prod_col = "Prod_MWh" if "Prod_MWh" in tmp.columns else "Prod_Clip_MWh"
         agg_m = tmp.groupby("Ay", as_index=False).agg(
             Net_MWh=(prod_col, "sum"),
             Theo_MWh=(theo_col, "sum"),
-            Wind=("Wind_Mean", "mean"),
         ).sort_values("Ay")
+        _wm = {_ay: _weighted_wind_mean(_g) for _ay, _g in tmp.groupby("Ay")}
+        agg_m["Wind"] = agg_m["Ay"].map(_wm).fillna(0.0)
         agg_m.columns = ["Ay", "Net Üretim (MWh)", "Teorik Potansiyel (MWh)", "Ort. Rüzgar (m/s)"]
         agg_m["Net Üretim (MWh)"] = agg_m["Net Üretim (MWh)"].round(1)
         agg_m["Teorik Potansiyel (MWh)"] = agg_m["Teorik Potansiyel (MWh)"].round(1)
@@ -431,18 +470,35 @@ def build_report_bundle(
         })
 
     if ("perf_turbine_ranking" in sel_set or "tech_power_curve_dev" in sel_set) and not df_ds_all.empty:
-        theo_col = "Theo_MWh_IEC" if "Theo_MWh_IEC" in df_ds_all.columns else "Theo_MWh"
-        und_col = "Underperf_MWh_IEC" if "Underperf_MWh_IEC" in df_ds_all.columns else "Underperf_MWh"
-        prod_col_t = "Prod_Clip_MWh" if "Prod_Clip_MWh" in df_ds_all.columns else "Prod_MWh"
-        t_lbl = df_ds_all["Plant"] + " - " + df_ds_all["Turbine"].astype(str) if len(plants) > 1 else df_ds_all["Turbine"].astype(str)
-        df_t = df_ds_all.assign(_T=t_lbl).groupby("_T", as_index=False).agg(
+        from services.kpi_engine import strip_boundary_tail_days as _strip_tails2
+        try:
+            _tds, _ = _strip_tails2(df_ds_all)
+        except Exception:
+            _tds = df_ds_all
+        theo_col = _dens_col(_tds, "Theo_MWh", use_density) or "Theo_MWh"
+        und_col = _dens_col(_tds, "Underperf_MWh", use_density) or "Underperf_MWh"
+        exp_col = _dens_col(_tds, "Underperf_Exp_MWh", use_density)
+        prod_col_t = "Prod_MWh" if "Prod_MWh" in _tds.columns else "Prod_Clip_MWh"
+        t_lbl = _tds["Plant"] + " - " + _tds["Turbine"].astype(str) if len(plants) > 1 else _tds["Turbine"].astype(str)
+        df_t = _tds.assign(_T=t_lbl).groupby("_T", as_index=False).agg(
             Prod_MWh=(prod_col_t, "sum"),
             Theo_MWh=(theo_col, "sum"),
             Underperf_MWh=(und_col, "sum"),
             Wind=("Wind_Mean", "mean"),
         )
+        _tw = {}
+        for _tt, _g in _tds.assign(_T=t_lbl).groupby("_T"):
+            _tw[str(_tt)] = _weighted_wind_mean(_g)
+        df_t["Wind"] = df_t["_T"].astype(str).map(_tw).fillna(df_t["Wind"])
         df_t["Verim (%)"] = np.where(df_t["Theo_MWh"] > 0, (df_t["Prod_MWh"] / df_t["Theo_MWh"]) * 100.0, 0.0)
-        df_t["Sapma (%)"] = np.where(df_t["Theo_MWh"] > 0, (df_t["Underperf_MWh"] / df_t["Theo_MWh"]) * 100.0, 0.0)
+        if exp_col and (df_t["Theo_MWh"] > 0).any():
+            _exp_sum = _tds.assign(_T=t_lbl).groupby("_T", as_index=False).agg(_E=(exp_col, "sum"))
+            _exp_map = dict(zip(_exp_sum["_T"].astype(str), _exp_sum["_E"]))
+            df_t["Sapma (%)"] = df_t.apply(
+                lambda r: round(float(r["Underperf_MWh"]) / float(_exp_map.get(str(r["_T"]), 0.0)) * 100.0, 1)
+                if float(_exp_map.get(str(r["_T"]), 0.0)) > 0 else 0.0, axis=1)
+        else:
+            df_t["Sapma (%)"] = np.where(df_t["Theo_MWh"] > 0, (df_t["Underperf_MWh"] / df_t["Theo_MWh"]) * 100.0, 0.0)
         df_t = df_t.rename(columns={"_T": "Türbin", "Prod_MWh": "Net Üretim (MWh)", "Theo_MWh": "Teorik (MWh)", "Underperf_MWh": "Güç Eğrisi Kaybı (MWh)", "Wind": "Ort. Rüzgar (m/s)"})
         for c in ("Net Üretim (MWh)", "Teorik (MWh)", "Güç Eğrisi Kaybı (MWh)", "Verim (%)", "Sapma (%)"):
             df_t[c] = df_t[c].round(1)
@@ -574,30 +630,40 @@ def build_report_bundle(
     _prog(0.72, "YAT & Kısıntı kayıtları hazırlanıyor...")
     if "curt_summary_chart" in sel_set or "curt_records_table" in sel_set:
         try:
-            from services.curtailment_service import load_curtailment_dataframe
-            df_c = load_curtailment_dataframe()
+            from services.curtailment_service import load_reconciled_curtailment_dataframe
+            df_c = load_reconciled_curtailment_dataframe()
             if not df_c.empty:
                 sel_shorts = {_norm_tr(_plant_short_name(p)) for p in plants}
                 c_norm = df_c["sheet_name"].astype(str).map(_norm_tr)
                 mask_p = c_norm.apply(lambda x: any(s in x or x in s for s in sel_shorts))
-                mask_d = (df_c["start_dt"] >= pd.Timestamp(start_date)) & (df_c["start_dt"] <= pd.Timestamp(end_date) + pd.Timedelta(days=1))
+                _s_dt = pd.to_datetime(df_c["start_dt"], errors="coerce")
+                _e_dt = pd.to_datetime(df_c["end_dt"], errors="coerce") if "end_dt" in df_c.columns else _s_dt
+                _p_s, _p_e = pd.Timestamp(start_date), pd.Timestamp(end_date) + pd.Timedelta(days=1)
+                mask_d = (_s_dt < _p_e) & (_e_dt >= _p_s)
+                # Uzlaşmalı net kayıp (majör çakışma düşülmüş); yoksa ham brüt.
+                df_c = df_c.copy()
+                if "net_talimat_kayip_mwh" in df_c.columns:
+                    _net = pd.to_numeric(df_c["net_talimat_kayip_mwh"], errors="coerce")
+                    _raw = pd.to_numeric(df_c["saatlik_kayip_mwh"], errors="coerce") if "saatlik_kayip_mwh" in df_c.columns else 0.0
+                    df_c["_net_kayip"] = _net.fillna(_raw).fillna(0.0)
+                else:
+                    df_c["_net_kayip"] = pd.to_numeric(df_c["saatlik_kayip_mwh"], errors="coerce").fillna(0.0)
                 sub_c = df_c[mask_p & mask_d].copy()
                 if not sub_c.empty:
-                    sub_c["saatlik_kayip_mwh"] = pd.to_numeric(sub_c["saatlik_kayip_mwh"], errors="coerce").fillna(0.0)
                     sub_c["talimat_suresi_saat"] = pd.to_numeric(sub_c["talimat_suresi_saat"], errors="coerce").fillna(0.0)
                     if "curt_summary_chart" in sel_set:
-                        sub_c["Ay"] = sub_c["start_dt"].dt.strftime("%Y-%m")
+                        sub_c["Ay"] = pd.to_datetime(sub_c["start_dt"], errors="coerce").dt.strftime("%Y-%m")
                         cm = sub_c.groupby("Ay", as_index=False).agg(
-                            Kayıt=("saatlik_kayip_mwh", "count"),
+                            Kayıt=("_net_kayip", "count"),
                             Saat=("talimat_suresi_saat", "sum"),
-                            Kayıp_MWh=("saatlik_kayip_mwh", "sum"),
+                            Kayıp_MWh=("_net_kayip", "sum"),
                         ).sort_values("Ay")
                         cm.columns = ["Ay", "Talimat Adedi", "Toplam Süre (Saat)", "Toplam Kayıp (MWh)"]
                         cm["Toplam Süre (Saat)"] = cm["Toplam Süre (Saat)"].round(1)
                         cm["Toplam Kayıp (MWh)"] = cm["Toplam Kayıp (MWh)"].round(1)
                         sections.append({
                             "id": "curt_summary_chart",
-                            "title": "YAT & Kısıntı Talimat Kayıpları (Aylık Özet)",
+                            "title": "YAT & Kısıntı Talimat Kayıpları (Aylık Özet, Majör-Uzlaşmalı Net)",
                             "group": "YAT & Kısıntı Kayıpları",
                             "kpis": [],
                             "table_df": cm,
@@ -605,24 +671,26 @@ def build_report_bundle(
                                 "type": "bar",
                                 "x": cm["Ay"].tolist(),
                                 "y": cm["Toplam Kayıp (MWh)"].tolist(),
-                                "name": "Kısıntı Kaybı (MWh)",
+                                "name": "Kısıntı Kaybı (MWh, net)",
                                 "color": ORANGE,
                                 "ylabel": "Kayıp Enerji (MWh)",
                             },
+                            "caption": "Kaynak: Talimat Excel (majör duruş çakışması düşülmüş net). SCADA 10-dk YAT kovası KPI kartlarındadır; iki kaynak farklı ölçer.",
                         })
                     if "curt_records_table" in sel_set:
-                        ct = sub_c[["sheet_name", "start_dt", "talimat_turu", "talimat_suresi_saat", "saatlik_kayip_mwh"]].copy()
-                        ct["start_dt"] = ct["start_dt"].dt.strftime("%d.%m.%Y %H:%M")
-                        ct.columns = ["Santral", "Başlangıç", "Talimat Türü", "Süre (Saat)", "Kayıp (MWh)"]
+                        ct = sub_c[["sheet_name", "start_dt", "talimat_turu", "talimat_suresi_saat", "_net_kayip"]].copy()
+                        ct["start_dt"] = pd.to_datetime(ct["start_dt"], errors="coerce").dt.strftime("%d.%m.%Y %H:%M")
+                        ct.columns = ["Santral", "Başlangıç", "Talimat Türü", "Süre (Saat)", "Net Kayıp (MWh)"]
                         ct["Süre (Saat)"] = ct["Süre (Saat)"].round(2)
-                        ct["Kayıp (MWh)"] = ct["Kayıp (MWh)"].round(2)
+                        ct["Net Kayıp (MWh)"] = ct["Net Kayıp (MWh)"].round(2)
                         sections.append({
                             "id": "curt_records_table",
-                            "title": "Dönem İçi Kısıntı Talimatları Listesi (Son 50)",
+                            "title": "Dönem İçi Kısıntı Talimatları Listesi (Son 50, net)",
                             "group": "YAT & Kısıntı Kayıpları",
                             "kpis": [],
                             "table_df": ct.tail(50),
                             "chart_spec": None,
+                            "caption": "Net = brüt talimat kaybı − majör duruş çakışması.",
                         })
         except Exception as exc:
             logger.debug("Kısıntı verisi atlandı: %s", exc)
@@ -658,66 +726,86 @@ def build_report_bundle(
 
     if "ops_major_downtimes" in sel_set:
         try:
-            from repositories.major_downtime_repo import list_downtimes
-            df_mj = list_downtimes()
-            if not df_mj.empty:
-                m_p = df_mj["plant_name"].astype(str).map(_norm_tr).apply(lambda x: any(s in x or x in s for s in sel_shorts))
-                dt_mj = pd.to_datetime(df_mj["start_dt"], errors="coerce")
-                m_d = (dt_mj >= pd.Timestamp(start_date)) & (dt_mj <= pd.Timestamp(end_date) + pd.Timedelta(days=1))
-                sub_mj = df_mj[m_p & m_d].copy()
-                if not sub_mj.empty:
-                    show_cols = [c for c in ("plant_name", "turbine_code", "component", "record_type", "start_dt", "duration_hours", "lost_mwh", "status") if c in sub_mj.columns]
-                    t_mj = sub_mj[show_cols].rename(columns={
-                        "plant_name": "Santral", "turbine_code": "Türbin", "component": "Komponent",
-                        "record_type": "Tip", "start_dt": "Başlangıç", "duration_hours": "Süre (Saat)",
-                        "lost_mwh": "Kayıp (MWh)", "status": "Durum",
-                    })
-                    if "Süre (Saat)" in t_mj.columns:
-                        t_mj["Süre (Saat)"] = pd.to_numeric(t_mj["Süre (Saat)"], errors="coerce").fillna(0).round(1)
-                    if "Kayıp (MWh)" in t_mj.columns:
-                        t_mj["Kayıp (MWh)"] = pd.to_numeric(t_mj["Kayıp (MWh)"], errors="coerce").fillna(0).round(1)
-                    by_comp = t_mj.groupby("Komponent", as_index=False)["Süre (Saat)"].sum().sort_values("Süre (Saat)", ascending=False).head(10)
-                    sections.append({
-                        "id": "ops_major_downtimes",
-                        "title": "Majör Komponent Duruşları Özeti",
-                        "group": "Operasyonel Kayıtlar",
-                        "kpis": [],
-                        "table_df": t_mj.head(40),
-                        "chart_spec": {
-                            "type": "hbar",
-                            "y": by_comp["Komponent"].tolist()[::-1],
-                            "x": by_comp["Süre (Saat)"].round(1).tolist()[::-1],
-                            "name": "Duruş (Saat)",
-                            "color": RED,
-                            "xlabel": "Toplam Süre (Saat)",
-                        } if not by_comp.empty else None,
-                    })
+            from services.major_downtime_service import get_major_downtimes_summary_for_period
+            _mj_frames = []
+            for _pid in plants:
+                try:
+                    _one = get_major_downtimes_summary_for_period(_pid, start_date, end_date)
+                except Exception:
+                    _one = pd.DataFrame()
+                if _one is not None and not _one.empty:
+                    _one = _one.copy()
+                    _one["Santral"] = _plant_short_name(_pid)
+                    _mj_frames.append(_one)
+            if _mj_frames:
+                t_mj = pd.concat(_mj_frames, ignore_index=True)
+                _keep = [c for c in ("Santral", "Türbin", "Tip", "Komponent",
+                                     "Hasar / Duruş Nedeni", "Başlangıç", "Bitiş",
+                                     "Durum", "Dönem İçi Duruş (Saat)",
+                                     "Dönem İçi Kısıt (Saat)",
+                                     "Dönem İçi Kayıp (MWh)", "Hesap Kaynağı")
+                         if c in t_mj.columns]
+                t_mj = t_mj[_keep].head(40)
+                if "Komponent" in t_mj.columns and "Dönem İçi Duruş (Saat)" in t_mj.columns:
+                    by_comp = t_mj.groupby("Komponent", as_index=False)["Dönem İçi Duruş (Saat)"].sum().sort_values("Dönem İçi Duruş (Saat)", ascending=False).head(10)
+                    _chart = {
+                        "type": "hbar",
+                        "y": by_comp["Komponent"].tolist()[::-1],
+                        "x": by_comp["Dönem İçi Duruş (Saat)"].round(1).tolist()[::-1],
+                        "name": "Duruş (Saat)",
+                        "color": RED,
+                        "xlabel": "Toplam Süre (Saat)",
+                    }
+                else:
+                    _chart = None
+                sections.append({
+                    "id": "ops_major_downtimes",
+                    "title": "Majör Komponent Duruşları Özeti",
+                    "group": "Operasyonel Kayıtlar",
+                    "kpis": [],
+                    "table_df": t_mj,
+                    "chart_spec": _chart,
+                })
         except Exception as exc:
             logger.debug("Majör duruşlar atlandı: %s", exc)
 
     if "ops_substation_outages" in sel_set:
         try:
-            from repositories.substation_outage_repo import list_outages
-            df_so = list_outages()
-            if not df_so.empty:
-                m_p = df_so["plant_name"].astype(str).map(_norm_tr).apply(lambda x: any(s in x or x in s for s in sel_shorts))
-                dt_so = pd.to_datetime(df_so["start_dt"], errors="coerce")
-                m_d = (dt_so >= pd.Timestamp(start_date)) & (dt_so <= pd.Timestamp(end_date) + pd.Timedelta(days=1))
-                sub_so = df_so[m_p & m_d].copy()
+            from repositories.substation_outage_repo import list_substation_outages
+            _so_frames = []
+            for _pid in plants:
+                try:
+                    _one_so = list_substation_outages(plant_id=_pid)
+                except Exception:
+                    _one_so = pd.DataFrame()
+                if _one_so is not None and not _one_so.empty:
+                    _one_so = _one_so.copy()
+                    _one_so["Santral"] = _plant_short_name(_pid)
+                    _so_frames.append(_one_so)
+            if _so_frames:
+                df_so = pd.concat(_so_frames, ignore_index=True)
+                _s_s = pd.to_datetime(df_so["start_ts"], errors="coerce")
+                _s_e = pd.to_datetime(df_so["end_ts"], errors="coerce")
+                _p_s, _p_e = pd.Timestamp(start_date), pd.Timestamp(end_date) + pd.Timedelta(days=1)
+                sub_so = df_so[(_s_s < _p_e) & (_s_e.isna() | (_s_e >= _p_s))].copy()
                 if not sub_so.empty:
-                    show_cols = [c for c in ("plant_name", "category", "equipment", "start_dt", "duration_hours", "status", "description") if c in sub_so.columns]
-                    t_so = sub_so[show_cols].rename(columns={
-                        "plant_name": "Santral", "category": "Kategori", "equipment": "Ekipman",
-                        "start_dt": "Başlangıç", "duration_hours": "Süre (Saat)", "status": "Durum", "description": "Açıklama",
-                    })
-                    if "Süre (Saat)" in t_so.columns:
-                        t_so["Süre (Saat)"] = pd.to_numeric(t_so["Süre (Saat)"], errors="coerce").fillna(0).round(2)
+                    sub_so["Süre (Saat)"] = pd.to_numeric(sub_so.get("duration_hours", 0.0), errors="coerce").fillna(0).round(2)
+                    sub_so["Başlangıç"] = _s_s.dt.strftime("%d.%m.%Y %H:%M")
+                    t_so = pd.DataFrame({
+                        "Santral": sub_so["Santral"] if "Santral" in sub_so.columns else "",
+                        "Kategori": sub_so.get("event_category", ""),
+                        "Ekipman": sub_so.get("voltage_level", ""),
+                        "Başlangıç": sub_so["Başlangıç"],
+                        "Süre (Saat)": sub_so["Süre (Saat)"],
+                        "Durum": sub_so.get("status", ""),
+                        "Açıklama": sub_so.get("description", ""),
+                    }).head(40)
                     sections.append({
                         "id": "ops_substation_outages",
                         "title": "Şalt Arıza, Bakım & ENH Kesintileri Özeti",
                         "group": "Operasyonel Kayıtlar",
                         "kpis": [],
-                        "table_df": t_so.head(40),
+                        "table_df": t_so,
                         "chart_spec": None,
                     })
         except Exception as exc:

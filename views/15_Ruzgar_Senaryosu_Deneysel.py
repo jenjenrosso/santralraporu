@@ -49,10 +49,11 @@ def _farm_rated_mw(df_scada, pc_curves, turbine_count, p_col, active_plant):
     except Exception:
         _pmeta = {}
     _turbs = sorted(df_scada['Turbine'].dropna().unique().tolist()) if (df_scada is not None and not df_scada.empty and 'Turbine' in df_scada.columns) else list(_pmeta.keys())
+    from loaders.metadata_loader import resolve_turbine_meta as _rsv_tmeta
     _caps = []
     for _t in _turbs:
         try:
-            _caps.append(float((_pmeta.get(_t, {}) or {}).get('capacity_kw', 0) or 0))
+            _caps.append(float((_rsv_tmeta(_pmeta, _t) or {}).get('capacity_kw', 0) or 0))
         except (TypeError, ValueError):
             _caps.append(0.0)
     if _turbs and _caps and all(_c > 0 for _c in _caps):
@@ -284,11 +285,11 @@ def main():
 
     with k1:
         st.metric(
-            "⚡ Gerçekleşen (Net)",
+            "⚡ Gerçekleşen (Brüt)",
             f"{act_prod_mwh:,.1f} MWh",
             delta=f"Kapasite Faktörü: %{cf_base:.1f}",
             delta_color="off",
-            help="SCADA gerçekleşen net üretim"
+            help="SCADA gerçekleşen brüt üretim (Prod_Clip_MWh)"
         )
     with k2:
         d_scen = scen_prod_mwh - act_prod_mwh

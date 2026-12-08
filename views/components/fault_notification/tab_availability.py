@@ -63,7 +63,7 @@ def render_tab_availability(
 
     if len(selected_avail_dates) == 2:
         a_start, a_end = selected_avail_dates
-        df_avail_filtered = df_scada[(df_scada[time_col] >= pd.Timestamp(a_start)) & (df_scada[time_col] <= pd.Timestamp(a_end) + pd.Timedelta(days=1))].copy()
+        df_avail_filtered = df_scada[(df_scada[time_col] >= pd.Timestamp(a_start)) & (df_scada[time_col] < pd.Timestamp(a_end) + pd.Timedelta(days=1))].copy()
     else:
         a_start, a_end = min_date, max_date
         df_avail_filtered = df_scada.copy()
@@ -78,65 +78,61 @@ def render_tab_availability(
         _pc_c = st.session_state.get('pc_curves', {})
         df_event_avail = filter_and_clip_event_data(df_event_raw, a_start, a_end, df_scada, _pc_m, _pc_c)
 
+    # SSOT: türbin availability + kayıp services.kpi_engine.compute_turbine_kpis'ten
+    # alınır (hibrit sayaç/event kuralı; YAT/RCS duruşları arızadan hariç, majör
+    # duruşlar dahil). Eski power>0 oranı ve (w-3.5)^2*30 uydurma formülü kaldırıldı.
+    from services.kpi_engine import compute_turbine_kpis
+    try:
+        from loaders.event_processor import get_or_load_daily_summary
+        _dd_av = get_or_load_daily_summary(active_plant)
+    except Exception:
+        _dd_av = None
+    _tssot_av = pd.DataFrame()
+    if _dd_av is not None and not _dd_av.empty and "Date" in _dd_av.columns:
+        _ddd_av = pd.to_datetime(_dd_av["Date"], errors="coerce")
+        _msel_av = (_ddd_av >= pd.Timestamp(a_start)) & (_ddd_av < pd.Timestamp(a_end) + pd.Timedelta(days=1))
+        _dsub_av = _dd_av[_msel_av]
+        if not _dsub_av.empty:
+            try:
+                _tssot_av = compute_turbine_kpis(
+                    active_plant, _dsub_av, use_density=True,
+                    df_scada=df_avail_filtered, strip_boundary_tails=False)
+            except Exception:
+                _tssot_av = pd.DataFrame()
+    _ssot_rows = ({str(r.get("Turbine", "")): r for _, r in _tssot_av.iterrows()}
+                  if not _tssot_av.empty else {})
+
+    def _fnum(v, default=0.0):
+        try:
+            f = float(v)
+            return f if f == f else default
+        except (TypeError, ValueError):
+            return default
+
     avail_analysis_list = []
     for turb in all_turbines:
-        df_at = df_avail_filtered[df_avail_filtered['Turbine'] == turb].copy()
-        if df_at.empty:
+        _kr = _ssot_rows.get(str(turb))
+        if _kr is None:
             continue
-            
-        n_total_rec = len(df_at)
-        total_hours = n_total_rec * (10.0 / 60.0)
-        
-        # Event log varsa gerçek duruş sürelerini (Duration Min) ve kayıpları oradan al
-        has_event_for_turb = False
-        downtime_hours = 0.0
-        lost_mwh_avail = 0.0
-        event_count = 0
+
+        downtime_hours = _fnum(_kr.get("Downtime_Hours"))
+        lost_mwh_avail = _fnum(_kr.get("Down_Loss_MWh"))
+        event_count = int(_fnum(_kr.get("Fault_Count")))
+        total_hours = _fnum(_kr.get("Period_Hours"))
+        running_hours = _fnum(_kr.get("Effective_Avail_Hours"))
+        avail_pct = _fnum(_kr.get("Availability_Pct"), 100.0)
+
+        # Başlıca duruş nedeni (yalnızca bilgi notu; KPI değil): event metni modu
         top_event_reason = "Normal Çalışma / Kayıtlı Arıza Yok"
-        
         if df_event_avail is not None and not df_event_avail.empty and 'Turbine' in df_event_avail.columns:
             df_ev_turb = df_event_avail[df_event_avail['Turbine'] == turb]
-            event_count = len(df_ev_turb)
-            
-            # Duration (Min) - Sayısal dakika sütununu güvenle çek
-            if 'Duration (Min)' in df_ev_turb.columns:
-                dur_series = pd.to_numeric(df_ev_turb['Duration (Min)'], errors='coerce').fillna(0)
-                downtime_hours = float(dur_series.sum() / 60.0)
-                has_event_for_turb = True
-            else:
-                dur_cols = [c for c in df_ev_turb.columns if any(k in c.lower() for k in ['duration', 'süre', 'sure']) and 'min' in c.lower()]
-                if dur_cols:
-                    dur_series = pd.to_numeric(df_ev_turb[dur_cols[0]], errors='coerce').fillna(0)
-                    downtime_hours = float(dur_series.sum() / 60.0)
-                    has_event_for_turb = True
-                
-            # Fiziksel Hesaplanan Kayıp (IEC/Standart — ham OEM Lost kWh kullanılmaz)
-            from services.kpi_engine import resolve_calculated_event_loss_col
-            _calc_lcol = resolve_calculated_event_loss_col(df_ev_turb)
-            if _calc_lcol:
-                lost_series = pd.to_numeric(df_ev_turb[_calc_lcol], errors='coerce').fillna(0)
-                lost_mwh_avail = float(lost_series.sum() / 1000.0)
-                
-            # Başlıca Arıza Nedeni
-            desc_cols = [c for c in df_ev_turb.columns if any(k in c.lower() for k in ['event text', 'category', 'desc', 'tanım', 'açıklama', 'alarm', 'message'])]
-            if desc_cols and not df_ev_turb.empty:
-                top_event_reason = str(df_ev_turb[desc_cols[0]].mode()[0]) if not df_ev_turb[desc_cols[0]].empty else "Genel Arıza Kaydı"
-
-        # Eğer Event Log yoksa SCADA 10dk verisinden hesapla
-        if not has_event_for_turb:
-            df_running = df_at[df_at[power_col] > 0]
-            n_running_rec = len(df_running)
-            running_hours = n_running_rec * (10.0 / 60.0)
-            downtime_hours = max(0.0, total_hours - running_hours)
-            
-            df_wind_down = df_at[(df_at[power_col] <= 0) & (df_at[wind_col] >= 3.5)]
-            lost_mwh_avail = (df_wind_down[wind_col].apply(lambda w: min(3000, max(0, (w-3.5)**2 * 30))).sum() * (10.0 / 60.0)) / 1000.0
-            if downtime_hours > 5.0:
-                top_event_reason = "SCADA Sıfır Güç Duruşu (Rüzgar Beklemesi / Kesinti)"
-        
-        # Utility Availability % Hesabı
-        running_hours = max(0.0, total_hours - downtime_hours)
-        avail_pct = max(0.0, min(100.0, (running_hours / total_hours * 100.0))) if total_hours > 0 else 100.0
+            if not df_ev_turb.empty:
+                desc_cols = [c for c in df_ev_turb.columns if any(k in c.lower() for k in ['event text', 'category', 'desc', 'tanım', 'açıklama', 'alarm', 'message'])]
+                if desc_cols and not df_ev_turb[desc_cols[0]].empty:
+                    try:
+                        top_event_reason = str(df_ev_turb[desc_cols[0]].mode()[0])
+                    except Exception:
+                        top_event_reason = "Genel Arıza Kaydı"
         
         is_avail_anomaly = (avail_pct < avail_threshold)
         
@@ -173,7 +169,12 @@ def render_tab_availability(
 
     total_avail_turb = len(df_avail_res)
     anom_avail_count = len(df_avail_anomalies)
-    site_mean_avail = df_avail_res['Availability_Pct'].mean() if not df_avail_res.empty else 0.0
+    # Saha ortalaması türbin-saat ağırlıklıdır (SSOT Effective/Period saati).
+    _tot_h = float(df_avail_res['Total_Hours'].sum()) if not df_avail_res.empty else 0.0
+    if _tot_h > 0:
+        site_mean_avail = float(df_avail_res['Running_Hours'].sum() / _tot_h * 100.0)
+    else:
+        site_mean_avail = 0.0
     total_downtime_hours = df_avail_anomalies['Downtime_Hours'].sum() if not df_avail_anomalies.empty else 0.0
 
     with akpi1:

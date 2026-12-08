@@ -119,7 +119,7 @@ def _load_fleet_rows(start_iso=None, end_iso=None, use_density=True):
                         rows.append(dict(row, **{'Veri': False}))
                         continue
                     from services.kpi_engine import compute_plant_kpis, strip_boundary_tail_days
-                    k = compute_plant_kpis(plant, d, use_density=use_density, capacity_mw_override=cap_mw or None)
+                    k = compute_plant_kpis(plant, d, use_density=use_density)
                     d_clean, _ = strip_boundary_tail_days(d)
                     row.update({
                         'Veri': True,
