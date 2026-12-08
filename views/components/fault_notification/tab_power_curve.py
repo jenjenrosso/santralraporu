@@ -79,7 +79,7 @@ def render_tab_power_curve(
     # Tarih filtrelemesi
     if len(selected_dates) == 2:
         start_d, end_d = selected_dates
-        df_filtered = df_scada[(df_scada[time_col] >= pd.Timestamp(start_d)) & (df_scada[time_col] <= pd.Timestamp(end_d) + pd.Timedelta(days=1))].copy()
+        df_filtered = df_scada[(df_scada[time_col] >= pd.Timestamp(start_d)) & (df_scada[time_col] < pd.Timestamp(end_d) + pd.Timedelta(days=1))].copy()
     else:
         df_filtered = df_scada.copy()
 
@@ -306,29 +306,35 @@ def render_tab_power_curve(
         df_turb_plot['Wind_Bin'] = np.round(df_turb_plot[wind_col] * 2) / 2
         df_r = df_turb_plot[df_turb_plot[power_col] > 0]
         emp_curve = df_r.groupby('Wind_Bin')[power_col].mean().reset_index()
+        # Sunucu tarafı stride alt-örnekleme (istatistik tam veriden, scatter en fazla 2000 nokta).
+        _SCAT_MAX_FP = 2000
+        if len(df_turb_plot) > _SCAT_MAX_FP:
+            _df_scat = df_turb_plot.iloc[:: max(1, len(df_turb_plot) // _SCAT_MAX_FP)].copy()
+        else:
+            _df_scat = df_turb_plot
         
         fig_single = go.Figure()
         show_scatter = st.session_state.get('show_scatter_plots', False)
         if show_scatter:
-            turb_time_series = pd.to_datetime(df_turb_plot[time_col], errors='coerce').dt.strftime('%d.%m.%Y %H:%M').fillna(df_turb_plot[time_col].astype(str)) if time_col in df_turb_plot.columns else df_turb_plot.index.astype(str)
-            
+            turb_time_series = pd.to_datetime(_df_scat[time_col], errors='coerce').dt.strftime('%d.%m.%Y %H:%M').fillna(_df_scat[time_col].astype(str)) if time_col in _df_scat.columns else _df_scat.index.astype(str)
+
             # Aktif Power Set Point / Limit Sütununu Tespit Etme
             sp_col = None
-            for col in df_turb_plot.columns:
+            for col in _df_scat.columns:
                 cl = str(col).lower().strip()
                 if any(k in cl for k in ['activepowerlimit', 'active power limit', 'power limit', 'power_limit', 'active power setpoint', 'power setpoint', 'setpoint', 'set_point']):
                     sp_col = col
                     break
 
-            if sp_col and sp_col in df_turb_plot.columns:
-                sp_series = pd.to_numeric(df_turb_plot[sp_col], errors='coerce').map(lambda v: f"{v:,.1f} kW" if pd.notna(v) else "-")
+            if sp_col and sp_col in _df_scat.columns:
+                sp_series = pd.to_numeric(_df_scat[sp_col], errors='coerce').map(lambda v: f"{v:,.1f} kW" if pd.notna(v) else "-")
             else:
-                sp_series = pd.Series(["-"] * len(df_turb_plot), index=df_turb_plot.index)
+                sp_series = pd.Series(["-"] * len(_df_scat), index=_df_scat.index)
 
-            turb_customdata = np.column_stack((turb_time_series, sp_series)) if not df_turb_plot.empty else np.empty((0, 2))
+            turb_customdata = np.column_stack((turb_time_series, sp_series)) if not _df_scat.empty else np.empty((0, 2))
 
             fig_single.add_trace(go.Scattergl(
-                x=df_turb_plot[wind_col], y=df_turb_plot[power_col],
+                x=_df_scat[wind_col], y=_df_scat[power_col],
                 mode='markers', name='SCADA Noktaları (10dk)',
                 marker=dict(color='rgba(135, 206, 250, 0.3)', size=3),
                 customdata=turb_customdata,

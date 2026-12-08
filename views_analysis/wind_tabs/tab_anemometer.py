@@ -14,6 +14,14 @@ ANEMOMETER_VIEW_OPTS = [
 ]
 
 
+@st.cache_data(ttl=600, max_entries=4, show_spinner=False)
+def _sensor_pivot_cached(df_scada, time_col, ws_col):
+    """1.1M satırlık yön/rüzgar pivotu önbelleklidir (filtre değişince yenilenir)."""
+    pvt = df_scada.pivot_table(index=time_col, columns='Turbine', values=ws_col)
+    median_wind_mat = pvt.median(axis=1)
+    return pvt, median_wind_mat
+
+
 def render_anemometer_tab(
     df_scada: pd.DataFrame,
     time_col: str,
@@ -222,6 +230,14 @@ def render_anemometer_tab(
     pow_vals = df_st[act_pow_col].values if (act_pow_col and act_pow_col in df_st.columns) else np.zeros(len(df_st))
     df_st['Power_Disp'] = pow_vals
 
+    # Sunucu tarafı stride: çizgi serileri en fazla 2000 nokta (anomali
+    # işaretçileri ve istatistikler tam veriden hesaplanmaya devam eder).
+    _TS_MAX = 2000
+    if len(df_st) > _TS_MAX:
+        _df_line = df_st.iloc[:: max(1, len(df_st) // _TS_MAX)].copy()
+    else:
+        _df_line = df_st
+
     # -------------------------------------------------------------
     # GRAFİK 1: ZAMAN SERİSİ KARŞILAŞTIRMASI & ANOMALİ VURGULARI
     # -------------------------------------------------------------
@@ -233,21 +249,21 @@ def render_anemometer_tab(
     
     # Santral Medyanı (Gri Kesikli Çizgi - WebGL Hızlandırmalı)
     fig_ts.add_trace(go.Scattergl(
-        x=df_st[time_col], y=df_st['Farm_Median_Wind'],
+        x=_df_line[time_col], y=_df_line['Farm_Median_Wind'],
         mode='lines', name='Santral Medyan Rüzgarı',
         connectgaps=False,
         line=dict(color='#94a3b8', width=1.5, dash='dot'),
-        customdata=np.stack((df_st[ws_col], df_st['Wind_Delta'], df_st['Dir_Label']), axis=-1),
+        customdata=np.stack((_df_line[ws_col], _df_line['Wind_Delta'], _df_line['Dir_Label']), axis=-1),
         hovertemplate="<b>📅 %{x}</b><br>📊 Santral Medyanı: <b>%{y:.2f} m/s</b><br>🌬️ Türbin Hızı: <b>%{customdata[0]:.2f} m/s</b><br>🧭 Rüzgar Yönü: <b>%{customdata[2]}</b><extra>Santral Medyan</extra>"
     ))
-    
+
     # Türbin Rüzgarı (Mavi Çizgi - WebGL Hızlandırmalı)
     fig_ts.add_trace(go.Scattergl(
-        x=df_st[time_col], y=df_st[ws_col],
+        x=_df_line[time_col], y=_df_line[ws_col],
         mode='lines', name=f'{selected_sensor_turb} Anemometre',
         connectgaps=False,
         line=dict(color='#007BC0', width=2),
-        customdata=np.stack((df_st['Farm_Median_Wind'], df_st['Wind_Delta'], df_st['Dir_Label'], df_st['Power_Disp']), axis=-1),
+        customdata=np.stack((_df_line['Farm_Median_Wind'], _df_line['Wind_Delta'], _df_line['Dir_Label'], _df_line['Power_Disp']), axis=-1),
         hovertemplate=f"<b>📅 %{{x}}</b><br>🌬️ <b>{selected_sensor_turb} Hızı: %{{y:.2f}} m/s</b><br>📊 Santral Medyanı: <b>%{{customdata[0]:.2f}} m/s</b><br>⚡ Fark (ΔV): <b>%{{customdata[1]:+.2f}} m/s</b><br>🧭 Rüzgar Yönü: <b>%{{customdata[2]}}</b><br>⚡ Aktif Güç: <b>%{{customdata[3]:,.0f}} kW</b><extra>{selected_sensor_turb}</extra>"
     ))
     
@@ -382,9 +398,8 @@ def render_anemometer_tab(
     
     sensor_stats = []
     try:
-        # Vektörel Hızlı Matris: 1.135M satırı döngüye sokmak yerine sütun matrisi üzerinden saniyeler içinde hesapla
-        pvt = df_scada.pivot_table(index=time_col, columns='Turbine', values=ws_col)
-        median_wind_mat = pvt.median(axis=1)
+        # Vektörel Hızlı Matris: 1.1M satırı döngüye sokmak yerine sütun matrisi üzerinden hesaplanır.
+        pvt, median_wind_mat = _sensor_pivot_cached(df_scada, time_col, ws_col)
         deltas = pvt.sub(median_wind_mat, axis=0)
 
         mean_w = pvt.mean()

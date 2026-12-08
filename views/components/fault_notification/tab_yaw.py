@@ -56,7 +56,7 @@ def render_tab_yaw(
 
     if len(selected_yaw_dates) == 2:
         y_start_d, y_end_d = selected_yaw_dates
-        df_yw_filtered = df_scada[(df_scada[time_col] >= pd.Timestamp(y_start_d)) & (df_scada[time_col] <= pd.Timestamp(y_end_d) + pd.Timedelta(days=1))].copy()
+        df_yw_filtered = df_scada[(df_scada[time_col] >= pd.Timestamp(y_start_d)) & (df_scada[time_col] < pd.Timestamp(y_end_d) + pd.Timedelta(days=1))].copy()
     else:
         df_yw_filtered = df_scada.copy()
 

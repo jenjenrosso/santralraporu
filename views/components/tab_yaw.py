@@ -16,6 +16,12 @@ logger = logging.getLogger(__name__)
 from domain.tab_context import PerformanceTabContext
 
 
+@st.cache_data(ttl=600, max_entries=4, show_spinner=False)
+def _yaw_direction_pivot_cached(df_act, t_col_name, abs_dir_col_name):
+    """Türbin × zaman yön pivotu (pahalı pivot_table önbelleklidir)."""
+    return df_act.pivot_table(index=t_col_name, columns='Turbine', values=abs_dir_col_name)
+
+
 def render(**kwargs):
     ctx = PerformanceTabContext.from_kwargs(**kwargs)
     df_scada_filtered = ctx.df_scada_filtered
@@ -491,7 +497,7 @@ def render(**kwargs):
                 (df_scada_filtered[p_col_name] > f_p_min)
             ]
             if not df_act.empty and abs_dir_col_name in df_act.columns:
-                piv = df_act.pivot_table(index=t_col_name, columns='Turbine', values=abs_dir_col_name)
+                piv = _yaw_direction_pivot_cached(df_act, t_col_name, abs_dir_col_name)
                 
                 my_neighbors = []
                 for edge in extra_geo.get('edges', []):
@@ -521,20 +527,35 @@ def render(**kwargs):
                                 subplot_titles=(f"<b>{selected_trend_turbine} — Yaw Sapması Zaman Serisi</b>",
                                                 "<b>Rüzgar Hızı ve Yönü (aynı dönem)</b>")
                             )
-                            fig_trend.add_trace(go.Scatter(x=df_diff.index, y=df_diff.values, mode='markers', name='Anlık Sapma (10-dk)', marker=dict(size=4, color='#cbd5e1', opacity=0.4)), row=1, col=1)
+                            # Sunucu tarafı stride: işaretçiler en fazla 2000 nokta (trend çizgisi tam).
+                            _PLOT_MAX = 2000
+                            _dd_idx = df_diff.index
+                            _dd_vals = df_diff.values
+                            if len(_dd_idx) > _PLOT_MAX:
+                                _st = max(1, len(_dd_idx) // _PLOT_MAX)
+                                _dd_idx, _dd_vals = _dd_idx[::_st], _dd_vals[::_st]
+                            fig_trend.add_trace(go.Scattergl(x=_dd_idx, y=_dd_vals, mode='markers', name='Anlık Sapma (10-dk)', marker=dict(size=4, color='#cbd5e1', opacity=0.4)), row=1, col=1)
                             # Hedef türbin rüzgarı + filo rüzgar yönü (dairel ortalama)
                             _t_wind = df_act[df_act['Turbine'] == selected_trend_turbine].copy()
                             _t_wind = _t_wind.sort_values(t_col_name)
                             _wx = pd.to_datetime(_t_wind[t_col_name], errors='coerce')
                             _wv = pd.to_numeric(_t_wind[w_col_name], errors='coerce')
+                            if len(_wx) > _PLOT_MAX:
+                                _stx = max(1, len(_wx) // _PLOT_MAX)
+                                _wx, _wv = _wx.iloc[::_stx], _wv.iloc[::_stx]
                             _rads_all = np.radians(piv.values.astype(float))
                             with np.errstate(invalid='ignore'):
                                 _fleet_dir = (np.degrees(np.arctan2(
                                     np.nanmean(np.sin(_rads_all), axis=1),
                                     np.nanmean(np.cos(_rads_all), axis=1))) + 360.0) % 360.0
                             _fleet_ts = pd.to_datetime(piv.index, errors='coerce')
-                            fig_trend.add_trace(go.Scatter(x=_wx, y=_wv, mode='lines', name='Rüzgar Hızı (m/s)', line=dict(color='#0284c7', width=1.5)), row=2, col=1, secondary_y=False)
-                            fig_trend.add_trace(go.Scatter(x=_fleet_ts, y=_fleet_dir, mode='markers', name='Filo Rüzgar Yönü (°)', marker=dict(size=4, color='#16a34a', opacity=0.6)), row=2, col=1, secondary_y=True)
+                            fig_trend.add_trace(go.Scattergl(x=_wx, y=_wv, mode='lines', name='Rüzgar Hızı (m/s)', line=dict(color='#0284c7', width=1.5)), row=2, col=1, secondary_y=False)
+                            _fdx = _fleet_ts
+                            _fdy = _fleet_dir
+                            if len(_fdx) > _PLOT_MAX:
+                                _stf = max(1, len(_fdx) // _PLOT_MAX)
+                                _fdx, _fdy = _fdx[::_stf], _fdy[::_stf]
+                            fig_trend.add_trace(go.Scattergl(x=_fdx, y=_fdy, mode='markers', name='Filo Rüzgar Yönü (°)', marker=dict(size=4, color='#16a34a', opacity=0.6)), row=2, col=1, secondary_y=True)
                             
                             row_stat = df_fleet_yaw[df_fleet_yaw['Turbine'] == selected_trend_turbine].iloc[0]['Status']
                             line_color = '#EF4444' if '🔴' in row_stat else ('#F59E0B' if '🟡' in row_stat else ('#a855f7' if '🟣' in row_stat else ('#9ca3af' if '⚪' in row_stat else '#10B981')))
@@ -564,59 +585,69 @@ def render(**kwargs):
                             s2_x, s2_y, s2_text = [], [], []
                             s3_x, s3_y, s3_text = [], [], []
                             
+                            # Vektörel ön eleme: ani sıçrama + kalıcılık + rüzgar şartları
+                            # numpy ile hesaplanır; yalnızca adaylar tek tek sınıflanır.
+                            _vals = df_diff.to_numpy(dtype=float)
+                            _n = len(_vals)
                             times = df_diff.index
-                            for i in range(1, len(times) - 3):
+                            if _n > 4:
+                                _step = np.abs(np.diff(_vals, prepend=_vals[0]))
+                                _s = pd.Series(_vals, index=df_diff.index)
+                                _before = _s.rolling(3, min_periods=1).median().shift(1).to_numpy()
+                                _after = _s.iloc[::-1].rolling(3, min_periods=1).median().iloc[::-1].to_numpy()
+                                _wv_arr = wv_s.reindex(df_diff.index).fillna(0).to_numpy(dtype=float)
+                                _cand = np.where(
+                                    (_step > jump_step_th)
+                                    & ((np.abs(_after) > jump_sustained_th) | (np.abs(_after - _before) > jump_sustained_th))
+                                    & (_wv_arr > jump_wind_th)
+                                )[0]
+                                _cand = _cand[(_cand >= 1) & (_cand < _n - 3)]
+                            else:
+                                _cand = np.array([], dtype=int)
+                                _before = np.array([])
+                                _after = np.array([])
+                            for i in _cand:
                                 t_curr = times[i]
-                                
-                                # 1. Ani Sıçrama Şartı
-                                step = abs(df_diff.iloc[i] - df_diff.iloc[i-1])
-                                if step > jump_step_th:
-                                    before_med = df_diff.iloc[max(0, i-3):i].median()
-                                    after_med = df_diff.iloc[i:i+3].median()
-                                    
-                                    # 2. Kalıcılık Şartı (Transient değil)
-                                    if abs(after_med) > jump_sustained_th or abs(after_med - before_med) > jump_sustained_th:
-                                        # 3. Düşük Rüzgar Filtresi
-                                        w_curr = wv_s.get(t_curr, 0)
-                                        if w_curr > jump_wind_th:
-                                            # 4. Rüzgar Yönü Stabilite Filtresi
-                                            t_1h_ago = t_curr - pd.Timedelta(hours=1)
-                                            past_dirs = fleet_dir_s[(fleet_dir_s.index >= t_1h_ago) & (fleet_dir_s.index <= t_curr)]
-                                            if len(past_dirs) > 2:
-                                                dir_shift = ((past_dirs.iloc[-1] - past_dirs.iloc[0] + 180) % 360) - 180
-                                                if abs(dir_shift) < jump_dir_shift_th:
-                                                    # Tüm ön şartlar sağlandı! Şimdi 3 Senaryoyu sınıflandıralım:
-                                                    
-                                                    # SENARYO 2 (Yeşil X 🟢): İyileşme / Sıfırlama (Kalibrasyon)
-                                                    # Öncesinde hata büyüktü ve yeni değer sıfıra yaklaştı (veya en az 12° sıfıra doğru kapandı)
-                                                    is_recovery = (abs(before_med) >= 12.0 and abs(after_med) <= 8.0) or \
-                                                                  (abs(before_med) - abs(after_med) >= 12.0 and abs(after_med) <= 10.0)
-                                                    
-                                                    if is_recovery:
-                                                        s2_x.append(t_curr)
-                                                        s2_y.append(df_diff.iloc[i])
-                                                        s2_text.append(f"<b>🟢 Senaryo 2: Bakım / Kalibrasyon</b><br>Zaman: {t_curr}<br>Önceki Sapma: {before_med:+.1f}°<br>Sonraki Sapma: {after_med:+.1f}°<br>Teşhis: Hata sıfırlandı (İyileşme)")
-                                                    else:
-                                                        # SENARYO 3 (Sarı X 🟡): SCADA Arızası / Alarm Mevcut
-                                                        matched_alarm = ""
-                                                        if df_ev_turb is not None and not df_ev_turb.empty and 'Time from' in df_ev_turb.columns and 'Time to' in df_ev_turb.columns:
-                                                            t_w_start = t_curr - pd.Timedelta(hours=1)
-                                                            t_w_end = t_curr + pd.Timedelta(hours=1)
-                                                            ev_matches = df_ev_turb[(df_ev_turb['Time from'] <= t_w_end) & (df_ev_turb['Time to'] >= t_w_start)]
-                                                            if not ev_matches.empty:
-                                                                first_ev = ev_matches.iloc[0]
-                                                                ev_txt = first_ev.get('Event text') or first_ev.get('Event') or 'SCADA Olayı'
-                                                                matched_alarm = str(ev_txt)
-                                                        
-                                                        if matched_alarm:
-                                                            s3_x.append(t_curr)
-                                                            s3_y.append(df_diff.iloc[i])
-                                                            s3_text.append(f"<b>🟡 Senaryo 3: SCADA Arızası</b><br>Zaman: {t_curr}<br>Sapma: {df_diff.iloc[i]:+.1f}°<br>Kayıtlı Alarm: {matched_alarm}")
-                                                        else:
-                                                            # SENARYO 1 (Kırmızı X 🔴): Gizli Kayma (Mekanik Sıyırma)
-                                                            s1_x.append(t_curr)
-                                                            s1_y.append(df_diff.iloc[i])
-                                                            s1_text.append(f"<b>🔴 Senaryo 1: GİZLİ MEKANİK KAYMA (Alarm Yok!)</b><br>Zaman: {t_curr}<br>Sapma: {df_diff.iloc[i]:+.1f}°<br>Teşhis: SCADA fark etmedi, diş atlaması / mekanik sıyırma şüphesi!")
+                                before_med = float(_before[i])
+                                after_med = float(_after[i])
+                                # 4. Rüzgar Yönü Stabilite Filtresi (aday başına; adaylar azdır)
+                                t_1h_ago = t_curr - pd.Timedelta(hours=1)
+                                past_dirs = fleet_dir_s[(fleet_dir_s.index >= t_1h_ago) & (fleet_dir_s.index <= t_curr)]
+                                if len(past_dirs) > 2:
+                                    dir_shift = ((past_dirs.iloc[-1] - past_dirs.iloc[0] + 180) % 360) - 180
+                                    if abs(dir_shift) < jump_dir_shift_th:
+                                        # Tüm ön şartlar sağlandı! Şimdi 3 Senaryoyu sınıflandıralım:
+
+                                        # SENARYO 2 (Yeşil X 🟢): İyileşme / Sıfırlama (Kalibrasyon)
+                                        # Öncesinde hata büyüktü ve yeni değer sıfıra yaklaştı (veya en az 12° sıfıra doğru kapandı)
+                                        is_recovery = (abs(before_med) >= 12.0 and abs(after_med) <= 8.0) or \
+                                                      (abs(before_med) - abs(after_med) >= 12.0 and abs(after_med) <= 10.0)
+
+                                        if is_recovery:
+                                            s2_x.append(t_curr)
+                                            s2_y.append(_vals[i])
+                                            s2_text.append(f"<b>🟢 Senaryo 2: Bakım / Kalibrasyon</b><br>Zaman: {t_curr}<br>Önceki Sapma: {before_med:+.1f}°<br>Sonraki Sapma: {after_med:+.1f}°<br>Teşhis: Hata sıfırlandı (İyileşme)")
+                                        else:
+                                            # SENARYO 3 (Sarı X 🟡): SCADA Arızası / Alarm Mevcut
+                                            matched_alarm = ""
+                                            if df_ev_turb is not None and not df_ev_turb.empty and 'Time from' in df_ev_turb.columns and 'Time to' in df_ev_turb.columns:
+                                                t_w_start = t_curr - pd.Timedelta(hours=1)
+                                                t_w_end = t_curr + pd.Timedelta(hours=1)
+                                                ev_matches = df_ev_turb[(df_ev_turb['Time from'] <= t_w_end) & (df_ev_turb['Time to'] >= t_w_start)]
+                                                if not ev_matches.empty:
+                                                    first_ev = ev_matches.iloc[0]
+                                                    ev_txt = first_ev.get('Event text') or first_ev.get('Event') or 'SCADA Olayı'
+                                                    matched_alarm = str(ev_txt)
+
+                                            if matched_alarm:
+                                                s3_x.append(t_curr)
+                                                s3_y.append(_vals[i])
+                                                s3_text.append(f"<b>🟡 Senaryo 3: SCADA Arızası</b><br>Zaman: {t_curr}<br>Sapma: {_vals[i]:+.1f}°<br>Kayıtlı Alarm: {matched_alarm}")
+                                            else:
+                                                # SENARYO 1 (Kırmızı X 🔴): Gizli Kayma (Mekanik Sıyırma)
+                                                s1_x.append(t_curr)
+                                                s1_y.append(_vals[i])
+                                                s1_text.append(f"<b>🔴 Senaryo 1: GİZLİ MEKANİK KAYMA (Alarm Yok!)</b><br>Zaman: {t_curr}<br>Sapma: {_vals[i]:+.1f}°<br>Teşhis: SCADA fark etmedi, diş atlaması / mekanik sıyırma şüphesi!")
                             
                             # İzleri Grafiğe Ekle
                             if s1_x:

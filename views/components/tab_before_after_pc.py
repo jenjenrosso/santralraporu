@@ -514,8 +514,9 @@ def render(**ctx):
     )
 
     # ── SCATTER (Opsiyonel: Sol menüden scatter açıksa) ──
+    # Sunucu tarafı stride alt-örnekleme: dönem başına en fazla 1500 nokta.
     show_scatter = st.session_state.get('show_scatter_plots', False)
-    _SCAT_CAP = 8000
+    _SCAT_CAP = 1500
 
     if show_scatter:
         for label, df_period, color in [
@@ -531,11 +532,10 @@ def render(**ctx):
             w_arr_s = _apply_density_norm(df_s, w_col, temp_col, plant_meta, selected_turbine, use_density)
             idx = np.arange(len(df_s))
             if len(idx) > _SCAT_CAP:
-                rng = np.random.default_rng(42)
-                idx = np.sort(rng.choice(idx, size=_SCAT_CAP, replace=False))
+                idx = idx[:: max(1, len(idx) // _SCAT_CAP)]
 
             fig.add_trace(
-                go.Scatter(
+                go.Scattergl(
                     x=w_arr_s[idx],
                     y=df_s[p_col].values[idx],
                     mode='markers',

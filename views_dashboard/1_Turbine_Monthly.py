@@ -301,14 +301,14 @@ def render():
     try:
         if not _s.empty and _w and _p and _pc_df is not None and not _pc_df.empty:
             _s = _s[[_w, _p] + ([_dcol] if _dcol else []) + ([_pitchcol] if _pitchcol else []) + ([_tcol2] if _tcol2 else [])].dropna(subset=[_w, _p])
-            if len(_s) > 2500:
-                _s = _s.iloc[:: max(1, len(_s) // 2500)]
+            if len(_s) > 2000:
+                _s = _s.iloc[:: max(1, len(_s) // 2000)]
             _cw = _pc_df[_pc_df.columns[0]].to_numpy(dtype=float)
             _cp = _pc_df[_pc_df.columns[1]].to_numpy(dtype=float)
             _bc, _bm, _bn = binned_median(_s[_w], _s[_p])
             _figc = make_subplots(specs=[[{"secondary_y": True}]])
-            _figc.add_scatter(x=_s[_w], y=_s[_p], mode="markers",
-                              marker=dict(size=3, opacity=0.4), name="SCADA")
+            _figc.add_trace(go.Scattergl(x=_s[_w], y=_s[_p], mode="markers",
+                              marker=dict(size=3, opacity=0.4), name="SCADA"))
             _figc.add_scatter(x=_cw, y=_cp, mode="lines", name=f"Eğri {_pc_name}")
             _figc.add_scatter(x=_bc, y=_bm, mode="lines", name="Medyan PC",
                               line=dict(dash="dash"))
@@ -396,16 +396,16 @@ def render():
                 _d1c1, _d1c2 = st.columns(2)
                 with _d1c1:
                     _fd1 = go.Figure()
-                    _fd1.add_scatter(x=_darr, y=_parr, mode="markers",
-                                     marker=dict(size=3, opacity=0.4), name="kW")
+                    _fd1.add_trace(go.Scattergl(x=_darr, y=_parr, mode="markers",
+                                     marker=dict(size=3, opacity=0.4), name="kW"))
                     _fd1.update_layout(height=280, title="Power by Wind Direction",
                                        xaxis_title="°", yaxis_title="kW")
                     st.plotly_chart(_fd1, width="stretch")
                 with _d1c2:
                     _mask = pd.notna(_ratio)
                     _fd2 = go.Figure()
-                    _fd2.add_scatter(x=_darr[_mask], y=_ratio[_mask], mode="markers",
-                                     marker=dict(size=3, opacity=0.4), name="%")
+                    _fd2.add_trace(go.Scattergl(x=_darr[_mask], y=_ratio[_mask], mode="markers",
+                                     marker=dict(size=3, opacity=0.4), name="%"))
                     _fd2.update_layout(height=280, title="Performance Score by Direction",
                                        xaxis_title="°", yaxis_title="%")
                     st.plotly_chart(_fd2, width="stretch")
@@ -434,8 +434,8 @@ def render():
             _pc1, _pc2 = st.columns(2)
             with _pc1:
                 _fp1 = go.Figure()
-                _fp1.add_scatter(x=_pp[_w], y=_pp[_pitchcol], mode="markers",
-                                 marker=dict(size=3, opacity=0.4), name="°")
+                _fp1.add_trace(go.Scattergl(x=_pp[_w], y=_pp[_pitchcol], mode="markers",
+                                 marker=dict(size=3, opacity=0.4), name="°"))
                 _fp1.update_layout(height=280, title="Pitch vs Wind Speed",
                                    xaxis_title="m/s", yaxis_title="°")
                 st.plotly_chart(_fp1, width="stretch")

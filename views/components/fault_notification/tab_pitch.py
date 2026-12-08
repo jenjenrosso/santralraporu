@@ -63,7 +63,7 @@ def render_tab_pitch(
 
     if len(selected_pitch_dates) == 2:
         p_start_d, p_end_d = selected_pitch_dates
-        df_pt_filtered = df_scada[(df_scada[time_col] >= pd.Timestamp(p_start_d)) & (df_scada[time_col] <= pd.Timestamp(p_end_d) + pd.Timedelta(days=1))].copy()
+        df_pt_filtered = df_scada[(df_scada[time_col] >= pd.Timestamp(p_start_d)) & (df_scada[time_col] < pd.Timestamp(p_end_d) + pd.Timedelta(days=1))].copy()
     else:
         df_pt_filtered = df_scada.copy()
 

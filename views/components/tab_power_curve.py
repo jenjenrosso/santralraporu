@@ -249,10 +249,16 @@ def render(**kwargs):
         # teşhis için kritik); kalabalık normal sınıf 2.000 noktayla sınırlandırılır.
         _SCAT_CAP = 2000
         if len(_norm_idx) > _SCAT_CAP:
-            _rng = np.random.default_rng(42)
-            _norm_idx = np.sort(_rng.choice(_norm_idx, size=_SCAT_CAP, replace=False))
+            _step_n = max(1, len(_norm_idx) // _SCAT_CAP)
+            _norm_idx = np.sort(_norm_idx[::_step_n])
             st.caption(f"ℹ️ Normal noktalar grafikte {len(_norm_idx):,} adet örnekle gösteriliyor (derate + düşük noktaların tamamı çizili).")
-        fig.add_trace(go.Scatter(
+        if len(_dr_idx) > _SCAT_CAP:
+            _step_d = max(1, len(_dr_idx) // _SCAT_CAP)
+            _dr_idx = np.sort(_dr_idx[::_step_d])
+        if len(_low_idx) > _SCAT_CAP:
+            _step_l = max(1, len(_low_idx) // _SCAT_CAP)
+            _low_idx = np.sort(_low_idx[::_step_l])
+        fig.add_trace(go.Scattergl(
             x=df_scatter_plot['Wind_Plot'].values[_norm_idx],
             y=df_scatter_plot[power_col[0]].values[_norm_idx],
             mode='markers',
@@ -262,7 +268,7 @@ def render(**kwargs):
             hovertemplate=_hover_base
         ))
         if len(_dr_idx):
-            fig.add_trace(go.Scatter(
+            fig.add_trace(go.Scattergl(
                 x=df_scatter_plot['Wind_Plot'].values[_dr_idx],
                 y=df_scatter_plot[power_col[0]].values[_dr_idx],
                 mode='markers',
@@ -272,7 +278,7 @@ def render(**kwargs):
                 hovertemplate=_hover_base
             ))
         if len(_low_idx):
-            fig.add_trace(go.Scatter(
+            fig.add_trace(go.Scattergl(
                 x=df_scatter_plot['Wind_Plot'].values[_low_idx],
                 y=df_scatter_plot[power_col[0]].values[_low_idx],
                 mode='markers',

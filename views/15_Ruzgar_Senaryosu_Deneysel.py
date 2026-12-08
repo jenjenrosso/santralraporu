@@ -106,7 +106,7 @@ def _load_slim_scada_for_scenario(active_plant: str, start_date, end_date, use_d
             if start_date:
                 filters.append((schema.time_col, '>=', pd.Timestamp(start_date)))
             if end_date:
-                filters.append((schema.time_col, '<=', pd.Timestamp(end_date) + pd.Timedelta(days=1)))
+                filters.append((schema.time_col, '<', pd.Timestamp(end_date) + pd.Timedelta(days=1)))
 
             df = pd.read_parquet(parquet_path, columns=needed_cols, filters=filters if filters else None)
             if df is None or df.empty:

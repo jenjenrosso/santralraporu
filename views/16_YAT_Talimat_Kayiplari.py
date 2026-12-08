@@ -126,9 +126,20 @@ with st.expander("🔎 Filtreler", expanded=True):
     with c2:
         min_t = df["start_dt"].min().date()
         max_t = df["start_dt"].max().date()
+        # Varsayılan aralık global tarih filtresinden başlar (veriye kırpılır).
+        _gdef = st.session_state.get('global_date_picker')
+        _init_range = (min_t, max_t)
+        try:
+            if isinstance(_gdef, (tuple, list)) and len(_gdef) >= 2 and _gdef[0] and _gdef[1]:
+                _gs = max(pd.Timestamp(_gdef[0]).date(), min_t)
+                _ge = min(pd.Timestamp(_gdef[1]).date(), max_t)
+                if _gs <= _ge:
+                    _init_range = (_gs, _ge)
+        except Exception:
+            pass
         tarih_aralik = st.date_input(
             "Tarih Aralığı:",
-            value=(min_t, max_t),
+            value=_init_range,
             format="DD.MM.YYYY",
             key="yat_sel_tarih",
             help="Veriden bağımsız olarak istediğiniz başlangıç ve bitiş tarihini seçebilirsiniz.",

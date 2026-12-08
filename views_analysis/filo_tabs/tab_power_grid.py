@@ -284,7 +284,7 @@ def render_power_grid(
             
             if st.button(f"🔍 {t_name} Power Curve Detayına Git ➔", key=f"btn_nav_pc_grid_{t_name}", width="stretch"):
                 st.session_state['nav_page_target'] = "Performans ve Güç Eğrisi"
-                st.session_state['perf_tab_target'] = "🔲 Karşılaştırmalı Power Curve Analizi"
+                st.session_state['perf_tab_target'] = "🔲 Power Curve Analizi"
                 st.session_state['_pending_unified_pc_view_sel'] = "📈 Tekil Power Curve Analizi"
                 st.session_state['pc_single_turb_sel'] = t_name
                 st.rerun()

@@ -273,10 +273,9 @@ def check_scada_coverage(df_scada_raw, time_col, start_date, end_date, df_event_
         col_b1, col_b2 = st.columns([3.5, 4.5])
         with col_b1:
             if st.button(f"🔄 2026 SCADA Veri Aralığını Seç ({scada_range_str})", type="primary", width="stretch"):
-                st.session_state['global_date_picker'] = (scada_min_date, scada_max_date)
-                st.session_state['global_date_picker_widget'] = (scada_min_date, scada_max_date)
-                st.session_state['global_start_date'] = scada_min_date
-                st.session_state['global_end_date'] = scada_max_date
+                # Tek yazıcı kuralı: aralık sidebar'daki bekleyen aralık mekanizması
+                # üzerinden (set_global_range ile) uygulanır; doğrudan yazım yok.
+                st.session_state['_pending_global_date_range'] = (scada_min_date, scada_max_date, 'custom')
                 st.rerun()
 
     if not df_event_raw.empty and ev_time_col and ev_time_col in df_event_raw.columns:

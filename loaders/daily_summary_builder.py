@@ -645,14 +645,21 @@ def build_daily_summary(
         _fb_der = _fallback_curt & (~in_curt)
 
         curt_der_loss = _ext_loss + np.where(_fb_curt_der, np.where(curtail_kw > 0, curtail_kw, tot_loss_kw), 0.0)
-        curt_der_loss_iec = _ext_loss_iec + np.where(_fb_curt_der, np.where(in_curt, tot_loss_kw_iec, np.where(_iec_cap, curtail_kw_iec, 0.0)), 0.0)
+        # Mükerrer sayım koruması: parça + yedek toplamı dilim kaybını aşamaz.
+        _cap_iec = _ext_loss_iec + _int_loss_iec
+        curt_der_loss_iec = _ext_loss_iec + np.where(_fb_curt_der, np.maximum(0.0, tot_loss_kw_iec - _cap_iec), 0.0)
 
         der_loss = _int_loss + np.where(_fb_der, np.where(curtail_kw > 0, curtail_kw, tot_loss_kw), 0.0)
-        der_loss_iec = _int_loss_iec + np.where(_fb_der, np.where(_der_state | _iec_cap, np.maximum(curtail_kw_iec, np.where(_der_state, tot_loss_kw_iec, 0.0)), 0.0), 0.0)
+        der_loss_iec = _int_loss_iec + np.where(_fb_der & (_der_state | _iec_cap), np.maximum(0.0, tot_loss_kw_iec - _cap_iec), 0.0)
 
         _active_lim_mask = (_either_lim | _fallback_curt)
+        # IEC kapısı bağımsızlaştığı için IEC'de kayıp yazılan dilimler ayrıca
+        # IEC maskesine girer; aksi halde hem b_under (tam tot) hem derate/derate
+        # kovası dolar (çift sayım) ya da kalan havada kalır (denklem açığı).
+        _active_iec_mask = (_active_lim_mask | (curt_der_loss_iec > 0) | (der_loss_iec > 0))
+        b_under_iec = b_under & (~_active_iec_mask)
         der_under_loss = np.where(_active_lim_mask, np.maximum(0.0, tot_loss_kw - curt_der_loss - der_loss), 0.0)
-        der_under_loss_iec = np.where(_active_lim_mask, np.maximum(0.0, tot_loss_kw_iec - curt_der_loss_iec - der_loss_iec), 0.0)
+        der_under_loss_iec = np.where(_active_iec_mask, np.maximum(0.0, tot_loss_kw_iec - curt_der_loss_iec - der_loss_iec), 0.0)
         # Mükerrer sayım koruması: ayrışık kısıntı/derate kovasına giren dilim asla
         # saf performans (b_under) kovasına ikinci kez yazılamaz (kesin matematiksel ayrım).
         b_under = b_under & (~_active_lim_mask)
@@ -669,6 +676,8 @@ def build_daily_summary(
         # Kısıntı esnasında hedefe ulaşamama kaynaklı kalan performans kaybı:
         der_under_loss = np.where(b_curt_der, tot_loss_kw - curt_der_loss, np.where(b_der, tot_loss_kw - der_loss, 0.0))
         der_under_loss_iec = np.where(b_curt_der, tot_loss_kw_iec - curt_der_loss_iec, np.where(b_der, tot_loss_kw_iec - der_loss_iec, 0.0))
+        # Ayrışıksız yolda IEC bağımsız kayıp yazılamaz; ortak maske yeterlidir.
+        b_under_iec = b_under
     
     df_s['Curtail_Derate_Loss_kW'] = curt_der_loss
     df_s['Curtail_Derate_Loss_kW_IEC'] = curt_der_loss_iec
@@ -677,7 +686,7 @@ def build_daily_summary(
     df_s['Derate_Loss_kW_IEC'] = der_loss_iec
     
     df_s['Pure_Underperf_kW'] = np.where(b_under, tot_loss_kw, 0.0) + der_under_loss
-    df_s['Pure_Underperf_kW_IEC'] = np.where(b_under, tot_loss_kw_iec, 0.0) + der_under_loss_iec
+    df_s['Pure_Underperf_kW_IEC'] = np.where(b_under_iec, tot_loss_kw_iec, 0.0) + der_under_loss_iec
     
     df_s['Loss_kW'] = df_s['Pure_Underperf_kW']
     df_s['Loss_kW_IEC'] = df_s['Pure_Underperf_kW_IEC']
