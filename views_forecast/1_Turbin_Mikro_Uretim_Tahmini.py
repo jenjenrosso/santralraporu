@@ -80,8 +80,14 @@ def render(**kwargs):
         turbines = [f"T{i:02d}" for i in range(1, turbine_count + 1)]
 
     sector_bins = np.arange(0, 361, 22.5)
-    sector_indices = np.digitize((df_fc["wind_direction_100m"] + 11.25) % 360, sector_bins) - 1
-    sector_indices = np.clip(sector_indices, 0, 15)
+    # NaN yon korunur: sonlu olmayan yonler sektor disi (-1) birakilir,
+    # oran eslemesinde notr 1.0'e duser (Sektor 15'e zorlanmaz).
+    _wd_raw = pd.to_numeric(df_fc["wind_direction_100m"], errors="coerce").to_numpy(dtype=float)
+    sector_indices = np.full(len(df_fc), -1, dtype=int)
+    _fin_wd = np.isfinite(_wd_raw)
+    if _fin_wd.any():
+        sector_indices[_fin_wd] = np.clip(
+            np.digitize(((_wd_raw[_fin_wd] + 11.25) % 360), sector_bins) - 1, 0, 15)
     
     turb_wind_dict = {}
     turb_power_dict = {}
@@ -125,16 +131,25 @@ def render(**kwargs):
         # Calibrated micro wind
         t_wind_cal = base_calibrated_wind * t_ratios
         turb_wind_dict[t] = t_wind_cal
-        
+
         # Raw micro wind (for comparison)
         t_wind_raw = base_raw_wind * t_ratios
-        
-        v_norm_cal = t_wind_cal * np.cbrt(df_fc["air_density"] / 1.225)
-        v_norm_raw = t_wind_raw * np.cbrt(df_fc["air_density"] / 1.225)
-        
+
+        # Turbin-bazli referans yogunlugu (v2 motoruyla ayni kural; yoksa 1.225).
+        try:
+            from domain.operational_limits import resolve_reference_density as _rrd_fc
+            from loaders.metadata_loader import resolve_turbine_meta as _rtm_fc
+            _pmeta_fc = (st.session_state.get('turbine_metadata', {}) or {}).get(plant_id, {}) or {}
+            _rho_ref_t = float(_rrd_fc((_rtm_fc(_pmeta_fc, str(t)) or {}))) or 1.225
+        except Exception:
+            _rho_ref_t = 1.225
+        _air_d = pd.to_numeric(df_fc["air_density"], errors="coerce").fillna(1.225).to_numpy(dtype=float)
+        v_norm_cal = np.asarray(t_wind_cal, dtype=float) * np.cbrt(_air_d / _rho_ref_t)
+        v_norm_raw = np.asarray(t_wind_raw, dtype=float) * np.cbrt(_air_d / _rho_ref_t)
+
         if t_curve is not None and not t_curve.empty:
-            p_kw_cal = np.interp(v_norm_cal, t_curve[t_curve.columns[0]], t_curve[t_curve.columns[1]])
-            p_kw_raw = np.interp(v_norm_raw, t_curve[t_curve.columns[0]], t_curve[t_curve.columns[1]])
+            p_kw_cal = np.interp(v_norm_cal, t_curve[t_curve.columns[0]], t_curve[t_curve.columns[1]], left=0.0, right=0.0)
+            p_kw_raw = np.interp(v_norm_raw, t_curve[t_curve.columns[0]], t_curve[t_curve.columns[1]], left=0.0, right=0.0)
         else:
             # Otomatik sentetik doldurma yapılmaz; güç 0 bırakılır
             p_kw_cal = np.zeros(len(df_fc))
@@ -143,7 +158,14 @@ def render(**kwargs):
         mc = major_constraints.get(t)
         if mc is not None:
             mc_end = mc.get("end_ts")
-            active_mask = np.ones(len(df_fc), dtype=bool) if (mc.get("is_ongoing") or mc_end is None) else (fc_times_ts <= mc_end).to_numpy()
+            mc_start = mc.get("start_ts")
+            if mc.get("is_ongoing") or mc_end is None:
+                active_mask = np.ones(len(df_fc), dtype=bool)
+            elif mc_start is not None and pd.notna(mc_start):
+                # Gelecekte baslayacak durus bugunku tahmini sifirlamaz (v2 ile ayni kural).
+                active_mask = ((fc_times_ts >= mc_start) & (fc_times_ts <= mc_end)).to_numpy()
+            else:
+                active_mask = (fc_times_ts <= mc_end).to_numpy()
             if active_mask.any():
                 if mc["mode"] == "stop":
                     p_kw_cal = np.where(active_mask, 0.0, p_kw_cal)
