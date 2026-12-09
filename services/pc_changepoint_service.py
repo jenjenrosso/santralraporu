@@ -216,66 +216,130 @@ def _load_clean_daily_from_scada(plant_id: str, min_daily_theo_mwh: float = 5.0)
     if has_temp:
         read_cols.append("AmbientTemp_C")
 
-    sc = pd.read_parquet(
-        scada_path,
-        columns=read_cols,
-        filters=[("Is_Pure_Normal", "==", True)],
-    )
-    if sc is None or sc.empty:
-        return pd.DataFrame()
-
-    sc = sc[(sc["WindSpeed_ms"] >= 3.0) & (sc["WindSpeed_ms"] <= 25.0) & sc["ActivePower_kW"].notna()].copy()
-    if sc.empty:
+    # 60 günlük bloklar halinde oku: tek parça 4M+ satır 4 GB kutuda patlıyor.
+    # Blok sınırları grup toplamayı bozmaz (günlük kısmi toplamlar toplanır).
+    # Tek fark: tamamı-NaN sıcaklık dilimlerinde medyan blok-içidir (nadir).
+    try:
+        pf = pq.ParquetFile(str(scada_path))
+        _tcols = pf.schema.names
+        _tci = _tcols.index("PCTimeStamp") if "PCTimeStamp" in _tcols else None
+        _bmin, _bmax = None, None
+        if _tci is not None:
+            for _rg in range(pf.num_row_groups):
+                try:
+                    _st = pf.metadata.row_group(_rg).column(_tci).statistics
+                    if _st is None or not _st.has_min_max:
+                        continue
+                    _mn = pd.to_datetime(_st.min, errors="coerce")
+                    _mx = pd.to_datetime(_st.max, errors="coerce")
+                    if pd.isna(_mn) or pd.isna(_mx):
+                        continue
+                    if _bmin is None or _mn < _bmin:
+                        _bmin = _mn
+                    if _bmax is None or _mx > _bmax:
+                        _bmax = _mx
+                except Exception:
+                    continue
+    except Exception:
+        _bmin, _bmax = None, None
+    if _bmin is None or _bmax is None or pd.isna(_bmin) or pd.isna(_bmax):
         return pd.DataFrame()
 
     mapping_all, curves = load_power_curve_master()
     mapping = mapping_all.get(plant_id, {}) or {}
     plant_meta = load_turbine_metadata().get(plant_id, {}) or {}
 
-    sc["Exp_kW"] = np.nan
-    for turb, idx in sc.groupby("Turbine", sort=False).groups.items():
-        pc_name = mapping.get(turb)
-        if not pc_name or pc_name not in curves:
+    _acc = {}
+    _blk = pd.Timestamp(_bmin).floor("D")
+    _bend = pd.Timestamp(_bmax).ceil("D") + pd.Timedelta(days=1)
+    while _blk < _bend:
+        _be = min(_blk + pd.Timedelta(days=60), _bend)
+        try:
+            sc = pd.read_parquet(
+                scada_path,
+                columns=read_cols,
+                filters=[
+                    ("PCTimeStamp", ">=", _blk.to_pydatetime()),
+                    ("PCTimeStamp", "<", _be.to_pydatetime()),
+                    ("Is_Pure_Normal", "==", True),
+                ],
+                engine="pyarrow",
+                use_threads=False,
+            )
+        except Exception:
+            sc = pd.DataFrame()
+        _blk = _be
+        if sc is None or sc.empty:
             continue
-        d_p = curves[pc_name]
-        cw = pd.to_numeric(d_p[d_p.columns[0]], errors="coerce").to_numpy(dtype=float)
-        cp = pd.to_numeric(d_p[d_p.columns[1]], errors="coerce").to_numpy(dtype=float)
-        ok = np.isfinite(cw) & np.isfinite(cp)
-        cw, cp = cw[ok], cp[ok]
-        if len(cw) == 0:
+        sc = sc[(sc["WindSpeed_ms"] >= 3.0) & (sc["WindSpeed_ms"] <= 25.0) & sc["ActivePower_kW"].notna()]
+        if sc.empty:
+            del sc
             continue
-        ord_i = np.argsort(cw)
-        cw, cp = cw[ord_i], cp[ord_i]
-
-        ws_arr = pd.to_numeric(sc.loc[idx, "WindSpeed_ms"], errors="coerce").to_numpy(dtype=float)
-        if has_temp:
-            tv = pd.to_numeric(sc.loc[idx, "AmbientTemp_C"], errors="coerce")
-            if tv.notna().any():
-                tm = resolve_turbine_meta(plant_meta, turb)
-                w_eval = normalize_wind_speed_iec(
-                    ws_arr,
-                    tv.fillna(tv.median()).to_numpy(dtype=float),
-                    hub_altitude_m=float(tm.get("total_hub_altitude_m", 550.0)),
-                    rho_ref=resolve_reference_density(tm),
-                )
+        sc["Exp_kW"] = np.nan
+        for turb, idx in sc.groupby("Turbine", sort=False).groups.items():
+            pc_name = mapping.get(turb)
+            if not pc_name:
+                t_digits = "".join(ch for ch in str(turb) if ch.isdigit())
+                for k, v in mapping.items():
+                    if t_digits and "".join(ch for ch in str(k) if ch.isdigit()) == t_digits:
+                        pc_name = v
+                        break
+            if not pc_name or pc_name not in curves:
+                continue
+            d_p = curves[pc_name]
+            cw = pd.to_numeric(d_p[d_p.columns[0]], errors="coerce").to_numpy(dtype=float)
+            cp = pd.to_numeric(d_p[d_p.columns[1]], errors="coerce").to_numpy(dtype=float)
+            ok = np.isfinite(cw) & np.isfinite(cp)
+            cw, cp = cw[ok], cp[ok]
+            if len(cw) == 0:
+                continue
+            ord_i = np.argsort(cw)
+            cw, cp = cw[ord_i], cp[ord_i]
+            ws_arr = pd.to_numeric(sc.loc[idx, "WindSpeed_ms"], errors="coerce").to_numpy(dtype=float)
+            if has_temp:
+                tv = pd.to_numeric(sc.loc[idx, "AmbientTemp_C"], errors="coerce")
+                if tv.notna().any():
+                    tm = resolve_turbine_meta(plant_meta, turb)
+                    w_eval = normalize_wind_speed_iec(
+                        ws_arr,
+                        tv.fillna(tv.median()).to_numpy(dtype=float),
+                        hub_altitude_m=float(tm.get("total_hub_altitude_m", 550.0)),
+                        rho_ref=resolve_reference_density(tm),
+                    )
+                else:
+                    w_eval = ws_arr
             else:
                 w_eval = ws_arr
-        else:
-            w_eval = ws_arr
-
-        sc.loc[idx, "Exp_kW"] = np.where(
-            np.isfinite(w_eval), np.interp(w_eval, cw, cp, left=0.0, right=0.0), np.nan
+            sc.loc[idx, "Exp_kW"] = np.where(
+                np.isfinite(w_eval), np.interp(w_eval, cw, cp, left=0.0, right=0.0), np.nan
+            )
+        sc = sc[sc["Exp_kW"].notna()]
+        if sc.empty:
+            del sc
+            continue
+        sc["Date"] = pd.to_datetime(sc["PCTimeStamp"]).dt.normalize()
+        _g = sc.groupby(["Turbine", "Date"], as_index=False).agg(
+            Act_kW=("ActivePower_kW", "sum"),
+            Exp_kW=("Exp_kW", "sum"),
+            Cnt=("ActivePower_kW", "count"),
         )
-
-    sc = sc[sc["Exp_kW"].notna()].copy()
-    if sc.empty:
+        for _t, _d, _a, _ex, _n in zip(_g["Turbine"], _g["Date"], _g["Act_kW"], _g["Exp_kW"], _g["Cnt"]):
+            _k = (str(_t), pd.Timestamp(_d).date().isoformat())
+            _prev = _acc.get(_k)
+            if _prev is None:
+                _acc[_k] = [float(_a), float(_ex), int(_n)]
+            else:
+                _prev[0] += float(_a)
+                _prev[1] += float(_ex)
+                _prev[2] += int(_n)
+        del sc, _g
+    if not _acc:
         return pd.DataFrame()
-
-    sc["Date"] = pd.to_datetime(sc["PCTimeStamp"]).dt.normalize()
-    daily = sc.groupby(["Turbine", "Date"], as_index=False).agg(
-        Act_kW=("ActivePower_kW", "sum"),
-        Exp_kW=("Exp_kW", "sum"),
-        N=("ActivePower_kW", "count"),
+    daily = pd.DataFrame(
+        [
+            {"Turbine": k[0], "Date": pd.Timestamp(k[1]), "Act_kW": a, "Exp_kW": e, "N": n}
+            for k, (a, e, n) in _acc.items()
+        ]
     )
     daily["Prod_MWh"] = daily["Act_kW"] / 6000.0
     daily["Theo_MWh"] = daily["Exp_kW"] / 6000.0
