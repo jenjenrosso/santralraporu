@@ -59,12 +59,14 @@ def render_tab_availability(
         if apply_custom_range(st.session_state, tuple(selected_avail_dates), [], skip_keys=("avail_date_filter",)):
             st.rerun()
 
+    # Boolean maske zaten yeni çerçeve döndürür; ek .copy() 4 GB sunucuda
+    # bellek baskısı yaratıyordu.
     if len(selected_avail_dates) == 2:
         a_start, a_end = selected_avail_dates
-        df_avail_filtered = df_scada[(df_scada[time_col] >= pd.Timestamp(a_start)) & (df_scada[time_col] < pd.Timestamp(a_end) + pd.Timedelta(days=1))].copy()
+        df_avail_filtered = df_scada[(df_scada[time_col] >= pd.Timestamp(a_start)) & (df_scada[time_col] < pd.Timestamp(a_end) + pd.Timedelta(days=1))]
     else:
         a_start, a_end = min_date, max_date
-        df_avail_filtered = df_scada.copy()
+        df_avail_filtered = df_scada
 
     # Event log verisini kontrol et ve tarih filtrelemesi uygula
     df_event_raw = st.session_state.get('df_event')

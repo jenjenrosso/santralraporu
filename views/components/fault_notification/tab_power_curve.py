@@ -75,12 +75,13 @@ def render_tab_power_curve(
         if apply_custom_range(st.session_state, tuple(selected_dates), [], skip_keys=("pc_date_filter",)):
             st.rerun()
 
-    # Tarih filtrelemesi
+    # Tarih filtrelemesi (boolean maske zaten yeni çerçeve döndürür; ek .copy()
+    # 4 GB sunucuda bellek baskısı yaratıyordu).
     if len(selected_dates) == 2:
         start_d, end_d = selected_dates
-        df_filtered = df_scada[(df_scada[time_col] >= pd.Timestamp(start_d)) & (df_scada[time_col] < pd.Timestamp(end_d) + pd.Timedelta(days=1))].copy()
+        df_filtered = df_scada[(df_scada[time_col] >= pd.Timestamp(start_d)) & (df_scada[time_col] < pd.Timestamp(end_d) + pd.Timedelta(days=1))]
     else:
-        df_filtered = df_scada.copy()
+        df_filtered = df_scada
 
     # Curtailment / YAT talimat filtrelemesi
     if st.session_state.get('use_curtailment_filter', True):

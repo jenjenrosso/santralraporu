@@ -60,11 +60,13 @@ def render_tab_pitch(
         if apply_custom_range(st.session_state, tuple(selected_pitch_dates), [], skip_keys=("pitch_anom_date_filter",)):
             st.rerun()
 
+    # Boolean maske zaten yeni çerçeve döndürür; ek .copy() 4 GB sunucuda
+    # bellek baskısı yaratıyordu.
     if len(selected_pitch_dates) == 2:
         p_start_d, p_end_d = selected_pitch_dates
-        df_pt_filtered = df_scada[(df_scada[time_col] >= pd.Timestamp(p_start_d)) & (df_scada[time_col] < pd.Timestamp(p_end_d) + pd.Timedelta(days=1))].copy()
+        df_pt_filtered = df_scada[(df_scada[time_col] >= pd.Timestamp(p_start_d)) & (df_scada[time_col] < pd.Timestamp(p_end_d) + pd.Timedelta(days=1))]
     else:
-        df_pt_filtered = df_scada.copy()
+        df_pt_filtered = df_scada
 
     if st.session_state.get('use_curtailment_filter', True):
         from data_processor import filter_curtailment_scada
