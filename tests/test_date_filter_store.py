@@ -1,7 +1,7 @@
 """Saha değişiminde tarih filtresi modunun korunması için birim testler."""
 
 import datetime
-from utils.date_filter_store import month_range, resolve_plant_switch_range
+from utils.date_filter_store import month_range, months_span, resolve_plant_switch_range
 
 
 def _presets(min_d, max_d):
@@ -85,5 +85,21 @@ def test_sidebar_ay_izgarasi_sozlesmesi():
     src = (Path(__file__).resolve().parent.parent / "navigation" / "sidebar_data_and_filters.py").read_text(encoding="utf-8")
     assert "date_year_sel_" in src
     assert "date_mon_" in src
+    assert "date_mon_clr_" in src
     assert "month_range" in src
+    assert "months_span" in src
+
+
+def test_months_span_coklu_ay_birlesik_aralik():
+    min_k = datetime.date(2026, 1, 1)
+    max_k = datetime.date(2026, 11, 27)
+    # Tek ay = o ayin tamami (kirpilmis).
+    assert months_span([[2026, 3]], min_k, max_k) == (datetime.date(2026, 3, 1), datetime.date(2026, 3, 31))
+    # Coklu ay = ilk gun .. son gun.
+    assert months_span([[2026, 1], [2026, 3]], min_k, max_k) == (datetime.date(2026, 1, 1), datetime.date(2026, 3, 31))
+    assert months_span([[2026, 10], [2026, 11]], min_k, max_k) == (datetime.date(2026, 10, 1), datetime.date(2026, 11, 27))
+    # Yil disi aylar kirpilir; tamamen disari tasarsa None.
+    assert months_span([[2026, 12]], min_k, max_k) is None
+    assert months_span([], min_k, max_k) is None
+    assert months_span([[2026, 0]], min_k, max_k) is None
 

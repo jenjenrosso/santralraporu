@@ -463,12 +463,23 @@ def render_date_and_engineering_filters(key_suffix: str):
 
     # Yıl + ay hızlı seçimi: en üstte yıl, altında 3x4 ay ızgarası, en altta manuel aralık.
     from utils.date_filter_store import month_range as _month_range
+    from utils.date_filter_store import months_span as _months_span
+    _mon_key = f"date_months_sel_{key_suffix}"
+    _sel_months = st.session_state.get(_mon_key)
+    if not isinstance(_sel_months, list):
+        _sel_months = []
+        st.session_state[_mon_key] = _sel_months
+    try:
+        _sel_set = {(int(y), int(m)) for y, m in _sel_months}
+    except Exception:
+        _sel_set = set()
     _db_years = list(range(_min_d.year, _max_d.year + 1))
-    _cur_r0 = _curr_r[0] if isinstance(_curr_r, (tuple, list)) and len(_curr_r) >= 1 else None
-    _def_year = _cur_r0.year if isinstance(_cur_r0, datetime.date) and _cur_r0.year in _db_years else _max_d.year
+    # Varsayılan her zaman en güncel yıl; kullanıcı seçimi widget anahtarında korunur.
+    _def_year = _max_d.year
     _year_key = f"date_year_sel_{key_suffix}"
     if _year_key not in st.session_state or st.session_state.get(_year_key) not in _db_years:
         st.session_state[_year_key] = _def_year
+        st.session_state[f"date_months_sel_{key_suffix}"] = []
     _sel_year = st.selectbox("📅 Yıl:", _db_years, key=_year_key)
     try:
         _sel_year = int(_sel_year)
@@ -485,14 +496,27 @@ def render_date_and_engineering_filters(key_suffix: str):
                 if _mrng is None:
                     st.button(_mlab, width="stretch", disabled=True, key=f"date_mon_{_sel_year}_{_m:02d}_{key_suffix}")
                 else:
-                    _is_mon = isinstance(_curr_r, (tuple, list)) and len(_curr_r) >= 2 and _curr_r[0] == _mrng[0] and _curr_r[1] == _mrng[1]
+                    _is_mon = (_sel_year, _m) in _sel_set
                     if st.button(_mlab, width="stretch", type="primary" if _is_mon else "secondary", key=f"date_mon_{_sel_year}_{_m:02d}_{key_suffix}"):
-                        _apply_preset_date(_mrng, 'custom')
+                        _pair = (_sel_year, _m)
+                        if _pair in _sel_set:
+                            _sel_set.discard(_pair)
+                        else:
+                            _sel_set.add(_pair)
+                        _new_sel = sorted(_sel_set)
+                        st.session_state[_mon_key] = [[int(y), int(m)] for y, m in _new_sel]
+                        _span = _months_span(_new_sel, _min_d, _max_d)
+                        if _span is None:
+                            _span = _months_span([(_sel_year, mm) for mm in range(1, 13)], _min_d, _max_d) or (_min_d, _max_d)
+                        _apply_preset_date(_span, 'custom')
+    if st.button("\u2716 Se\u00e7imi Temizle", width="stretch", key=f"date_mon_clr_{key_suffix}"):
+        st.session_state[_mon_key] = []
+        _fully = _months_span([(_sel_year, mm) for mm in range(1, 13)], _min_d, _max_d) or (_min_d, _max_d)
+        _apply_preset_date(_fully, 'custom')
 
     st.markdown("<div style='margin-top: 10px;'></div>", unsafe_allow_html=True)
 
     if _is_custom:
-        st.markdown("<div style='margin-bottom: 4px;'><span style='font-size: 11px; font-weight: 700; color: #dc2626; background: #fee2e2; border: 1px solid #fca5a5; padding: 3px 8px; border-radius: 6px; display: inline-block;'>🔴 Aktif: Özel Tarih Aralığı</span></div>", unsafe_allow_html=True)
         st.markdown("<div class='custom-date-active'>", unsafe_allow_html=True)
     else:
         st.markdown("<div class='custom-date-inactive'>", unsafe_allow_html=True)

@@ -33,17 +33,47 @@ def month_range(year: int, month: int, min_d: Any, max_d: Any) -> Optional[Tuple
     Ay tamamen veri aralığının dışındaysa None döner (buton pasifleşir).
     Saf fonksiyondur; Streamlit bağımlılığı yoktur.
     """
+    import datetime as _dt
     try:
         y, m = int(year), int(month)
         if not 1 <= m <= 12:
             return None
-        first = _datetime.date(y, m, 1)
-        last = _datetime.date(y, m, _calendar.monthrange(y, m)[1])
+        first = _dt.date(y, m, 1)
+        last = _dt.date(y, m, _calendar.monthrange(y, m)[1])
     except Exception:
         return None
     try:
         s = max(first, min_d) if min_d is not None else first
         e = min(last, max_d) if max_d is not None else last
+    except Exception:
+        return None
+    if s is None or e is None or s > e:
+        return None
+    return (s, e)
+
+
+def months_span(selection: Any, min_d: Any, max_d: Any) -> Optional[Tuple[Any, Any]]:
+    """Çoklu ay seçiminden `(en-erken ilk gün, en-geç son gün)` aralığı üretir.
+
+    `selection`, `(yıl, ay)` çiftlerinden oluşan bir listedir; sonuç
+    veritabanı sınırlarına kırpılır. Boş/geçersiz seçimde None döner.
+    """
+    try:
+        pairs = [(int(y), int(m)) for y, m in (selection or [])]
+    except Exception:
+        return None
+    pairs = [(y, m) for y, m in pairs if 1 <= m <= 12]
+    if not pairs:
+        return None
+    try:
+        firsts = [_datetime.date(y, m, 1) for y, m in pairs]
+        lasts = [_datetime.date(y, m, _calendar.monthrange(y, m)[1]) for y, m in pairs]
+        s = min(firsts)
+        e = max(lasts)
+        if min_d is not None:
+            s = max(s, min_d)
+        if max_d is not None:
+            e = min(e, max_d)
     except Exception:
         return None
     if s is None or e is None or s > e:
