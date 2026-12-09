@@ -5,8 +5,6 @@
 # data/ altında on binlerce dosya var; watchdog izleme CPU/RAM yer.
 # runOnSave zaten kapalı başlatılıyor; izleyiciyi tamamen kapatıyoruz.
 fileWatcherType = "none"
-# Telemetri gidiş-gelişi yok.
-gatherUsageStats = false
 # Yükleme sınırı küçük tutulur (büyük Excel'ler RAM'i şişirmesin).
 maxUploadSize = 50
 
