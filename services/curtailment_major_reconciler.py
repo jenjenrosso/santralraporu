@@ -33,22 +33,13 @@ from infrastructure.cache import safe_cache_data
 
 logger = logging.getLogger(__name__)
 
-# HES ve RES kesin kurulu güç yedek haritası (plant_registry'de olmayan sahalar için)
-_FALLBACK_CAPACITIES_MW: Dict[str, float] = {
-    "aksu": 11.62,
-    "yedigol": 27.27,
-    "yahes": 27.27,
-    "saros": 148.5,
-    "kiyikoy": 100.0,
-    "balabanli": 96.8,
-    "bandirma": 91.05,
-    "pelit": 82.6,
-    "kartaldagi": 65.55,
-    "harmanlik": 55.2,
-    "mut": 55.2,
-    "koru": 55.05,
-    "fuat": 33.9,
-}
+# HES ve RES kesin kurulu güç yedek haritası SSOT'tan beslenir
+# (services.kpi_engine.KNOWN_CAPACITIES_MW); plant_registry'de olmayan sahalar için.
+# Yerel kopya tutulmaz; değerler parity testiyle kilitlidir.
+def _ssot_fallback_capacities() -> Dict[str, float]:
+    """Yedek kapasite haritası SSOT'tan (kpi_engine); yerel kopya tutulmaz."""
+    from services.kpi_engine import KNOWN_CAPACITIES_MW
+    return KNOWN_CAPACITIES_MW
 
 
 def _ts_to_ns(ts: pd.Timestamp) -> int:
@@ -101,7 +92,7 @@ def resolve_plant_identity(sheet_or_plant: str) -> Tuple[Optional[str], float]:
             if needle == pid_f or needle == dn_f or needle in pid_f or needle in dn_f:
                 cap = float(p.get("capacity_mw") or 0.0)
                 if cap <= 0:
-                    for k, v in _FALLBACK_CAPACITIES_MW.items():
+                    for k, v in _ssot_fallback_capacities().items():
                         if k in needle or k in pid_f:
                             cap = v
                             break
@@ -109,7 +100,7 @@ def resolve_plant_identity(sheet_or_plant: str) -> Tuple[Optional[str], float]:
     except Exception as exc:
         logger.debug("plant_registry okunamadı: %s", exc)
 
-    for k, v in _FALLBACK_CAPACITIES_MW.items():
+    for k, v in _ssot_fallback_capacities().items():
         if k in needle or needle in k:
             return None, v
     return None, 0.0

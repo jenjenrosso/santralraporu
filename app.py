@@ -93,20 +93,34 @@ else:
             except Exception:
                 pass
 
-        # Teknik Analiz için tarih filtresi izolasyonu
+        # Teknik Analiz için tarih filtresi izolasyonu (P3-Y7: merkezi tek-yazıcı üzerinden).
         if prev_module == 'analysis':
             st.session_state['_saved_date_picker_an'] = st.session_state.get('global_date_picker')
             st.session_state['_saved_filter_mode_an'] = st.session_state.get('active_filter_mode')
             if '_saved_date_picker_other' in st.session_state:
-                st.session_state['global_date_picker'] = st.session_state['_saved_date_picker_other']
-            if '_saved_filter_mode_other' in st.session_state:
-                st.session_state['active_filter_mode'] = st.session_state['_saved_filter_mode_other']
+                from utils.date_filter_store import set_global_range as _sgr_other
+                _r_other = st.session_state.get('_saved_date_picker_other')
+                _m_other = st.session_state.get('_saved_filter_mode_other', st.session_state.get('active_filter_mode'))
+                if (isinstance(_r_other, (tuple, list)) and len(_r_other) >= 2
+                        and _r_other[0] and _r_other[1] and _m_other):
+                    _sgr_other(st.session_state, _r_other[0], _r_other[1], _m_other)
+                else:
+                    st.session_state['global_date_picker'] = _r_other
+                    if '_saved_filter_mode_other' in st.session_state:
+                        st.session_state['active_filter_mode'] = st.session_state['_saved_filter_mode_other']
         elif active_module == 'analysis':
             st.session_state['_saved_date_picker_other'] = st.session_state.get('global_date_picker')
             st.session_state['_saved_filter_mode_other'] = st.session_state.get('active_filter_mode')
             if '_saved_date_picker_an' in st.session_state:
-                st.session_state['global_date_picker'] = st.session_state['_saved_date_picker_an']
-                st.session_state['active_filter_mode'] = st.session_state.get('_saved_filter_mode_an', '30d')
+                from utils.date_filter_store import set_global_range as _sgr_an
+                _r_an = st.session_state.get('_saved_date_picker_an')
+                _m_an = st.session_state.get('_saved_filter_mode_an', st.session_state.get('active_filter_mode'))
+                if (isinstance(_r_an, (tuple, list)) and len(_r_an) >= 2
+                        and _r_an[0] and _r_an[1] and _m_an):
+                    _sgr_an(st.session_state, _r_an[0], _r_an[1], _m_an)
+                else:
+                    st.session_state['global_date_picker'] = _r_an
+                    st.session_state['active_filter_mode'] = st.session_state.get('_saved_filter_mode_an', '30d')
             else:
                 st.session_state.pop('global_date_picker', None)
                 st.session_state['active_filter_mode'] = '30d'

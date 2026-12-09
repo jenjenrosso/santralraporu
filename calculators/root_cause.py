@@ -154,7 +154,7 @@ def get_reference_power(
             p_col = df_curve.columns[1]
             p_vals = df_curve[p_col].values
             rated_p = float(np.nanmax(p_vals))
-            p_interp = np.interp(ws, df_curve[w_col].values, p_vals, left=0.0, right=rated_p)
+            p_interp = np.interp(ws, df_curve[w_col].values, p_vals, left=0.0, right=0.0)
             return p_interp, pc_id, rated_p
 
     return np.zeros_like(ws, dtype=float), None, 0.0

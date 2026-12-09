@@ -24,6 +24,24 @@ _SCADA_NULL_SENTINELS = frozenset({
 })
 
 
+def is_wh_power_series(s, threshold: float = 25000.0) -> bool:
+    """Aktif güç kolonu 10-dk Wh biriminde mi? (SSOT Wh→kW sezgiseli)
+
+    Kural: pozitif değerlerin MEDYANI > eşik ise Wh kabul edilir.
+    Ortalama yerine medyan kullanılır; tek bir patlak telemetri hücresi
+    (örn. 1e9) tüm kolonun yanlışlıkla Wh sanılıp 6x küçültülmesini engeller.
+    Eşik 25.000: 5-10 MW kW türbinlerini korur, 10-dk Wh (genelde >80.000) verisini yakalar.
+    """
+    try:
+        vals = pd.to_numeric(s, errors="coerce").dropna()
+        vals = vals[vals > 0]
+        if vals.empty:
+            return False
+        return float(vals.median()) > float(threshold)
+    except Exception:
+        return False
+
+
 def _coerce_scada_wide_column(series: pd.Series) -> tuple[pd.Series, bool]:
     """
     Wide SCADA kolonunu güvenli şekilde sayısal tipe çevirir.
@@ -122,7 +140,7 @@ def process_scada_data(df, version=2):
             # Eşik 25.000: 5-10 MW kW türbinlerini korur, 10-dk Wh (genellikle >80.000) verisini yakalar.
             if 'active power' in cl and not any(ex in cl for ex in ('limit', 'setpoint', 'reactive')):
                 s_val = pd.to_numeric(df_long[col], errors='coerce')
-                if not s_val.dropna().empty and float(s_val.dropna().mean()) > 25000.0:
+                if is_wh_power_series(s_val):
                     df_long[col] = (s_val / 1000.0) * 6.0
         return optimize_dtypes(df_long)
 
@@ -245,7 +263,7 @@ def process_scada_data(df, version=2):
         cl = str(col).lower()
         if 'active power' in cl and not any(ex in cl for ex in ('limit', 'setpoint', 'reactive')):
             col_series = pd.to_numeric(df_final[col], errors='coerce')
-            if not col_series.dropna().empty and float(col_series.dropna().mean()) > 25000.0:
+            if is_wh_power_series(col_series):
                 df_final[col] = (col_series / 1000.0) * 6.0
             else:
                 df_final[col] = col_series

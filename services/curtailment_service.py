@@ -312,22 +312,10 @@ def estimate_smart_curtailment(
     """
     duration_hours = max(0.1, (end_dt - start_dt).total_seconds() / 3600.0)
     
-    # Santral kurulu gücünü bul (HES ve RES kesin değerler)
-    KNOWN_CAPACITIES = {
-        'aksu': 11.62,
-        'yedigol': 27.27,
-        'yahes': 27.27,
-        'saros': 148.5,
-        'kiyikoy': 100.0,
-        'balabanli': 96.8,
-        'bandirma': 91.05,
-        'pelit': 82.6,
-        'kartaldagi': 65.55,
-        'harmanlik': 55.2,
-        'mut': 55.2,
-        'koru': 55.05,
-        'fuat': 33.9,
-    }
+    # Santral kurulu gücü SSOT'tan (services.kpi_engine.KNOWN_CAPACITIES_MW) beslenir;
+    # yerel kopya tutulmaz (HES ve RES kesin değerler).
+    from services.kpi_engine import KNOWN_CAPACITIES_MW as _SSOT_CAPACITIES_MW
+    KNOWN_CAPACITIES = dict(_SSOT_CAPACITIES_MW)
     s_clean = santral_adi.lower().replace("ı", "i").replace("ğ", "g").replace("ü", "u").replace("ş", "s").replace("ö", "o").replace("ç", "c").strip()
     cap_mw = None
     for k, v in KNOWN_CAPACITIES.items():

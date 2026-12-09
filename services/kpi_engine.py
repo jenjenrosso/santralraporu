@@ -44,6 +44,7 @@ KNOWN_CAPACITIES_MW: Dict[str, float] = {
     "saros": 148.5,
     "aksu": 11.62,
     "yedigol": 27.27,
+    "yahes": 27.27,  # HES (plant_registry dışı); curtailment/reconciler yedekleriyle aynı değer
 }
 
 

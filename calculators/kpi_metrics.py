@@ -3,7 +3,7 @@ import pandas as pd
 from calculators.atmospheric import normalize_wind_speed_iec
 from domain.operational_limits import resolve_reference_density
 from loaders.metadata_loader import resolve_turbine_meta
-from loaders.column_resolver import resolve_run_counter_col
+from loaders.column_resolver import resolve_run_counter_col, is_run_counter_reliable
 
 def format_duration_hms(hours_float):
     """
@@ -60,9 +60,11 @@ def _calculate_plant_deviations_and_champions_impl(
         for t_c in turbines:
             df_tc = _df_scada_filtered[_df_scada_filtered['Turbine'] == t_c]
             df_tc_run = df_tc[(df_tc[wind_col] >= 3.0) & (df_tc[wind_col] <= 25.0) & (df_tc[power_col] > 0.0)]
-            # Birleşik şart: tam-çalışır dilim (saniye sayacında ≥ 599 sn, saat kolonunda ≥ 0.165 sa). Kolon yoksa filtresiz devam.
+            # Birleşik şart: tam-çalışır dilim (saniye sayacında ≥ 599 sn, saat kolonunda ≥ 0.165 sa).
+            # Kolon yoksa VEYA sayaç güvenilmezse (Gamesa all-zero / GE seyrek) filtresiz devam edilir;
+            # güvenilirlik kapısı SSOT: loaders.column_resolver.is_run_counter_reliable.
             _run_col = resolve_run_counter_col(df_tc_run.columns)
-            if _run_col is not None:
+            if _run_col is not None and is_run_counter_reliable(df_tc_run[_run_col]):
                 _rv = pd.to_numeric(df_tc_run[_run_col], errors='coerce').fillna(0.0)
                 _is_hours_col = ('run_hours' in str(_run_col).lower()) or (float(_rv.max()) <= 24.5 if len(_rv) else False)
                 _min_run = 0.165 if _is_hours_col else 599.0

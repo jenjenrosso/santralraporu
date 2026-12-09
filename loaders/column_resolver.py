@@ -46,6 +46,34 @@ def resolve_run_counter_col(columns) -> Optional[str]:
     return None
 
 
+def is_run_counter_reliable(
+    series,
+    min_coverage: float = 0.80,
+    min_positive_ratio: float = 0.50,
+) -> bool:
+    """Run sayacı sütunu güvenilir mi? (SSOT güvenilirlik kapısı)
+
+    Sayaç en az `min_coverage` oranında dolu VE satırların en az
+    `min_positive_ratio` kadarında >0 ise güvenilirdir. Aksi halde
+    (Gamesa all-zero, GE seyrek sayaç) sayaç yokmuş gibi davranılır;
+    `run >= 599` zorunlu tutulursa bütün güç eğrisi sessizce kaybolur.
+    """
+    try:
+        import pandas as _pd
+
+        s = _pd.to_numeric(series, errors="coerce")
+    except Exception:
+        return False
+    try:
+        if s.empty:
+            return False
+        coverage = float(s.notna().mean())
+        positive = float((s.fillna(0.0) > 0.0).mean())
+    except Exception:
+        return False
+    return coverage >= min_coverage and positive >= min_positive_ratio
+
+
 def resolve_wind_speed_col(columns) -> Optional[str]:
     """DataFrame kolonlarından **gerçek** rüzgar hızı kolonunu deterministik seçer.
 

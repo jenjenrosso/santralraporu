@@ -116,14 +116,18 @@ def calculate_air_density(pressure_hpa: float, temp_c: float) -> float:
     return float((pressure_hpa * 100.0) / (287.058 * t_kelvin))
 
 
-def calculate_normalized_speed(wind_speed: float, air_density: float) -> float:
+def calculate_normalized_speed(wind_speed: float, air_density: float, rho_ref: float = 1.225) -> float:
     """
     IEC 61400-12-1 10m/hub standardına göre normalize edilmiş rüzgar hızı:
-    v_norm = v * (rho / 1.225)^(1/3)
+    v_norm = v * (rho / rho_ref)^(1/3)
+
+    rho_ref varsayılanı 1.225 kg/m³ (deniz seviyesi standardı, geriye uyumlu).
+    V112 gibi düşük referans yoğunluklu sahalar için metadata'dan gelen
+    gerçek değer geçirilir (örn. Bandırma V112 -> 1.150; bkz. domain.operational_limits.resolve_reference_density).
     """
-    if air_density <= 0:
+    if air_density <= 0 or rho_ref <= 0:
         return float(wind_speed)
-    return float(wind_speed * ((air_density / 1.225) ** (1.0 / 3.0)))
+    return float(wind_speed * ((air_density / rho_ref) ** (1.0 / 3.0)))
 
 
 def calculate_icing_risk(temp_c: float, rh_pct: float, dew_point_c: float) -> Tuple[float, bool]:

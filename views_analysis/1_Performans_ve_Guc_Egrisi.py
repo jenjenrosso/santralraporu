@@ -37,7 +37,10 @@ for col in df_scada_raw.columns:
 
 if not time_col:
     time_col = df_scada_raw.columns[0]
-    df_scada_raw[time_col] = pd.to_datetime(df_scada_raw[time_col], errors='coerce')
+    # P3-Y7 (P2 notu): oturumdaki paylaşılan çerçeveye yerinde yazım yok — kopya üzerinde dönüştür.
+    if not pd.api.types.is_datetime64_any_dtype(df_scada_raw[time_col]):
+        df_scada_raw = df_scada_raw.copy()
+        df_scada_raw[time_col] = pd.to_datetime(df_scada_raw[time_col], errors='coerce')
 
 from services.plant_data_service import session_plant_desc as _session_plant_desc
 _desc = _session_plant_desc()

@@ -18,7 +18,7 @@ from dataclasses import dataclass, field
 from typing import Dict, List, Optional, Set, Tuple
 import pandas as pd
 
-from loaders.column_resolver import resolve_run_counter_col
+from loaders.column_resolver import resolve_run_counter_col, is_run_counter_reliable
 
 from data_processor import (
     calculate_plant_deviations_and_champions,
@@ -115,11 +115,9 @@ def filter_full_operation_slices(
     full_mask = (run_num >= min_run_seconds).fillna(False)
 
     def _is_reliable(s: pd.Series) -> bool:
-        if s.empty:
-            return False
-        coverage = float(s.notna().mean())
-        positive = float((s.fillna(0.0) > 0.0).mean())
-        return coverage >= min_coverage and positive >= min_positive_ratio
+        return is_run_counter_reliable(
+            s, min_coverage=min_coverage, min_positive_ratio=min_positive_ratio
+        )
 
     if "Turbine" not in df.columns:
         return df[full_mask].copy() if _is_reliable(run_num) else df

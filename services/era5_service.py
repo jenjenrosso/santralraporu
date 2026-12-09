@@ -41,6 +41,29 @@ PLANT_PROVINCE_MAPPING = {
     "10 - Pelit WPP": {"il": "Sivas", "ilce": "Gürün", "mw": 82.6, "ges_mw": 12.5, "tip": "RES + Hibrit GES"},
 }
 
+# Kurulu güç (mw) SSOT'tan beslenir (services.kpi_engine.KNOWN_CAPACITIES_MW);
+# il/ilçe/ges/tip zenginleştirmesi bu dosyada kalır. Değerler parity testiyle kilitlidir.
+try:
+    from services.kpi_engine import KNOWN_CAPACITIES_MW as _SSOT_MW
+    _ERA5_KEY_TO_SLUG = {
+        "1 - Balabanli WPP": "balabanli",
+        "2 - Bandirma WPP": "bandirma",
+        "3 - Fuat WPP": "fuat",
+        "4 - Harmanlik WPP": "harmanlik",
+        "5 - Kartaldagi WPP": "kartaldagi",
+        "6 - Kiyikoy WPP": "kiyikoy",
+        "7 - Koru WPP": "koru",
+        "8 - Mut WPP": "mut",
+        "9 - Saros WPP": "saros",
+        "10 - Pelit WPP": "pelit",
+    }
+    for _pname, _slug in _ERA5_KEY_TO_SLUG.items():
+        if _pname in PLANT_PROVINCE_MAPPING and _slug in _SSOT_MW:
+            PLANT_PROVINCE_MAPPING[_pname]["mw"] = float(_SSOT_MW[_slug])
+    del _pname, _slug
+except Exception:
+    pass
+
 # 81 İl Standart İsim Listesi
 ALL_PROVINCES = [
     "Adana", "Adıyaman", "Afyon", "Ağrı", "Aksaray", "Amasya", "Ankara", "Antalya", "Ardahan", "Artvin",

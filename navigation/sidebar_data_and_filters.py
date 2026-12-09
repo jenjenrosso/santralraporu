@@ -454,7 +454,12 @@ def render_date_and_engineering_filters(key_suffix: str):
 
     _is_custom = not (_is_24h or _is_7d or _is_30d or _is_all)
     if _is_custom:
-        st.session_state['active_filter_mode'] = 'custom'
+        # P3-Y7: mod yazımı da merkezi tek-yazıcıdan (ayna anahtarlar senkron kalır).
+        if isinstance(_curr_r, (tuple, list)) and len(_curr_r) >= 2 and _curr_r[0] and _curr_r[1]:
+            from utils.date_filter_store import set_global_range as _sgr_custom
+            _sgr_custom(st.session_state, _curr_r[0], _curr_r[1], 'custom')
+        else:
+            st.session_state['active_filter_mode'] = 'custom'
 
     def _apply_preset_date(range_tuple, mode_name):
         from utils.date_filter_store import set_global_range
@@ -524,9 +529,15 @@ def render_date_and_engineering_filters(key_suffix: str):
     _curr_plant = st.session_state.get('selected_plant', '')
     if st.session_state.get('_last_date_picker_plant') != _curr_plant:
         st.session_state['_last_date_picker_plant'] = _curr_plant
-        _picker_key = f"global_date_picker_widget_{key_suffix}"
-        st.session_state[_picker_key] = _curr_r
-        st.session_state['global_date_picker'] = _curr_r
+        # P3-Y7: santral geçişi senkronu merkezi tek-yazıcıdan (aynalar + widget anahtarları).
+        _plant_sw_mode = st.session_state.get('active_filter_mode') or 'custom'
+        if isinstance(_curr_r, (tuple, list)) and len(_curr_r) >= 2 and _curr_r[0] and _curr_r[1]:
+            from utils.date_filter_store import set_global_range as _sgr_plant
+            _sgr_plant(st.session_state, _curr_r[0], _curr_r[1], _plant_sw_mode)
+        else:
+            _picker_key = f"global_date_picker_widget_{key_suffix}"
+            st.session_state[_picker_key] = _curr_r
+            st.session_state['global_date_picker'] = _curr_r
 
     _min_picker_limit = min(_min_d, _range_24h[0])
     _max_picker_limit = max(_max_d, _today)

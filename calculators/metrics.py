@@ -16,28 +16,42 @@ def _to_numpy_1d(arr: Union[np.ndarray, pd.Series, list]) -> np.ndarray:
     return np.asarray(arr, dtype=np.float64).ravel()
 
 
+def _finite_pair_mask(yt: np.ndarray, yp: np.ndarray) -> np.ndarray:
+    """NaN/Inf çiftlerini dışlayan maske (P3-K6: tek NaN tüm metriği zehirlemesin)."""
+    try:
+        return np.isfinite(yt) & np.isfinite(yp)
+    except Exception:
+        return np.zeros_like(yt, dtype=bool)
+
+
 def mae(y_true: Union[np.ndarray, pd.Series], y_pred: Union[np.ndarray, pd.Series]) -> float:
-    """Mean Absolute Error."""
+    """Mean Absolute Error (NaN çiftleri dışlanır; geçerli nokta yoksa 0.0)."""
     yt = _to_numpy_1d(y_true)
     yp = _to_numpy_1d(y_pred)
+    _m = _finite_pair_mask(yt, yp)
+    yt, yp = yt[_m], yp[_m]
     if len(yt) == 0:
         return 0.0
     return float(np.mean(np.abs(yt - yp)))
 
 
 def rmse(y_true: Union[np.ndarray, pd.Series], y_pred: Union[np.ndarray, pd.Series]) -> float:
-    """Root Mean Squared Error."""
+    """Root Mean Squared Error (NaN çiftleri dışlanır; geçerli nokta yoksa 0.0)."""
     yt = _to_numpy_1d(y_true)
     yp = _to_numpy_1d(y_pred)
+    _m = _finite_pair_mask(yt, yp)
+    yt, yp = yt[_m], yp[_m]
     if len(yt) == 0:
         return 0.0
     return float(np.sqrt(np.mean((yt - yp) ** 2)))
 
 
 def wape(y_true: Union[np.ndarray, pd.Series], y_pred: Union[np.ndarray, pd.Series]) -> float:
-    """Weighted Absolute Percentage Error (WAPE) [%]."""
+    """Weighted Absolute Percentage Error (WAPE) [%] (NaN çiftleri dışlanır)."""
     yt = _to_numpy_1d(y_true)
     yp = _to_numpy_1d(y_pred)
+    _m = _finite_pair_mask(yt, yp)
+    yt, yp = yt[_m], yp[_m]
     total_true = np.sum(np.abs(yt))
     if total_true == 0.0:
         return 0.0
@@ -49,9 +63,11 @@ def mape(
     y_pred: Union[np.ndarray, pd.Series],
     epsilon: float = 1e-5
 ) -> float:
-    """Mean Absolute Percentage Error (MAPE) [%] with epsilon protection."""
+    """Mean Absolute Percentage Error (MAPE) [%] with epsilon protection (NaN çiftleri dışlanır)."""
     yt = _to_numpy_1d(y_true)
     yp = _to_numpy_1d(y_pred)
+    _m = _finite_pair_mask(yt, yp)
+    yt, yp = yt[_m], yp[_m]
     if len(yt) == 0:
         return 0.0
     denom = np.maximum(np.abs(yt), epsilon)
