@@ -85,5 +85,6 @@ def test_filo_ve_ariza_varsayilanlari():
     assert "capacity_mw_override=cap_mw" not in Path(
         "views/9_Filo_Ozeti.py").read_text(encoding="utf-8")
     ariza = Path("views/3_Ariza_ve_Durus_Analizi.py").read_text(encoding="utf-8")
-    assert 'downtime_include_external_grid_v2", False' in ariza
+    # Kullanıcı talebi: YAT/RCS duruşları varsayılan olarak dahil
+    assert 'downtime_include_external_grid_v2", True' in ariza
     assert "ssot_avail_map" in ariza

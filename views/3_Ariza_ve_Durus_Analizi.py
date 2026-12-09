@@ -513,8 +513,8 @@ Bu sayfadaki arıza analizi, Pareto grafikleri ve güvenilirlik metrikleri aşa�
 * **MTBF:** $\frac{\sum T_{\text{çalışma}}}{N_{\text{arıza}}} \quad [\text{Saat / Arıza}]$
 * **MTTR:** $\frac{\sum T_{\text{duruş}}}{N_{\text{arıza}}} \quad [\text{Saat / Arıza}]$
 * **Üstteki KPI kartları (Yönetici Özeti ile Birebir Tutarlılık):**
-  * Varsayılan görünümde **YAT / Şebeke (`Utility / RCS / TEİAŞ`)** duruşları hariç tutulur (bunlar Yönetici Özeti'ndeki *YAT / Curtailment Kaybı* kartında izlenir).
-  * **Toplam Duruş Süresi** günlük özetin `Down_Hours` toplamıdır; **Arıza Kaybı** günlük özetin `Down_Loss_MWh` (`Majör Hasar + Türbin Arızası`) toplamıdır.
+  * Varsayılan görünümde *YAT / RCS (Talimat) Duruşlarını Dahil Et* anahtarı **açıktır**: **Toplam Duruş Süresi** günlük özetin `Down_Hours + External_Grid_Hours`, **Arıza Kaybı** ise `Down_Loss_MWh + Curtail_Down_Loss_MWh` toplamıdır (YAT/RCS talimat duruşları pasta grafikte `Utility`'den ayrı dilim olarak gösterilir).
+  * Anahtar **kapatıldığında** YAT / RCS talimat duruşları hariç tutulur ve kartlar Yönetici Özeti'ndeki *Arıza Kaybı* (`Down_Hours`, `Down_Loss_MWh (Majör Hasar + Türbin Arızası)`) ile birebir eşitlenir (bunlar Yönetici Özeti'ndeki *YAT / Curtailment Kaybı* kartında izlenir).
   * *YAT / Şebeke Duruşlarını Dahil Et* anahtarı açıldığında harici şebeke olayları (`External_Grid_Hours` ve `Curtail_Down_Loss_MWh`) toplamlara ve kırılım grafiklerine eklenir.
   * Alt grafiklerdeki kategori/türbin bazlı MWh dağılımı olay penceresi (`Calculated Lost kWh`) kırılımını gösterir (SCADA dilim içi kısmi üretim ve çakışan olay farkları nedeniyle ham olay toplamı dilim bazlı net toplamdan bir miktar farklı olabilir).
 """)
@@ -564,12 +564,12 @@ def main():
     with _tcol2:
         include_external_grid = st.toggle(
             "⚡ YAT / RCS (Talimat) Duruşlarını Dahil Et",
-            value=st.session_state.get("downtime_include_external_grid_v2", False),
+            value=st.session_state.get("downtime_include_external_grid_v2", True),
             key="downtime_include_external_grid_v2",
             help=(
-                "Kapalıyken YAT / RCS talimat duruşları hariç tutulur (Metodoloji notuyla uyumlu varsayılan); "
-                "YAT dışı şebeke/diğer Utility duruşları ise dahildir. "
-                "Açıldığında YAT / RCS talimat duruşları dahildir ve pasta grafiğinde Utility'den ayrı gösterilir."
+                "Varsayılan olarak açık: YAT / RCS talimat duruşları dahildir ve pasta grafiğinde "
+                "Utility'den ayrı dilim olarak gösterilir. Kapatıldığında YAT / RCS talimat duruşları "
+                "hariç tutulur; YAT dışı şebeke/diğer Utility duruşları ise dahildir."
             ),
         )
     om_notice_slot = _tcol3.empty()
@@ -768,8 +768,8 @@ def main():
         )
 
     # Yönetici Özeti ile birebir aynı SSOT motoru (`compute_plant_kpis`):
-    # - Varsayılan (YAT/RCS hariç): Down_Hours ve Down_Loss_MWh (Majör Hasar + Rutin Arıza Duruş Kaybı).
-    # - YAT/RCS dahil: Down_Hours + External_Grid_Hours ve Down_Loss_MWh + Curtail_Down_Loss_MWh.
+    # - Varsayılan (YAT/RCS dahil, anahtar açık): Down_Hours + External_Grid_Hours ve Down_Loss_MWh + Curtail_Down_Loss_MWh.
+    # - Anahtar kapatıldığında (YAT/RCS hariç): Down_Hours ve Down_Loss_MWh (Majör Hasar + Rutin Arıza Duruş Kaybı).
     meta_all = st.session_state.get('turbine_metadata', {})
     plant_meta = meta_all.get(active_plant, {})
     daily_toplam_durus, daily_kayip_mwh = None, None
