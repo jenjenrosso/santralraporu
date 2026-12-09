@@ -164,7 +164,20 @@ def render_sidebar_turbine() -> str:
         render_sidebar_header()
         _render_module_switch_and_banner("switch_mod_btn")
 
-        _NO_SCADA_PAGES = {'⏱️ Gerçek Zamanlı İzleme', 'Veri Yükleme', 'Admin Paneli', '🎯 Aksiyon Takibi', '🛡️ Değişiklik & Denetim Logları'}
+        # Bu sayfalar yalnızca daily_summary.parquet veya kendi hafif servisleriyle çalışır;
+        # sidebar'da 150 MB'lık ham scada.parquet'i boşu boşuna RAM'e yüklememelidir.
+        _NO_SCADA_PAGES = {
+            '',
+            '📊 Filo Özeti',
+            '📈 Performans & Üretim Özeti',
+            '⚡ YAT Talimat Kayıpları',
+            '🩺 Veri Tamlığı & Sistem Sağlığı',
+            '⏱️ Gerçek Zamanlı İzleme',
+            'Veri Yükleme',
+            'Admin Paneli',
+            '🎯 Aksiyon Takibi',
+            '🛡️ Değişiklik & Denetim Logları',
+        }
         _EVENT_ONLY_PAGES = {'Arıza ve Duruş Analizi', 'Otomatik Raporlama'}
         _cur_page = st.session_state.get('sidebar_menu_radio', '')
         _need_scada = (_cur_page not in _NO_SCADA_PAGES) and (_cur_page not in _EVENT_ONLY_PAGES)
