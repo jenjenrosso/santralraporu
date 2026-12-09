@@ -24,12 +24,13 @@ logger = logging.getLogger(__name__)
 def _compute_event_coverage_masks(ts_vals, turb_vals, df_event):
     """
     Her 10 dakikalık SCADA dilimi [ts, ts+10dk) için Event Log ile >=60 sn kesişim
-    maskelerini (event_covered, event_is_grid) vektörel olarak hesaplar.
+    maskelerini (event_covered, event_is_grid) vektörel ve O((N+E) log N) bellek-dostu
+    biçimde hesaplar (2B matris tahsisi yok).
     """
     n = len(ts_vals)
     event_covered = np.zeros(n, dtype=bool)
     event_is_grid = np.zeros(n, dtype=bool)
-    if df_event is None or getattr(df_event, "empty", True) or "Turbine" not in df_event.columns:
+    if n == 0 or df_event is None or getattr(df_event, "empty", True) or "Turbine" not in df_event.columns:
         return event_covered, event_is_grid
 
     ev_copy = df_event.copy()
@@ -41,32 +42,50 @@ def _compute_event_coverage_masks(ts_vals, turb_vals, df_event):
     if ev_copy.empty:
         return event_covered, event_is_grid
 
-    block_ends = ts_vals + np.timedelta64(10, 'm')
-    for turb, grp in ev_copy.groupby('Turbine'):
-        mask = (turb_vals == turb)
-        if not mask.any():
+    # Milisaniye int64 dönüşümü: [t, t+600_000) ile [es, ee) kesişimi >= 60_000 ms
+    # (ee - es >= 60_000 iken) tam olarak es - 540_000 <= t <= ee - 60_000 koşuluna denktir.
+    ts_dt = pd.to_datetime(ts_vals, errors='coerce')
+    valid_ts = ~pd.isna(ts_dt)
+    if not np.any(valid_ts):
+        return event_covered, event_is_grid
+    ts_ms = ts_dt.values.astype('datetime64[ms]').astype('int64')
+
+    from domain.enums import is_yat_dispatch_event_mask
+    for turb, grp in ev_copy.groupby('Turbine', sort=False):
+        idx = np.flatnonzero((turb_vals == turb) & valid_ts)
+        if len(idx) == 0:
             continue
-        t_ts = ts_vals[mask]
-        t_ends = block_ends[mask]
-        ev_s_arr = grp[tf_col].values
-        ev_e_arr = grp[tt_col].values
-        from domain.enums import is_yat_dispatch_event_mask
-        is_grid_arr = is_yat_dispatch_event_mask(grp)
+        t_s = ts_ms[idx]
+        if len(t_s) > 1 and np.any(t_s[1:] < t_s[:-1]):
+            order = np.argsort(t_s, kind='mergesort')
+            t_s_ord = t_s[order]
+        else:
+            order = None
+            t_s_ord = t_s
 
-        cov = np.zeros(len(t_ts), dtype=bool)
-        grid_cov = np.zeros(len(t_ts), dtype=bool)
-        for _s in range(0, len(grp), 256):
-            _sl = slice(_s, min(_s + 256, len(grp)))
-            ov_s = np.maximum(t_ts[:, None], ev_s_arr[None, _sl])
-            ov_e = np.minimum(t_ends[:, None], ev_e_arr[None, _sl])
-            ov_sec = (ov_e - ov_s).astype('timedelta64[s]').astype(float)
-            hits = ov_sec >= 60.0
-            cov |= hits.any(axis=1)
-            grid_cov |= (hits & is_grid_arr[None, _sl]).any(axis=1)
-            del ov_s, ov_e, ov_sec, hits
+        ev_s_ms = grp[tf_col].values.astype('datetime64[ms]').astype('int64')
+        ev_e_ms = grp[tt_col].values.astype('datetime64[ms]').astype('int64')
+        is_grid_arr = np.asarray(is_yat_dispatch_event_mask(grp), dtype=bool)
 
-        event_covered[mask] = cov
-        event_is_grid[mask] = grid_cov
+        cov = np.zeros(len(t_s_ord), dtype=bool)
+        grid_cov = np.zeros(len(t_s_ord), dtype=bool)
+        for es, ee, is_g in zip(ev_s_ms, ev_e_ms, is_grid_arr):
+            if ee - es < 60_000:
+                continue
+            i0 = int(np.searchsorted(t_s_ord, es - 540_000, side='left'))
+            i1 = int(np.searchsorted(t_s_ord, ee - 60_000, side='right'))
+            if i1 > i0:
+                cov[i0:i1] = True
+                if is_g:
+                    grid_cov[i0:i1] = True
+
+        if order is not None:
+            target_idx = idx[order]
+            event_covered[target_idx] = cov
+            event_is_grid[target_idx] = grid_cov
+        else:
+            event_covered[idx] = cov
+            event_is_grid[idx] = grid_cov
 
     return event_covered, event_is_grid
 
@@ -461,7 +480,8 @@ def build_daily_summary(
             return v if v > 0 else np.inf
         except (TypeError, ValueError):
             return np.inf
-    rated_arr = np.array([_rated_for(t) for t in df_s['Turbine'].values], dtype=float)
+    _rated_map = {t: _rated_for(t) for t in pd.unique(df_s['Turbine'].values)}
+    rated_arr = df_s['Turbine'].map(_rated_map).to_numpy(dtype=float)
     # Fiziksel spike koruması: sensör sıçraması 1.15×anma gücünü aşamaz.
     # Aynı tavan hem Overperf hem Prod_Clip için kullanılır (enerji dengesi kapanır).
     _cap_arr = np.where(np.isfinite(rated_arr), rated_arr * 1.15, np.inf)
@@ -706,45 +726,69 @@ def build_daily_summary(
     
     df_s['OEM_Poss_kW'] = 0.0
 
-    def _mwh_nansum(col_arr):
-        arr = np.asarray(pd.to_numeric(col_arr, errors='coerce'), dtype=float)
-        return (float(np.nansum(arr)) * (10.0 / 60.0)) / 1000.0
-
     # Güç ve rüzgar sütunlarını groupby öncesi güvenli sayısal tipe çevir (string*float TypeError koruması)
     if p_col and p_col in df_s.columns:
         df_s[p_col] = pd.to_numeric(df_s[p_col], errors='coerce').astype('float64')
+        df_s['_Scada_Zero_Flag'] = ((~df_s[p_col].isna()) & (df_s[p_col] <= 0.0)).astype(np.int64)
     else:
         p_col = '_Zero_Power_Fallback'
         df_s[p_col] = 0.0
+        df_s['_Scada_Zero_Flag'] = np.int64(1)
     if w_col and w_col in df_s.columns:
         df_s[w_col] = pd.to_numeric(df_s[w_col], errors='coerce').astype('float64')
 
+    _KW_TO_MWH_10MIN = (10.0 / 60.0) / 1000.0
+    _mwh_sum_targets = [
+        ('Prod_MWh', p_col),
+        ('Prod_Clip_MWh', '_P_CapClip_kW'),
+        ('Internal_Cons_MWh', 'Internal_Cons_kW'),
+        ('Theo_MWh', 'Theo_kW'),
+        ('Theo_MWh_IEC', 'Theo_kW_IEC'),
+        ('Underperf_MWh', 'Pure_Underperf_kW'),
+        ('Underperf_MWh_IEC', 'Pure_Underperf_kW_IEC'),
+        ('Curtail_Derate_Loss_MWh', 'Curtail_Derate_Loss_kW'),
+        ('Curtail_Derate_Loss_MWh_IEC', 'Curtail_Derate_Loss_kW_IEC'),
+        ('Event_Curtail_Loss_MWh', 'Event_Curtail_Loss_kW'),
+        ('Event_Curtail_Loss_MWh_IEC', 'Event_Curtail_Loss_kW_IEC'),
+        ('Derate_Loss_MWh', 'Derate_Loss_kW'),
+        ('Derate_Loss_MWh_IEC', 'Derate_Loss_kW_IEC'),
+        ('Micro_Down_Loss_MWh', 'Micro_Down_Loss_kW'),
+        ('Micro_Down_Loss_MWh_IEC', 'Micro_Down_Loss_kW_IEC'),
+        ('Event_Down_Loss_MWh', 'Event_Down_Loss_kW'),
+        ('Event_Down_Loss_MWh_IEC', 'Event_Down_Loss_kW_IEC'),
+        ('Overperf_MWh', 'Overperf_kW'),
+        ('Overperf_MWh_IEC', 'Overperf_kW_IEC'),
+        ('Underperf_Exp_MWh', 'Theo_Run_kW'),
+        ('Underperf_Exp_MWh_IEC', 'Theo_Run_kW_IEC'),
+        ('OEM_Poss_MWh', 'OEM_Poss_kW'),
+    ]
+
     agg_dict = {
-        'Prod_MWh': (p_col, lambda x: _mwh_nansum(x.values)),
-        'Prod_Clip_MWh': ('_P_CapClip_kW', lambda x: _mwh_nansum(x.values)),
-        'Internal_Cons_MWh': (p_col, lambda x: _mwh_nansum(np.maximum(0.0, -x.values))),
+        'Prod_MWh': (p_col, 'sum'),
+        'Prod_Clip_MWh': ('_P_CapClip_kW', 'sum'),
+        'Internal_Cons_MWh': ('Internal_Cons_kW', 'sum'),
         'Scada_Count': (p_col, 'count'),
-        'Scada_Zero_Count': (p_col, lambda x: int(((~np.isnan(x.values)) & (x.values <= 0)).sum())),
+        'Scada_Zero_Count': ('_Scada_Zero_Flag', 'sum'),
         'Missing_Power_Count': ('Missing_Power_Flag', 'sum'),
-        'Theo_MWh': ('Theo_kW', lambda x: _mwh_nansum(x.values)),
-        'Theo_MWh_IEC': ('Theo_kW_IEC', lambda x: _mwh_nansum(x.values)),
-        'Underperf_MWh': ('Pure_Underperf_kW', lambda x: _mwh_nansum(x.values)),
-        'Underperf_MWh_IEC': ('Pure_Underperf_kW_IEC', lambda x: _mwh_nansum(x.values)),
-        'Curtail_Derate_Loss_MWh': ('Curtail_Derate_Loss_kW', lambda x: _mwh_nansum(x.values)),
-        'Curtail_Derate_Loss_MWh_IEC': ('Curtail_Derate_Loss_kW_IEC', lambda x: _mwh_nansum(x.values)),
-        'Event_Curtail_Loss_MWh': ('Event_Curtail_Loss_kW', lambda x: _mwh_nansum(x.values)),
-        'Event_Curtail_Loss_MWh_IEC': ('Event_Curtail_Loss_kW_IEC', lambda x: _mwh_nansum(x.values)),
-        'Derate_Loss_MWh': ('Derate_Loss_kW', lambda x: _mwh_nansum(x.values)),
-        'Derate_Loss_MWh_IEC': ('Derate_Loss_kW_IEC', lambda x: _mwh_nansum(x.values)),
-        'Micro_Down_Loss_MWh': ('Micro_Down_Loss_kW', lambda x: _mwh_nansum(x.values)),
-        'Micro_Down_Loss_MWh_IEC': ('Micro_Down_Loss_kW_IEC', lambda x: _mwh_nansum(x.values)),
-        'Event_Down_Loss_MWh': ('Event_Down_Loss_kW', lambda x: _mwh_nansum(x.values)),
-        'Event_Down_Loss_MWh_IEC': ('Event_Down_Loss_kW_IEC', lambda x: _mwh_nansum(x.values)),
-        'Overperf_MWh': ('Overperf_kW', lambda x: _mwh_nansum(x.values)),
-        'Overperf_MWh_IEC': ('Overperf_kW_IEC', lambda x: _mwh_nansum(x.values)),
-        'Underperf_Exp_MWh': ('Theo_Run_kW', lambda x: _mwh_nansum(x.values)),
-        'Underperf_Exp_MWh_IEC': ('Theo_Run_kW_IEC', lambda x: _mwh_nansum(x.values)),
-        'OEM_Poss_MWh': ('OEM_Poss_kW', lambda x: _mwh_nansum(x.values)),
+        'Theo_MWh': ('Theo_kW', 'sum'),
+        'Theo_MWh_IEC': ('Theo_kW_IEC', 'sum'),
+        'Underperf_MWh': ('Pure_Underperf_kW', 'sum'),
+        'Underperf_MWh_IEC': ('Pure_Underperf_kW_IEC', 'sum'),
+        'Curtail_Derate_Loss_MWh': ('Curtail_Derate_Loss_kW', 'sum'),
+        'Curtail_Derate_Loss_MWh_IEC': ('Curtail_Derate_Loss_kW_IEC', 'sum'),
+        'Event_Curtail_Loss_MWh': ('Event_Curtail_Loss_kW', 'sum'),
+        'Event_Curtail_Loss_MWh_IEC': ('Event_Curtail_Loss_kW_IEC', 'sum'),
+        'Derate_Loss_MWh': ('Derate_Loss_kW', 'sum'),
+        'Derate_Loss_MWh_IEC': ('Derate_Loss_kW_IEC', 'sum'),
+        'Micro_Down_Loss_MWh': ('Micro_Down_Loss_kW', 'sum'),
+        'Micro_Down_Loss_MWh_IEC': ('Micro_Down_Loss_kW_IEC', 'sum'),
+        'Event_Down_Loss_MWh': ('Event_Down_Loss_kW', 'sum'),
+        'Event_Down_Loss_MWh_IEC': ('Event_Down_Loss_kW_IEC', 'sum'),
+        'Overperf_MWh': ('Overperf_kW', 'sum'),
+        'Overperf_MWh_IEC': ('Overperf_kW_IEC', 'sum'),
+        'Underperf_Exp_MWh': ('Theo_Run_kW', 'sum'),
+        'Underperf_Exp_MWh_IEC': ('Theo_Run_kW_IEC', 'sum'),
+        'OEM_Poss_MWh': ('OEM_Poss_kW', 'sum'),
         'Run_Hours': ('Run_Hours', 'sum'),
         'Alarm_Hours': ('Alarm_Hours', 'sum')
     }
@@ -752,6 +796,8 @@ def build_daily_summary(
         agg_dict['Wind_Mean'] = (w_col, 'mean')
 
     daily_full = df_s.groupby(['Date', 'Turbine']).agg(**agg_dict).reset_index()
+    for _mwh_col, _ in _mwh_sum_targets:
+        daily_full[_mwh_col] = daily_full[_mwh_col].astype('float64') * _KW_TO_MWH_10MIN
     if 'Wind_Mean' not in daily_full.columns:
         daily_full['Wind_Mean'] = 0.0
     if run_hours_col and isinstance(turbine_meta, dict) and turbine_meta:
@@ -1073,6 +1119,392 @@ def is_daily_summary_cache_fresh(
     return True
 
 
+def _select_daily_summary_scada_cols(arrow_schema):
+    """Parquet şemasından yalnızca build_daily_summary için gerekli sütunları seçer.
+
+    Tüm 24-40 sensör sütunu yerine yalnızca ~6-10 sütun okunur (~%70+ RAM tasarrufu).
+    Dönüş: (selected_cols, time_col, has_turbine_col)
+    """
+    import pyarrow as pa
+
+    cols = list(arrow_schema.names)
+    if not cols:
+        return [], None, False
+
+    time_col = next(
+        (f.name for f in arrow_schema if pa.types.is_timestamp(f.type) or pa.types.is_date(f.type)),
+        None,
+    )
+    if not time_col:
+        time_col = cols[0]
+
+    _pwr_ex = ['possible', 'reactive', 'reaktif', 'limit', 'derate', 'state', 'time', 'setpoint', 'curtail']
+    p_col = next(
+        (
+            c for c in cols
+            if any(k in c.lower() for k in [
+                'activepower_kw', 'activepower', 'active power', 'aktif güç',
+                'active_power', 'total active power', 'grid production power', 'power avg',
+            ])
+            and not any(ex in c.lower() for ex in _pwr_ex)
+        ),
+        None,
+    )
+    if not p_col:
+        p_col = next(
+            (c for c in cols if any(k in c.lower() for k in ['power', 'güç']) and not any(ex in c.lower() for ex in _pwr_ex)),
+            None,
+        )
+
+    w_col = resolve_wind_speed_col(cols)
+    temp_col = next(
+        (
+            c for c in cols
+            if any(k in c.lower() for k in ['ambienttemp', 'ambient temp', 'dış ortam', 'sicaklik', 'temperature'])
+            and not any(ex in c.lower() for ex in ['phase', 'bearing', 'gear', 'gen'])
+        ),
+        None,
+    )
+    lim_cols = [c for c in _resolve_power_limit_cols(cols) if c]
+    run_hours_col = resolve_run_counter_col(cols)
+    derate_state_col = next(
+        (c for c in cols if any(k in c.lower() for k in ['internalderatestate', 'deratestate', 'derate_state'])),
+        None,
+    )
+    derate_time_col = next(
+        (c for c in cols if any(k in c.lower() for k in ['internalderatetime', 'deratetime', 'derate_time'])),
+        None,
+    )
+    has_turbine = 'Turbine' in cols
+    gap_col = 'Gap_Filled' if 'Gap_Filled' in cols else None
+
+    keep = []
+    for c in [time_col, 'Turbine' if has_turbine else None, p_col, w_col, temp_col, gap_col, run_hours_col, derate_state_col, derate_time_col] + lim_cols:
+        if c and c in cols and c not in keep:
+            keep.append(c)
+    return keep, time_col, has_turbine
+
+
+def _recompute_daily_event_totals(daily_full, df_event):
+    """Parçalı üretim sonrası tamamlanan gün×türbin ızgarasında Down_Hours, External_Grid_Hours
+    ve Fault_Count değerlerini tam event setiyle birebir günceller."""
+    from collections import defaultdict
+
+    if daily_full is None or daily_full.empty:
+        return daily_full
+
+    if df_event is not None and not df_event.empty and 'Turbine' in df_event.columns:
+        ev_tmp = df_event.copy()
+        tf = next((c for c in ev_tmp.columns if 'time from' in c.lower() or 'start' in c.lower()), 'Time from')
+        tt = next((c for c in ev_tmp.columns if 'time to' in c.lower() or c.lower().strip() == 'end' or 'end' in c.lower()), tf)
+        if tf in ev_tmp.columns and tt in ev_tmp.columns:
+            ev_tmp[tf] = pd.to_datetime(ev_tmp[tf], errors='coerce')
+            ev_tmp[tt] = pd.to_datetime(ev_tmp[tt], errors='coerce')
+            ev_valid = ev_tmp.dropna(subset=[tf, tt])
+            ev_valid = ev_valid[ev_valid[tt] > ev_valid[tf]]
+
+            if 'Category' in ev_valid.columns:
+                from domain.enums import is_yat_dispatch_event_mask
+                is_ext_grid = is_yat_dispatch_event_mask(ev_valid)
+                ev_fault = ev_valid[~is_ext_grid]
+                ev_grid = ev_valid[is_ext_grid]
+            else:
+                ev_fault = ev_valid
+                ev_grid = ev_valid.iloc[0:0]
+
+            def _split_day_hours(ev_df):
+                split_map = {}
+                if ev_df is None or ev_df.empty:
+                    return split_map
+                per_key = defaultdict(list)
+                for turb, s, e in zip(ev_df['Turbine'], ev_df[tf], ev_df[tt]):
+                    if pd.isna(turb) or pd.isna(s) or pd.isna(e):
+                        continue
+                    s, e = pd.Timestamp(s), pd.Timestamp(e)
+                    if e <= s:
+                        continue
+                    day = s.normalize()
+                    while day < e:
+                        nxt = day + pd.Timedelta(days=1)
+                        a, b = max(day, s), min(nxt, e)
+                        if b > a:
+                            per_key[(day.date(), turb)].append((a, b))
+                        day = nxt
+                for key, ivs in per_key.items():
+                    ivs.sort()
+                    tot = 0.0
+                    cs, ce = ivs[0]
+                    for a, b in ivs[1:]:
+                        if a <= ce:
+                            ce = max(ce, b)
+                        else:
+                            tot += (ce - cs).total_seconds() / 3600.0
+                            cs, ce = a, b
+                    tot += (ce - cs).total_seconds() / 3600.0
+                    split_map[key] = round(tot, 3)
+                return split_map
+
+            fault_map = _split_day_hours(ev_fault)
+            grid_map = _split_day_hours(ev_grid)
+            daily_full['Down_Hours'] = [
+                round(float(fault_map.get((d, t), 0.0)), 3) for d, t in zip(daily_full['Date'], daily_full['Turbine'])
+            ]
+            daily_full['External_Grid_Hours'] = [
+                round(float(grid_map.get((d, t), 0.0)), 3) for d, t in zip(daily_full['Date'], daily_full['Turbine'])
+            ]
+        else:
+            daily_full['Down_Hours'] = daily_full['Scada_Zero_Count'] * (10.0 / 60.0)
+            daily_full['External_Grid_Hours'] = 0.0
+
+        ev_fc = df_event.copy()
+        tf_col = next((c for c in ev_fc.columns if 'time from' in c.lower() or 'start' in c.lower()), 'Time from')
+        ev_fc[tf_col] = pd.to_datetime(ev_fc[tf_col], errors='coerce')
+        ev_fc = ev_fc.dropna(subset=[tf_col])
+        if 'Category' in ev_fc.columns:
+            from domain.enums import is_yat_dispatch_event_mask
+            ev_fc = ev_fc[~is_yat_dispatch_event_mask(ev_fc)]
+        ev_fc['Date'] = ev_fc[tf_col].dt.date
+        fc_map = ev_fc.groupby(['Date', 'Turbine']).size().to_dict()
+        daily_full['Fault_Count'] = [
+            int(fc_map.get((d, t), 0)) for d, t in zip(daily_full['Date'], daily_full['Turbine'])
+        ]
+    else:
+        daily_full['Down_Hours'] = daily_full['Scada_Zero_Count'] * (10.0 / 60.0)
+        daily_full['External_Grid_Hours'] = 0.0
+        daily_full['Fault_Count'] = 0
+
+    return daily_full
+
+
+def _build_daily_summary_from_parquet_low_mem(
+    plant_name,
+    scada_path,
+    df_event=None,
+    mapping=None,
+    curves=None,
+    turbine_meta=None,
+    use_curtailment=False,
+    chunk_row_threshold=300_000,
+):
+    """Büyük SCADA Parquet dosyalarını düşük RAM ile (sütun projeksiyonu + türbin/yıl parçalaması)
+    günlük özete dönüştürür.
+
+    Tüm santrallerin scada.parquet dosyaları (Turbine, PCTimeStamp) sıralı olduğu için
+    türbin bazlı predicate pushdown her satır grubunu yalnızca bir kez okur ve anlık
+    RAM zirvesini ~2 GB'tan ~60-150 MB'a indirir (tek parça üretimle birebir aynı sonuç).
+    """
+    import gc
+    import pyarrow as pa
+    import pyarrow.parquet as pq
+
+    pf = pq.ParquetFile(scada_path)
+    total_rows = pf.metadata.num_rows if pf.metadata is not None else 0
+    if total_rows == 0:
+        return pd.DataFrame()
+
+    needed_cols, time_col, has_turbine = _select_daily_summary_scada_cols(pf.schema_arrow)
+    if not needed_cols:
+        return pd.DataFrame()
+
+    # Küçük dosyalar: yalnızca sütun projeksiyonu + tek thread yeterli
+    if total_rows <= chunk_row_threshold:
+        df_sc = pd.read_parquet(scada_path, columns=needed_cols, use_threads=False)
+        if use_curtailment and not df_sc.empty:
+            df_sc = filter_curtailment_scada(df_sc, time_col=time_col, plant_name=plant_name)
+        res = build_daily_summary(
+            plant_name,
+            df_sc,
+            df_event=df_event,
+            mapping=mapping,
+            curves=curves,
+            turbine_meta=turbine_meta,
+            time_col=time_col,
+        )
+        del df_sc
+        gc.collect()
+        return res
+
+    # Kısıntı aralıklarını ve güç eğrisi / meta verisini döngü dışında tek seferde hazırla
+    _curt_intervals = load_curtailment_intervals(plant_name) if use_curtailment else None
+    if not mapping or not curves:
+        try:
+            try:
+                from config.data_paths import oku_ortak as _dp_ortak
+                m_all, c_all = load_power_curve_master(str(_dp_ortak('PowerCurveMaster.xlsx')))
+            except Exception:
+                m_all, c_all = load_power_curve_master('data/PowerCurveMaster.xlsx')
+            if not mapping:
+                mapping = m_all.get(plant_name, {})
+            if not curves:
+                curves = c_all
+        except Exception:
+            mapping = mapping or {}
+            curves = curves or {}
+
+    if not turbine_meta:
+        try:
+            turbine_meta = load_turbine_metadata().get(plant_name, {})
+        except Exception:
+            turbine_meta = {}
+    elif isinstance(turbine_meta, dict) and plant_name in turbine_meta:
+        turbine_meta = turbine_meta[plant_name]
+
+    # Türbin listesini minimum RAM ile (<1 MB) satır grubu bazında topla
+    turbines = []
+    if has_turbine:
+        _tset = set()
+        for _rg_i in range(pf.num_row_groups):
+            _col_arr = pf.read_row_group(_rg_i, columns=['Turbine']).column(0)
+            for _val in _col_arr.unique().to_pylist():
+                if _val is not None:
+                    _tset.add(_val)
+            del _col_arr
+        turbines = sorted(_tset, key=lambda x: str(x))
+
+    # Event tablosunu türbine göre ön-indeksle (döngüde tekrar tarama yok)
+    ev_by_turb = {}
+    has_ev_turb = df_event is not None and not df_event.empty and 'Turbine' in df_event.columns
+    if has_ev_turb:
+        for _tk, _tg in df_event.groupby('Turbine', sort=False):
+            ev_by_turb[_tk] = _tg
+
+    parts = []
+    # Yol 1: Çok türbinli büyük dosyalar -> türbin bazlı parçalı üretim
+    if has_turbine and len(turbines) > 1:
+        for _turb in turbines:
+            try:
+                _df_chunk = pd.read_parquet(
+                    scada_path,
+                    columns=needed_cols,
+                    filters=[('Turbine', '==', _turb)],
+                    use_threads=False,
+                )
+            except Exception as _ex_f:
+                logger.debug("Türbin filtresi okunamadı (%s/%s): %s", plant_name, _turb, _ex_f)
+                parts = []
+                break
+
+            if _df_chunk.empty:
+                del _df_chunk
+                continue
+            if use_curtailment and _curt_intervals:
+                _df_chunk = filter_curtailment_scada(
+                    _df_chunk, time_col=time_col, plant_name=plant_name, intervals=_curt_intervals
+                )
+                if _df_chunk.empty:
+                    del _df_chunk
+                    continue
+
+            _ev_sub = ev_by_turb.get(_turb) if has_ev_turb else df_event
+            _part = build_daily_summary(
+                plant_name,
+                _df_chunk,
+                df_event=_ev_sub,
+                mapping=mapping,
+                curves=curves,
+                turbine_meta=turbine_meta,
+                time_col=time_col,
+            )
+            del _df_chunk
+            if _part is not None and not _part.empty:
+                parts.append(_part)
+            gc.collect()
+
+    # Yol 2: Tek türbinli büyük dosya veya türbin filtresi başarısızsa -> yıl bazlı parçalı üretim
+    if not parts:
+        _t_field = pf.schema_arrow.field(time_col) if time_col in pf.schema_arrow.names else None
+        _is_ts = _t_field is not None and (pa.types.is_timestamp(_t_field.type) or pa.types.is_date(_t_field.type))
+        _used_year_chunks = False
+        if _is_ts:
+            _min_ts, _max_ts = None, None
+            _t_idx = pf.schema_arrow.names.index(time_col)
+            for _rg_i in range(pf.num_row_groups):
+                _st = pf.metadata.row_group(_rg_i).column(_t_idx).statistics
+                if _st is not None and _st.has_min_max:
+                    _lo = pd.Timestamp(_st.min)
+                    _hi = pd.Timestamp(_st.max)
+                    _min_ts = _lo if (_min_ts is None or _lo < _min_ts) else _min_ts
+                    _max_ts = _hi if (_max_ts is None or _hi > _max_ts) else _max_ts
+            if _min_ts is not None and _max_ts is not None and _max_ts.year > _min_ts.year:
+                _tz = getattr(_t_field.type, 'tz', None)
+                _used_year_chunks = True
+                for _yr in range(_min_ts.year, _max_ts.year + 1):
+                    _y0 = pd.Timestamp(year=_yr, month=1, day=1, tz=_tz)
+                    _y1 = pd.Timestamp(year=_yr + 1, month=1, day=1, tz=_tz)
+                    try:
+                        _df_chunk = pd.read_parquet(
+                            scada_path,
+                            columns=needed_cols,
+                            filters=[(time_col, '>=', _y0), (time_col, '<', _y1)],
+                            use_threads=False,
+                        )
+                    except Exception:
+                        _used_year_chunks = False
+                        parts = []
+                        break
+                    if _df_chunk.empty:
+                        del _df_chunk
+                        continue
+                    if use_curtailment and _curt_intervals:
+                        _df_chunk = filter_curtailment_scada(
+                            _df_chunk, time_col=time_col, plant_name=plant_name, intervals=_curt_intervals
+                        )
+                        if _df_chunk.empty:
+                            del _df_chunk
+                            continue
+                    _part = build_daily_summary(
+                        plant_name,
+                        _df_chunk,
+                        df_event=df_event,
+                        mapping=mapping,
+                        curves=curves,
+                        turbine_meta=turbine_meta,
+                        time_col=time_col,
+                    )
+                    del _df_chunk
+                    if _part is not None and not _part.empty:
+                        parts.append(_part)
+                    gc.collect()
+
+        if not _used_year_chunks and not parts:
+            df_sc = pd.read_parquet(scada_path, columns=needed_cols, use_threads=False)
+            if use_curtailment and _curt_intervals and not df_sc.empty:
+                df_sc = filter_curtailment_scada(
+                    df_sc, time_col=time_col, plant_name=plant_name, intervals=_curt_intervals
+                )
+            res = build_daily_summary(
+                plant_name,
+                df_sc,
+                df_event=df_event,
+                mapping=mapping,
+                curves=curves,
+                turbine_meta=turbine_meta,
+                time_col=time_col,
+            )
+            del df_sc
+            gc.collect()
+            return res
+
+    if not parts:
+        return pd.DataFrame()
+
+    df_daily = pd.concat(parts, ignore_index=True)
+    del parts
+    gc.collect()
+
+    # Parçalar arası gün×türbin ızgarasını tamamla (örn. tüm ay/çeyrek SCADA'sı olmayan türbinler)
+    _n_dates = df_daily['Date'].nunique(dropna=True)
+    _n_turbs = df_daily['Turbine'].nunique(dropna=True)
+    _needs_grid = len(df_daily) < (_n_dates * _n_turbs)
+    df_daily = _complete_day_turbine_grid(df_daily)
+    if _needs_grid:
+        df_daily = _recompute_daily_event_totals(df_daily, df_event)
+    if 'Has_Run_Counter' in df_daily.columns:
+        df_daily['Has_Run_Counter'] = df_daily['Has_Run_Counter'].fillna(False).astype(bool)
+
+    return df_daily
+
+
 def get_or_load_daily_summary(plant_name, _df_scada=None, _df_event=None, _pc_mapping=None, _pc_curves=None, _turbine_meta=None, use_curtailment=False, range_key=None):
     """
     Günlük özet tablosunu 'data/daily_summary_{plant_name}.parquet' dosyasından yükler.
@@ -1133,22 +1565,28 @@ def get_or_load_daily_summary(plant_name, _df_scada=None, _df_event=None, _pc_ma
 
     if is_valid:
         try:
-            df_daily = pd.read_parquet(cache_path)
+            df_daily = pd.read_parquet(cache_path, use_threads=False)
             if not df_daily.empty:
                 return df_daily
         except Exception as ex_c:
             logger.debug(f"Günlük özet parquet okunamadı, yeniden üretilecek: {ex_c}")
 
+    # Boş sözlük ({}) yerine None normalize et ki session_state boşken metadata/eğri yüklemesi atlanmasın
+    if isinstance(_pc_mapping, dict) and not _pc_mapping:
+        _pc_mapping = None
+    if isinstance(_pc_curves, dict) and not _pc_curves:
+        _pc_curves = None
+    if isinstance(_turbine_meta, dict) and not _turbine_meta:
+        _turbine_meta = None
+
     # Yeniden üret
-    if _df_scada is None or _df_scada.empty:
-        if os.path.exists(scada_path):
-            _df_scada = pd.read_parquet(scada_path)
-        else:
-            return pd.DataFrame()
+    _read_from_disk = (_df_scada is None or _df_scada.empty)
+    if _read_from_disk and not os.path.exists(scada_path):
+        return pd.DataFrame()
 
     if _df_event is None:
         if os.path.exists(event_path):
-            _df_event = pd.read_parquet(event_path)
+            _df_event = pd.read_parquet(event_path, use_threads=False)
 
     # Majör duruş override'ı HER çağrı yolunda uygulanır. Önceden yalnızca
     # _df_event=None (diskten okuma) yolunda uygulanıyordu; _df_event veren
@@ -1173,18 +1611,32 @@ def get_or_load_daily_summary(plant_name, _df_scada=None, _df_event=None, _pc_ma
                     plant_name, _ex_maj,
                 )
 
-    df_scada_input = _df_scada
-    if use_curtailment and df_scada_input is not None and not df_scada_input.empty:
-        df_scada_input = filter_curtailment_scada(df_scada_input, plant_name=plant_name)
+    df_scada_input = None
+    if _read_from_disk:
+        # Düşük RAM yolu: yalnızca gerekli sütunları türbin/yıl parçalarıyla okur
+        # (ArrowMemoryError koruması — anlık RAM ~2 GB -> ~60-150 MB).
+        df_daily = _build_daily_summary_from_parquet_low_mem(
+            plant_name,
+            scada_path,
+            df_event=_df_event,
+            mapping=_pc_mapping,
+            curves=_pc_curves,
+            turbine_meta=_turbine_meta,
+            use_curtailment=use_curtailment,
+        )
+    else:
+        df_scada_input = _df_scada
+        if use_curtailment and df_scada_input is not None and not df_scada_input.empty:
+            df_scada_input = filter_curtailment_scada(df_scada_input, plant_name=plant_name)
 
-    df_daily = build_daily_summary(
-        plant_name,
-        df_scada_input,
-        df_event=_df_event,
-        mapping=_pc_mapping,
-        curves=_pc_curves,
-        turbine_meta=_turbine_meta
-    )
+        df_daily = build_daily_summary(
+            plant_name,
+            df_scada_input,
+            df_event=_df_event,
+            mapping=_pc_mapping,
+            curves=_pc_curves,
+            turbine_meta=_turbine_meta
+        )
 
     # Önbellek zehirlenmesi koruması: filtreli (daraltılmış) girdiden global dosya
     # yazılmaz; bellek içi sonuç döndürülür. Sadece tam aralıklı kurulum dosyaya yazılır.
@@ -1192,13 +1644,13 @@ def get_or_load_daily_summary(plant_name, _df_scada=None, _df_event=None, _pc_ma
     # Majör override uygulanamadıysa da yazılmaz: override'sız özet farklı KPI üretir,
     # cache'e yazılırsa sonraki tüm çağrılar bozuk sayıyı miras alır.
     _write_ok = (_major_override_status != "hata")
-    if not df_daily.empty and not range_key:
+    if not df_daily.empty and not range_key and not _read_from_disk and df_scada_input is not None:
         try:
             _tcols = [c for c in df_scada_input.columns if pd.api.types.is_datetime64_any_dtype(df_scada_input[c])]
             if _tcols and os.path.exists(scada_path):
                 _tc = _tcols[0]
                 try:
-                    _disk = pd.read_parquet(scada_path, columns=[_tc])
+                    _disk = pd.read_parquet(scada_path, columns=[_tc], use_threads=False)
                 except Exception:
                     _disk = None
                 if _disk is not None and _tc in _disk.columns:
