@@ -8,6 +8,7 @@ import numpy as np
 import plotly.express as px
 import plotly.graph_objects as go
 from theme import render_section_header, render_metric_card
+from loaders.column_resolver import resolve_run_counter_col
 from services.performance_pipeline import filter_full_operation_slices
 
 def render_tab_pitch(
@@ -79,7 +80,7 @@ def render_tab_pitch(
     # tüylenmiş (feather) pitch açıları istatistiği kirletmesin diye yalnızca
     # tam çalışmış 10 dk dilimler (run ≥ 599 sn) analize alınır.
     # Kolon yoksa eski davranış korunur (tüm dilimler).
-    run_col_pitch = next((c for c in df_pt_filtered.columns if any(k in c.lower() for k in ['hourcounters average run', 'run avg', 'run_hours'])), None)
+    run_col_pitch = resolve_run_counter_col(df_pt_filtered.columns)
     run_filter_n_out = 0
     if run_col_pitch:
         n_before_run = len(df_pt_filtered)

@@ -18,6 +18,8 @@ from dataclasses import dataclass, field
 from typing import Dict, List, Optional, Set, Tuple
 import pandas as pd
 
+from loaders.column_resolver import resolve_run_counter_col
+
 from data_processor import (
     calculate_plant_deviations_and_champions,
     calculate_net_deviations,
@@ -148,10 +150,7 @@ def apply_pure_normal_filter(
             return df_pure.copy(), int(n_before - len(df_pure))
         return df, 0
 
-    run_col = next(
-        (c for c in df.columns if any(k in str(c).lower() for k in ['run avg', 'run_hours', 'hourcounters average run'])),
-        None
-    )
+    run_col = resolve_run_counter_col(df.columns)
     limit_col = next(
         (c for c in df.columns if any(k in str(c).lower() for k in ['activepowerlimit', 'active power limit', 'power limit', 'power_limit'])),
         None

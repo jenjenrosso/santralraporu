@@ -20,6 +20,7 @@ Bu rapor modülü:
 import streamlit as st
 import pandas as pd
 import numpy as np
+from loaders.column_resolver import resolve_run_counter_col
 import plotly.express as px
 import plotly.graph_objects as go
 import datetime
@@ -147,7 +148,7 @@ def render_performance_loss_report(
         (df_filtered[wind_col] <= wind_speed_range[1]) &
         (df_filtered[power_col] > 0.0)
     ].copy()
-    _run_col_perf = next((c for c in df_filtered.columns if any(k in str(c).lower() for k in ['hourcounters average run', 'run avg', 'run_hours'])), None)
+    _run_col_perf = resolve_run_counter_col(df_filtered.columns)
     if _run_col_perf is not None and pure_normal:
         df_filtered = filter_full_operation_slices(df_filtered, _run_col_perf, min_run_seconds=599.0)
 

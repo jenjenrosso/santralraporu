@@ -27,12 +27,7 @@ from repositories.major_downtime_repo import list_major_downtimes
 
 logger = logging.getLogger(__name__)
 
-def _istanbul_now() -> datetime.datetime:
-    try:
-        from zoneinfo import ZoneInfo
-        return datetime.datetime.now(ZoneInfo("Europe/Istanbul")).replace(tzinfo=None)
-    except Exception:
-        return datetime.datetime.now(datetime.timezone(datetime.timedelta(hours=3))).replace(tzinfo=None)
+from utils.time_helpers import istanbul_now as _istanbul_now
 
 
 MAJOR_COMPONENTS: List[str] = [

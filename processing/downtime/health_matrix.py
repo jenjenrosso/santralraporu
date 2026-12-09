@@ -16,7 +16,7 @@ from infrastructure.cache import safe_cache_data
 from config.data_paths import oku_event, oku_scada
 from config.plant_registry import list_plants
 from loaders.event_processor import normalize_turbine_code
-from loaders.metadata_loader import load_turbine_metadata
+from loaders.metadata_loader import load_turbine_metadata, resolve_turbine_meta
 from processing.downtime.registry import list_engines_for_plant
 
 
@@ -156,19 +156,26 @@ def get_plant_fleet_groups(
         return []
 
     plant_meta = meta.get(plant_id, {}) if isinstance(meta, dict) else {}
+    def _me(_t):
+        _e = resolve_turbine_meta(plant_meta, _t)
+        if isinstance(_e, dict) and _e:
+            return _e
+        _d = plant_meta.get(_t) if isinstance(plant_meta, dict) else None
+        return _d if isinstance(_d, dict) else {}
     expanded_groups: List[Dict[str, Any]] = []
     for item in oem_items:
         oem_name = item["oem"]
         turbs = sorted(item["turbines"])
+        _entries = {t: _me(t) for t in turbs}
         caps = {
-            plant_meta.get(t, {}).get("capacity_kw")
+            _entries[t].get("capacity_kw")
             for t in turbs
-            if isinstance(plant_meta.get(t), dict) and plant_meta.get(t, {}).get("capacity_kw")
+            if _entries[t].get("capacity_kw")
         }
         if oem_name == "Vestas" and len(caps) > 1:
             by_mdl: Dict[str, List[str]] = {}
             for t in turbs:
-                mdl = str(plant_meta.get(t, {}).get("model", "")).strip() or "Diğer"
+                mdl = str(_entries[t].get("model", "")).strip() or "Diğer"
                 by_mdl.setdefault(mdl, []).append(t)
             for mdl in sorted(by_mdl.keys()):
                 m_turbs = sorted(by_mdl[mdl])

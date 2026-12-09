@@ -7,13 +7,7 @@ import numpy as np
 import plotly.graph_objects as go
 from calculators.wake import calculate_jensen_wake_deficit
 from data_processor import calculate_iec_turbulence_metrics
-from views.components.turbine_viz import draw_turbine_2d as _draw_turbine_2d
-
-
-def draw_turbine_2d(*args, **kwargs):
-    if 'style' not in kwargs:
-        kwargs['style'] = 'profile'
-    return _draw_turbine_2d(*args, **kwargs)
+from views.components.turbine_viz import draw_turbine_2d
 
 
 def render_wake_grid(
@@ -331,7 +325,7 @@ def render_wake_grid(
                     else:
                         d_pct = d_base * 100.0
                         
-                    draw_turbine_2d(fig_cs, x_cs, float(r_o['altitude_m']), o_hub, o_rot, r_o['Turbine'], is_tgt=False, is_wake=True, def_pct=d_pct)
+                    draw_turbine_2d(fig_cs, x_cs, float(r_o['altitude_m']), o_hub, o_rot, r_o['Turbine'], is_tgt=False, is_wake=True, def_pct=d_pct, style='profile')
                     
                     wake_poly_x = [x_cs, 0, 0, x_cs, x_cs]
                     wake_poly_y = [
@@ -363,7 +357,7 @@ def render_wake_grid(
                         borderpad=2
                     )
                     
-            draw_turbine_2d(fig_cs, 0, t_base_alt, t_hub_alt, t_rot_r, t_name, is_tgt=True)
+            draw_turbine_2d(fig_cs, 0, t_base_alt, t_hub_alt, t_rot_r, t_name, is_tgt=True, style='profile')
             
             fig_cs.add_annotation(
                 x=-grid_prof_dist_m * 0.50, y=max(prof_y + [t_tip_alt]) + 15,

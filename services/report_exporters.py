@@ -41,21 +41,6 @@ RED = "#DC2626"
 AMBER = "#F59E0B"
 SLATE = "#475569"
 
-KNOWN_CAPACITIES_MW: Dict[str, float] = {
-    "balabanli": 96.8,
-    "bandirma": 91.05,
-    "fuat": 33.9,
-    "harmanlik": 55.2,
-    "kartaldagi": 65.55,
-    "kiyikoy": 100.0,
-    "koru": 55.05,
-    "mut": 55.2,
-    "pelit": 82.6,
-    "saros": 148.5,
-    "aksu": 11.62,
-    "yedigol": 27.27,
-}
-
 
 
 

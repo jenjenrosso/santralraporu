@@ -12,7 +12,7 @@ import plotly.graph_objects as go
 import streamlit as st
 
 from config.plant_registry import get_default_plant_id
-from loaders.column_resolver import resolve_wind_speed_col
+from loaders.column_resolver import resolve_wind_speed_col, resolve_run_counter_col
 from services.performance_pipeline import filter_full_operation_slices
 from data_processor import normalize_wind_speed_iec
 from domain.operational_limits import resolve_reference_density
@@ -622,7 +622,7 @@ def render(*args, **kwargs):
     else:
         df_sector['Farm_Median_Wind'] = df_sector[ws_col]
 
-    _run_col_rca = next((c for c in df_sector.columns if any(k in str(c).lower() for k in ('hourcounters average run', 'run avg', 'run_hours'))), None)
+    _run_col_rca = resolve_run_counter_col(df_sector.columns)
 
     underperf_dict = {}
     for t in turbines:

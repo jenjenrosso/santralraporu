@@ -248,14 +248,11 @@ def render_terrain_cross_section_and_radars(
         hovertemplate="Mesafe: <b>%{x:+.0f} m</b><br>Arazi Kotu: <b>%{y:.1f} m</b><extra></extra>",
     ))
 
-    from views.components.turbine_viz import draw_turbine_2d as _draw_turbine_2d
-    def draw_turbine_2d(*args, **kwargs):
-        kwargs.setdefault('style', 'profile')
-        return _draw_turbine_2d(*args, **kwargs)
+    from views.components.turbine_viz import draw_turbine_2d
 
     wake_label_queue = []
     for wc in wake_cones_2d:
-        draw_turbine_2d(fig_cs, wc['x_cs'], wc['o_base'], wc['o_hub'], wc['o_rot_r'], wc['name'], is_tgt=False, is_wake=True, def_pct=wc['deficit_pct'])
+        draw_turbine_2d(fig_cs, wc['x_cs'], wc['o_base'], wc['o_hub'], wc['o_rot_r'], wc['name'], is_tgt=False, is_wake=True, def_pct=wc['deficit_pct'], style='profile')
         fig_cs.add_trace(go.Scatter(
             x=[wc['x_cs'], 0, 0, wc['x_cs'], wc['x_cs']],
             y=[wc['o_hub'] + wc['o_rot_r'], wc['o_hub'] + wc['r_wake_at_target'], wc['o_hub'] - wc['r_wake_at_target'], wc['o_hub'] - wc['o_rot_r'], wc['o_hub'] + wc['o_rot_r']],
@@ -282,7 +279,7 @@ def render_terrain_cross_section_and_radars(
             bordercolor='#dc2626', borderwidth=1.2, borderpad=3,
         )
 
-    draw_turbine_2d(fig_cs, 0, t_base_alt, t_hub_alt, t_rot_r, sel_prof_turb, is_tgt=True)
+    draw_turbine_2d(fig_cs, 0, t_base_alt, t_hub_alt, t_rot_r, sel_prof_turb, is_tgt=True, style='profile')
     fig_cs.add_annotation(
         x=-prof_dist_m * 0.55, y=max(prof_y + [t_tip_alt]) + 20,
         ax=-prof_dist_m * 0.90, ay=max(prof_y + [t_tip_alt]) + 20,

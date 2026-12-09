@@ -19,20 +19,8 @@ import streamlit as st
 
 from config.data_paths import oku_event
 from config.plant_registry import list_plants
-
-
-KNOWN_CAPACITIES_MW: Dict[str, float] = {
-    "balabanli": 96.8,
-    "bandirma": 91.05,
-    "fuat": 33.9,
-    "harmanlik": 55.2,
-    "kartaldagi": 65.55,
-    "kiyikoy": 100.0,
-    "koru": 55.05,
-    "mut": 55.2,
-    "pelit": 82.6,
-    "saros": 148.5,
-}
+# Tek kaynak: kurulu güç sözlüğü services.kpi_engine içinde tutulur.
+from services.kpi_engine import KNOWN_CAPACITIES_MW  # noqa: E402,F401
 
 
 def _short_plant(pid: str) -> str:

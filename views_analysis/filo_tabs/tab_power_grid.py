@@ -4,6 +4,7 @@ Filo Güç Eğrisi (P-v) & Cp Verim Izgarası
 import streamlit as st
 import pandas as pd
 import numpy as np
+from loaders.column_resolver import resolve_run_counter_col
 import plotly.graph_objects as go
 from data_processor import calculate_air_density, normalize_wind_speed_iec
 from domain.operational_limits import resolve_reference_density
@@ -91,7 +92,7 @@ def render_power_grid(
 
     # Tek geciste on-filtreleme + turbin bazli indeksleme (34x tam tablo tarama ve .copy() kaldirildi)
     _tmp_g = temp_col[0] if (temp_col and temp_col[0] in df_scada_filtered.columns) else None
-    _run_col_filo = next((c for c in df_scada_filtered.columns if any(k in str(c).lower() for k in ['hourcounters average run', 'run avg', 'run_hours'])), None)
+    _run_col_filo = resolve_run_counter_col(df_scada_filtered.columns)
     _need_cols = ['Turbine', w_col, p_col]
     if _tmp_g and _tmp_g not in _need_cols:
         _need_cols.append(_tmp_g)

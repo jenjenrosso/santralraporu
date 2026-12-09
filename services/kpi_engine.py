@@ -27,6 +27,8 @@ from typing import Any, Dict, Iterable, List, Optional
 import numpy as np
 import pandas as pd
 
+from loaders.column_resolver import resolve_run_counter_col
+
 logger = logging.getLogger(__name__)
 
 KNOWN_CAPACITIES_MW: Dict[str, float] = {
@@ -40,6 +42,8 @@ KNOWN_CAPACITIES_MW: Dict[str, float] = {
     "mut": 55.2,
     "pelit": 82.6,
     "saros": 148.5,
+    "aksu": 11.62,
+    "yedigol": 27.27,
 }
 
 
@@ -696,7 +700,7 @@ def compute_plant_kpis(
 
     # Ortak Hibrit Emre Amadelik
     run_col = (
-        next((c for c in df_scada.columns if any(k in c.lower() for k in ("hourcounters average run", "run avg", "run_hours"))), None)
+        resolve_run_counter_col(df_scada.columns)
         if (df_scada is not None and not df_scada.empty)
         else None
     )
@@ -911,14 +915,32 @@ def compute_monthly_kpis(
     turbs = sorted(df_sub["Turbine"].dropna().astype(str).unique().tolist()) if "Turbine" in df_sub.columns else []
     n_t = max(1, len(turbs))
     cap_mw = float(capacity_mw) if (capacity_mw and capacity_mw > 0) else get_plant_capacity_mw(plant_id, turbines=turbs if turbs else None)
+    # Ayın aktif türbin kümesine göre rated toplamı (devreye alma/kısmi aylar
+    # için global payda yerine ayın kendi MW-saat paydası kullanılır).
+    _rated_all = {}
+    try:
+        _meta_all_m = get_all_turbine_metadata()
+        for _tt in turbs:
+            _rated_all[_tt] = float(get_turbine_rated_mw(plant_id, _tt, turbine_meta_all=_meta_all_m) or 0.0)
+    except Exception:
+        _rated_all = {}
 
     rows: List[Dict[str, Any]] = []
     for m_str, m_df in df_sub.groupby("Month_Str", sort=True):
         m_days = max(1, int(pd.to_datetime(m_df["Date"], errors="coerce").dt.date.nunique()))
         m_hours = float(m_days * 24.0)
+        m_turbs_list = sorted(m_df["Turbine"].dropna().astype(str).unique().tolist()) if "Turbine" in m_df.columns else list(turbs)
+        _m_known = [_rated_all.get(_t, 0.0) or 0.0 for _t in m_turbs_list]
+        if _m_known and all(_v > 0 for _v in _m_known):
+            m_cap_mw = float(sum(_m_known))
+        elif _m_known and any(_v > 0 for _v in _m_known):
+            _eq = cap_mw / max(1, n_t)
+            m_cap_mw = float(sum(_v if _v > 0 else _eq for _v in _m_known))
+        else:
+            m_cap_mw = float(cap_mw)
         m_prod = _safe_sum(m_df, "Prod_Clip_MWh") if "Prod_Clip_MWh" in m_df.columns else _safe_sum(m_df, "Prod_MWh")
         m_wind = _safe_mean(m_df, "Wind_Mean")
-        m_cf = max(0.0, min(100.0, (m_prod / (cap_mw * m_hours)) * 100.0)) if (cap_mw * m_hours) > 0 else 0.0
+        m_cf = max(0.0, min(100.0, (m_prod / (m_cap_mw * m_hours)) * 100.0)) if (m_cap_mw * m_hours) > 0 else 0.0
 
         t_av, _ = compute_hybrid_turbine_availability(
             m_df,
@@ -950,11 +972,11 @@ def compute_monthly_kpis(
         rows.append({
             "Month_Str": m_str,
             "Hours": m_hours,
-            "Capacity_MW": cap_mw,
+            "Capacity_MW": round(m_cap_mw, 2),
             "Turbine_Count": m_turbs,
             "Effective_Avail_Hours": m_eff_avail_h,
             "Possible_Farm_Hours": m_poss_farm_h,
-            "Possible_MW_Hours": cap_mw * m_hours,
+            "Possible_MW_Hours": m_cap_mw * m_hours,
             "Wind_Mean": m_wind,
             "Prod_MWh": m_prod,
             "Capacity_Factor_Pct": m_cf,

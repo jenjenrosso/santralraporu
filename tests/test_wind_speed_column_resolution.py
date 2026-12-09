@@ -77,7 +77,9 @@ def test_daginik_ruzgar_tespitleri_merkezi_cozumleyiciyi_kullanir():
     ]
     for modul in moduller:
         kaynak = (kok / modul).read_text(encoding="utf-8")
-        assert "resolve_wind_speed_col" in kaynak, f"{modul} merkezi çözümleyiciyi kullanmıyor"
+        # PAKET 6: resolve_scada_columns, resolve_wind_speed_col'e delege eder
+        # (loaders/column_resolver: wind_col = resolve_wind_speed_col(cols)).
+        assert ("resolve_wind_speed_col" in kaynak or "resolve_scada_columns" in kaynak), f"{modul} merkezi çözümleyiciyi kullanmıyor"
         assert "wind_plot" not in kaynak, f"{modul} rüzgar yönünü hız sanan eski deseni içeriyor"
 
 

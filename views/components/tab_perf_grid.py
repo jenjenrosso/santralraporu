@@ -1,6 +1,7 @@
 import streamlit as st
 import pandas as pd
 import numpy as np
+from loaders.column_resolver import resolve_run_counter_col
 import textwrap
 
 from theme import render_metric_card
@@ -187,7 +188,7 @@ def render(**kwargs):
                     else:
                         scada_source = df_scada_filtered if df_scada_filtered is not None else pd.DataFrame()
 
-                run_col = next((c for c in scada_source.columns if any(k in c.lower() for k in ['hourcounters average run', 'run avg', 'run_hours'])), None) if not scada_source.empty else None
+                run_col = resolve_run_counter_col(scada_source.columns) if not scada_source.empty else None
                 _sc_groups = {k: g for k, g in scada_source.groupby('Turbine', sort=False)} if (not scada_source.empty and 'Turbine' in scada_source.columns) else {}
                 _ev_groups = {k: g for k, g in df_event_filtered.groupby('Turbine', sort=False)} if (df_event_filtered is not None and not df_event_filtered.empty and 'Turbine' in df_event_filtered.columns) else {}
 

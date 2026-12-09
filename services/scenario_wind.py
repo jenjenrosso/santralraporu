@@ -91,8 +91,9 @@ def _iec_wind(w_raw, temp_vals, hub_alt, rho_ref):
 def _rated_cap_kw(t_code, turbine_meta):
     """Kurucu F4 tavani: meta capacity_kw (kW); yoksa tavan yok (inf)."""
     try:
+        from loaders.metadata_loader import resolve_turbine_meta as _rtm_sw
         meta = turbine_meta if isinstance(turbine_meta, dict) else {}
-        entry = meta.get(t_code)
+        entry = (_rtm_sw(meta, t_code) or {}) or (meta.get(t_code) or {})
         if not entry:
             for k, v in meta.items():
                 if isinstance(v, dict) and (v.get('designation') == t_code

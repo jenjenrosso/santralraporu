@@ -34,6 +34,17 @@ _WIND_SPEED_EXCLUDE = (
     "estim", "calculated",
 )
 
+_RUN_COUNTER_KEYS = ("hourcounters average run", "run avg", "run_hours")
+
+
+def resolve_run_counter_col(columns) -> Optional[str]:
+    """Run sayacı kolonunu deterministik seçer (ilk eşleşen; saat/saniye ayrımı yapmaz)."""
+    cols = list(columns) if columns is not None else []
+    for c in cols:
+        if any(k in str(c).lower() for k in _RUN_COUNTER_KEYS):
+            return c
+    return None
+
 
 def resolve_wind_speed_col(columns) -> Optional[str]:
     """DataFrame kolonlarından **gerçek** rüzgar hızı kolonunu deterministik seçer.

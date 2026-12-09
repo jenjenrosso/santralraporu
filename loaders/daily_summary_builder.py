@@ -6,7 +6,7 @@ import logging
 import numpy as np
 import pandas as pd
 from infrastructure.cache import safe_cache_data
-from loaders.column_resolver import resolve_wind_speed_col
+from loaders.column_resolver import resolve_wind_speed_col, resolve_run_counter_col
 from loaders.metadata_loader import load_power_curve_master, load_turbine_metadata, load_curtailment_intervals, filter_curtailment_scada, resolve_turbine_meta
 from loaders.metadata_loader import log_unknown_turbines
 from calculators.atmospheric import normalize_wind_speed_iec
@@ -198,7 +198,7 @@ def compute_pure_normal_mask(
     p_act = df_s[p_col].values if p_col in df_s.columns else _np.zeros(n)
     run_mask = p_act > 0.0
     limit_col, ext_limit_col, int_limit_col = _resolve_power_limit_cols(df_s.columns)
-    run_hours_col = next((c for c in df_s.columns if any(k in c.lower() for k in ['hourcounters average run', 'run avg', 'run_hours'])), None)
+    run_hours_col = resolve_run_counter_col(df_s.columns)
     derate_state_col = next((c for c in df_s.columns if any(k in c.lower() for k in ['internalderatestate', 'deratestate', 'derate_state'])), None)
     derate_time_col = next((c for c in df_s.columns if any(k in c.lower() for k in ['internalderatetime', 'deratetime', 'derate_time'])), None)
     run_sec = df_s[run_hours_col].fillna(_pd.Series(_np.where(run_mask, 600.0, 0.0), index=df_s.index)).values if run_hours_col else _np.where(run_mask, 600.0, 0.0)
@@ -435,7 +435,7 @@ def build_daily_summary(
     limit_col, ext_limit_col, int_limit_col = _resolve_power_limit_cols(df_s.columns)
     has_split_limits = bool(ext_limit_col or int_limit_col)
     has_any_limit_b = bool(limit_col or has_split_limits)
-    run_hours_col = next((c for c in df_s.columns if any(k in c.lower() for k in ['hourcounters average run', 'run avg', 'run_hours'])), None)
+    run_hours_col = resolve_run_counter_col(df_s.columns)
     derate_state_col = next((c for c in df_s.columns if any(k in c.lower() for k in ['internalderatestate', 'deratestate', 'derate_state'])), None)
     derate_time_col = next((c for c in df_s.columns if any(k in c.lower() for k in ['internalderatetime', 'deratetime', 'derate_time'])), None)
 

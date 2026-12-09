@@ -8,6 +8,7 @@ import os
 import streamlit as st
 import pandas as pd
 import numpy as np
+from loaders.column_resolver import resolve_run_counter_col
 import plotly.express as px
 import plotly.graph_objects as go
 import datetime
@@ -318,7 +319,7 @@ def _plant_has_run_counter(df_daily_sub, df_scada, plant_name=None) -> bool:
     if df_daily_sub is not None and not df_daily_sub.empty and 'Has_Run_Counter' in df_daily_sub.columns:
         return bool(df_daily_sub['Has_Run_Counter'].any())
     if df_scada is not None and not df_scada.empty:
-        if any(any(k in c.lower() for k in ['hourcounters average run', 'run avg', 'run_hours']) for c in df_scada.columns):
+        if resolve_run_counter_col(df_scada.columns) is not None:
             return True
     try:
         active_p = plant_name or st.session_state.get('selected_plant')
@@ -328,7 +329,7 @@ def _plant_has_run_counter(df_daily_sub, df_scada, plant_name=None) -> bool:
             sp = str(oku_scada(active_p))
             if os.path.exists(sp):
                 names = pq.ParquetFile(sp).schema_arrow.names
-                return any(any(k in c.lower() for k in ['hourcounters average run', 'run avg', 'run_hours']) for c in names)
+                return resolve_run_counter_col(names) is not None
     except Exception:
         pass
     return False
@@ -475,9 +476,10 @@ def calculate_summary_kpis(df_daily_sub, df_scada, df_event, use_density, total_
         else:
             period_hours_single = float(total_days * 24.0)
         total_possible_farm_hours = period_hours_single * turbine_count
-        run_col = next((c for c in df_scada.columns if any(k in c.lower() for k in ['hourcounters average run', 'run avg', 'run_hours'])), None) if (df_scada is not None and not df_scada.empty) else None
+        run_col = resolve_run_counter_col(df_scada.columns) if (df_scada is not None and not df_scada.empty) else None
         if run_col and run_col in df_scada.columns:
-            scada_run_hours = float(df_scada[run_col].fillna(0).sum() / 3600.0)
+            from calculators.kpi_metrics import normalize_run_counter_to_seconds
+            scada_run_hours = float(pd.Series(normalize_run_counter_to_seconds(df_scada[run_col], run_col), index=df_scada.index).fillna(0).sum() / 3600.0)
             availability_pct = max(0.0, min(100.0, (scada_run_hours / total_possible_farm_hours) * 100.0)) if total_possible_farm_hours > 0 else 100.0
             availability_source = 'scada_counter'
         else:
@@ -673,7 +675,17 @@ def calculate_turbine_losses(df_daily_sub, use_density, plant_meta, pc_mapping, 
         0.0
     )
 
-    model_map = {t: plant_meta.get(t, {}).get('model', 'V90') for t in t_loss_grp['Turbine']}
+    from loaders.metadata_loader import resolve_turbine_meta as _rtm_kc
+
+    def _mm(_t):
+        try:
+            _m = ((_rtm_kc(plant_meta, _t) or {}).get('model')
+                  or (plant_meta.get(_t, {}) or {}).get('model'))
+            return _m or 'V90'
+        except Exception:
+            return 'V90'
+
+    model_map = {t: _mm(t) for t in t_loss_grp['Turbine']}
     t_loss_grp['Model'] = t_loss_grp['Turbine'].map(model_map).fillna('V90')
     t_loss_grp['PC_No'] = t_loss_grp['Turbine'].map(pc_mapping).fillna('-')
     return t_loss_grp

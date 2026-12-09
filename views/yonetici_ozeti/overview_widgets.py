@@ -7,6 +7,7 @@ views/15_Ruzgar_Senaryosu_Deneysel.py (deneysel sayfa).
 import streamlit as st
 import pandas as pd
 import numpy as np
+from loaders.column_resolver import resolve_run_counter_col
 import plotly.express as px
 import plotly.graph_objects as go
 import textwrap
@@ -30,7 +31,7 @@ def show_turbine_cards_popup(df_daily_sub, df_scada, df_event, period_hours, pc_
     """Tüm türbinlerin performans kutucuklarını modal içinde vektörel hızla render eder."""
     st.markdown("<h4 style='margin-top:0px;'>Tüm Türbinlerin Performans Kutucukları</h4>", unsafe_allow_html=True)
 
-    run_col = next((c for c in df_scada.columns if any(k in c.lower() for k in ['hourcounters average run', 'run avg', 'run_hours'])), None) if (df_scada is not None and not df_scada.empty) else None
+    run_col = resolve_run_counter_col(df_scada.columns) if (df_scada is not None and not df_scada.empty) else None
 
     if fleet_turbine_df is not None and not fleet_turbine_df.empty:
         df_popup = fleet_turbine_df.sort_values(

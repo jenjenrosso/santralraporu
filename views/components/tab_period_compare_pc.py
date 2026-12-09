@@ -22,6 +22,7 @@ from typing import Any, Dict, List, Optional, Tuple
 
 import numpy as np
 import pandas as pd
+from loaders.column_resolver import resolve_run_counter_col
 import plotly.graph_objects as go
 from plotly.subplots import make_subplots
 import streamlit as st
@@ -93,10 +94,7 @@ def _load_period_slice_from_disk(
             c for c in (time_col, "Turbine", w_col, p_col, temp_col, "Is_Pure_Normal", "Gap_Filled", "Data_Source")
             if c and c in avail_cols
         ))
-        run_c = next(
-            (c for c in avail_cols if any(k in c.lower() for k in ("hourcounters average run", "run avg", "run_hours"))),
-            None,
-        )
+        run_c = resolve_run_counter_col(avail_cols)
         if run_c and run_c not in want_cols:
             want_cols.append(run_c)
 

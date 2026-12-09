@@ -11,6 +11,7 @@ import matplotlib
 matplotlib.use('Agg')
 import matplotlib.pyplot as plt
 from theme import render_section_header, render_metric_card
+from loaders.column_resolver import resolve_run_counter_col
 from services.performance_pipeline import filter_full_operation_slices
 
 def render_tab_power_curve(
@@ -98,7 +99,7 @@ def render_tab_power_curve(
     # Tam-çalışır şartı yalnızca güvenilir sayaçta uygulanır; Gamesa/GE'de
     # sıfır veya seyrek Run sayacı bütün güç eğrisini boşaltmaz.
     # Kolon yoksa eski davranış korunur (tüm dilimler).
-    run_col_pc = next((c for c in df_filtered.columns if any(k in c.lower() for k in ['hourcounters average run', 'run avg', 'run_hours'])), None)
+    run_col_pc = resolve_run_counter_col(df_filtered.columns)
     if run_col_pc:
         n_before_run = len(df_filtered)
         df_filtered = filter_full_operation_slices(df_filtered, run_col_pc, min_run_seconds=599.0)

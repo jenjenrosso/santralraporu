@@ -9,7 +9,7 @@ from typing import Any, Dict, List, Optional, Protocol, Tuple, runtime_checkable
 import pandas as pd
 
 from loaders.event_processor import normalize_turbine_code
-from loaders.metadata_loader import load_turbine_metadata
+from loaders.metadata_loader import load_turbine_metadata, resolve_turbine_meta
 
 CANONICAL_COLUMNS: List[str] = [
     "Turbine",
@@ -176,7 +176,7 @@ def validate_turbine_ownership(
     if invalid:
         detail_parts = []
         for t in invalid:
-            info = plant_meta.get(t)
+            info = resolve_turbine_meta(plant_meta, t) or plant_meta.get(t)
             if info:
                 detail_parts.append(f"{t} ({info.get('manufacturer', 'Bilinmiyor')})")
             else:

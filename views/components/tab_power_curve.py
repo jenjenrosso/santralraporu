@@ -9,6 +9,7 @@ except ImportError:
 import streamlit as st
 import pandas as pd
 import numpy as np
+from loaders.column_resolver import resolve_run_counter_col
 import plotly.graph_objects as go
 import os
 from config.plant_registry import get_default_plant_id
@@ -93,7 +94,7 @@ def render(**kwargs):
 
     # Tam-çalışır filtresi yalnızca güvenilir Run sayacında uygulanır;
     # Gamesa/GE'de sıfır veya seyrek sayaç eğriyi boşaltmaz.
-    _run_col_tekil = next((c for c in df_filtered.columns if any(k in str(c).lower() for k in ['hourcounters average run', 'run avg', 'run_hours'])), None)
+    _run_col_tekil = resolve_run_counter_col(df_filtered.columns)
     if _run_col_tekil:
         _rn0 = len(df_filtered)
         df_filtered = filter_full_operation_slices(df_filtered, _run_col_tekil, min_run_seconds=599.0)
@@ -134,10 +135,10 @@ def render(**kwargs):
     df_emp_calc = df_filtered.copy()
     df_emp_calc['Wind_Plot'] = turb_w_arr
     df_emp_calc['Wind_Bin'] = np.round(df_emp_calc['Wind_Plot'] * 2) / 2
+    # Not: run filtresi yukarıda (df_filtered üzerinde) zaten uygulandı; burada
+    # ikinci kez çalıştırmak aynı sonucu verir (idempotent) ama tam tabloyu
+    # yeniden tarar — tek geçiş için kaldırıldı.
     df_running = df_emp_calc[df_emp_calc[power_col[0]] > 0.0] if power_col and power_col[0] in df_emp_calc.columns else pd.DataFrame()
-    _run_col = next((c for c in df_running.columns if any(k in str(c).lower() for k in ['hourcounters average run', 'run avg', 'run_hours'])), None)
-    if _run_col is not None and not df_running.empty:
-        df_running = filter_full_operation_slices(df_running, _run_col, min_run_seconds=599.0)
 
     if df_running.empty:
         emp_curve = pd.DataFrame({'Wind_Bin': [], power_col[0]: []})

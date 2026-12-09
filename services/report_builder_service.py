@@ -19,6 +19,7 @@ import logging
 import os
 import re
 from typing import Any, Callable, Dict, List, Optional
+import dataclasses
 
 import numpy as np
 import pandas as pd
@@ -45,20 +46,8 @@ RED = "#DC2626"
 AMBER = "#F59E0B"
 SLATE = "#475569"
 
-KNOWN_CAPACITIES_MW: Dict[str, float] = {
-    "balabanli": 96.8,
-    "bandirma": 91.05,
-    "fuat": 33.9,
-    "harmanlik": 55.2,
-    "kartaldagi": 65.55,
-    "kiyikoy": 100.0,
-    "koru": 55.05,
-    "mut": 55.2,
-    "pelit": 82.6,
-    "saros": 148.5,
-    "aksu": 11.62,
-    "yedigol": 27.27,
-}
+# Tek kaynak: kurulu güç sözlüğü services.kpi_engine içinde tutulur.
+from services.kpi_engine import KNOWN_CAPACITIES_MW  # noqa: E402,F401
 
 
 def _norm_tr(text: Any) -> str:
@@ -250,68 +239,33 @@ def _collect_wind_rose_16(plants: List[str], start_date: datetime.date, end_date
     })
 
 
-def build_report_bundle(
-    plants: List[str],
-    start_date: datetime.date,
-    end_date: datetime.date,
-    selected_blocks: List[str],
-    generated_by: str = "Kullanıcı",
-    report_title: str = "Kurumsal Santral Performans ve Operasyon Raporu",
-    progress_cb: Optional[Callable[[float, str], None]] = None,
-    use_density: bool = True,
-) -> Dict[str, Any]:
-    """Seçilen kapsam ve bloklar için tek geçişli ReportBundle üretir."""
-    block_map = get_block_map()
-    sel_set = set(selected_blocks)
-    period_days = max(1, (end_date - start_date).days + 1)
+@dataclasses.dataclass
+class _BundleCtx:
+    """build_report_bundle bölüm üreticileri arası paylaşılan salt-okunur bağlam.
 
-    def _prog(pct: float, msg: str):
-        if progress_cb:
-            try:
-                progress_cb(min(1.0, max(0.0, pct)), msg)
-            except Exception:
-                pass
+    Davranış birebir korunur: üreticiler yalnızca ctx.sections'a ekler,
+    girdi çerçevelerini değiştirmez.
+    """
 
-    warnings_list: List[str] = []
-    sections: List[Dict[str, Any]] = []
+    plants: List[str]
+    start_date: datetime.date
+    end_date: datetime.date
+    sel_set: set
+    period_days: int
+    use_density: bool
+    kpi_by_plant: Dict[str, Dict[str, Any]]
+    ds_by_plant: Dict[str, pd.DataFrame]
+    df_ds_all: pd.DataFrame
+    df_ev_all: pd.DataFrame
+    need_ev: bool
+    warnings_list: list
+    sections: list
+    prog: Callable[[float, str], None]
 
-    need_ds = any(block_map.get(b, {}).get("source") == "daily_summary" for b in sel_set)
-    need_ev = any(block_map.get(b, {}).get("source") == "event" for b in sel_set)
 
-    ds_by_plant: Dict[str, pd.DataFrame] = {}
-    kpi_by_plant: Dict[str, Dict[str, Any]] = {}
-    ev_by_plant: Dict[str, pd.DataFrame] = {}
-
-    # 1. Günlük özet ve Event okuma
-    total_p = max(1, len(plants))
-    for i, pid in enumerate(plants):
-        _prog(0.05 + 0.35 * (i / total_p), f"Veriler okunuyor: {_plant_short_name(pid)} ({i+1}/{total_p})")
-        if need_ds:
-            df_ds = _load_daily_summary_slice(pid, start_date, end_date)
-            ds_by_plant[pid] = df_ds
-            kpi = _compute_plant_kpis(pid, df_ds, period_days, use_density=use_density)
-            kpi_by_plant[pid] = kpi
-            if df_ds.empty:
-                warnings_list.append(f"{_plant_short_name(pid)}: Seçili dönemde ({start_date:%d.%m.%Y}–{end_date:%d.%m.%Y}) SCADA / günlük özet verisi bulunamadı.")
-            elif kpi["days_covered"] < period_days:
-                miss = period_days - kpi["days_covered"]
-                warnings_list.append(f"{_plant_short_name(pid)}: Dönemde {miss} gün SCADA verisi eksik ({kpi['days_covered']}/{period_days} gün mevcut).")
-        if need_ev:
-            df_ev = _load_event_slice(pid, start_date, end_date, use_density=use_density)
-            ev_by_plant[pid] = df_ev
-            if df_ev.empty:
-                warnings_list.append(f"{_plant_short_name(pid)}: Seçili dönemde arıza/duruş (Event) kaydı bulunamadı.")
-
-    ds_all_list = [d.assign(Plant=_plant_short_name(pid)) for pid, d in ds_by_plant.items() if not d.empty]
-    df_ds_all = pd.concat(ds_all_list, ignore_index=True) if ds_all_list else pd.DataFrame()
-    ev_all_list = [d.assign(Plant=_plant_short_name(pid)) for pid, d in ev_by_plant.items() if not d.empty]
-    df_ev_all = pd.concat(ev_all_list, ignore_index=True) if ev_all_list else pd.DataFrame()
-
-    # ------------------------------------------------------------------
-    # GRUP 1: FİLO ÖZETİ
-    # ------------------------------------------------------------------
-    _prog(0.45, "Filo & Performans özetleri hazırlanıyor...")
-    if kpi_by_plant:
+def _sec_fleet(ctx: _BundleCtx) -> None:
+    """GRUP 1: Filo Özeti — SSOT kpi_by_plant'tan tablo + grafik."""
+    if ctx.kpi_by_plant:
         df_fleet = pd.DataFrame([
             {
                 "Santral": k["plant_short"],
@@ -325,13 +279,13 @@ def build_report_bundle(
                 "Emre Amadelik (%)": k["avail_pct"],
                 "Ort. Rüzgar (m/s)": k["wind_mean"],
             }
-            for k in kpi_by_plant.values()
+            for k in ctx.kpi_by_plant.values()
         ])
     else:
         df_fleet = pd.DataFrame()
 
-    if "fleet_kpi_table" in sel_set and not df_fleet.empty:
-        sections.append({
+    if "fleet_kpi_table" in ctx.sel_set and not df_fleet.empty:
+        ctx.sections.append({
             "id": "fleet_kpi_table",
             "title": "Filo KPI Karşılaştırma Tablosu",
             "group": "Filo Özeti",
@@ -340,8 +294,8 @@ def build_report_bundle(
             "kpis": [],
         })
 
-    if "fleet_prod_loss_chart" in sel_set and not df_fleet.empty:
-        sections.append({
+    if "fleet_prod_loss_chart" in ctx.sel_set and not df_fleet.empty:
+        ctx.sections.append({
             "id": "fleet_prod_loss_chart",
             "title": "Santral Bazlı Üretim & Kayıp Karşılaştırması (MWh)",
             "group": "Filo Özeti",
@@ -358,9 +312,18 @@ def build_report_bundle(
             "kpis": [],
         })
 
-    # ------------------------------------------------------------------
-    # GRUP 2: PERFORMANS & ÜRETİM ÖZETİ (SSOT Filo Motoru ile birebir ağırlıklı)
-    # ------------------------------------------------------------------
+
+def _sec_perf(ctx: _BundleCtx) -> None:
+    """GRUP 2: Performans & Üretim Özeti — SSOT filo motoru + trend + sıralama."""
+    kpi_by_plant = ctx.kpi_by_plant
+    ds_by_plant = ctx.ds_by_plant
+    df_ds_all = ctx.df_ds_all
+    plants = ctx.plants
+    sel_set = ctx.sel_set
+    period_days = ctx.period_days
+    use_density = ctx.use_density
+    sections = ctx.sections
+
     if kpi_by_plant:
         from services.kpi_engine import compute_fleet_kpis
         fk = compute_fleet_kpis(ds_by_plant, requested_days=period_days, use_density=use_density)
@@ -542,14 +505,20 @@ def build_report_bundle(
                 },
             })
 
-    # ------------------------------------------------------------------
-    # GRUP 3: ARIZA & DURUŞ ANALİZİ
-    # ------------------------------------------------------------------
-    _prog(0.60, "Arıza & duruş analizleri hazırlanıyor...")
+
+def _sec_downtime(ctx: _BundleCtx) -> None:
+    """GRUP 3: Arıza & Duruş Analizi — event penceresi kategori/türbin/alarm dağılımı."""
+    df_ev_all = ctx.df_ev_all
+    plants = ctx.plants
+    sel_set = ctx.sel_set
+    need_ev = ctx.need_ev
+    use_density = ctx.use_density
+    sections = ctx.sections
+
     if need_ev and not df_ev_all.empty:
         from services.kpi_engine import resolve_calculated_event_loss_col
         dur_min = pd.to_numeric(df_ev_all.get("Duration (Min)", 0.0), errors="coerce").fillna(0.0)
-        lost_col = resolve_calculated_event_loss_col(df_ev_all, use_density=True)
+        lost_col = resolve_calculated_event_loss_col(df_ev_all, use_density=use_density)
         lost_mwh = pd.to_numeric(df_ev_all[lost_col], errors="coerce").fillna(0.0) / 1000.0 if lost_col else 0.0
         ev_work = df_ev_all.assign(_Hours=dur_min / 60.0, _LostMWh=lost_mwh)
 
@@ -624,10 +593,15 @@ def build_report_bundle(
                 "chart_spec": None,
             })
 
-    # ------------------------------------------------------------------
-    # GRUP 4: YAT & KISINTI TALİMAT KAYIPLARI
-    # ------------------------------------------------------------------
-    _prog(0.72, "YAT & Kısıntı kayıtları hazırlanıyor...")
+
+def _sec_curtail(ctx: _BundleCtx) -> None:
+    """GRUP 4: YAT & Kısıntı Talimat Kayıpları — uzlaşmalı net kayıp."""
+    plants = ctx.plants
+    start_date = ctx.start_date
+    end_date = ctx.end_date
+    sel_set = ctx.sel_set
+    sections = ctx.sections
+
     if "curt_summary_chart" in sel_set or "curt_records_table" in sel_set:
         try:
             from services.curtailment_service import load_reconciled_curtailment_dataframe
@@ -695,14 +669,13 @@ def build_report_bundle(
         except Exception as exc:
             logger.debug("Kısıntı verisi atlandı: %s", exc)
 
-    # ------------------------------------------------------------------
-    # GRUP 5: RÜZGAR GÜLÜ (SEKTÖREL)
-    # ------------------------------------------------------------------
-    if "tech_wind_rose" in sel_set:
-        _prog(0.80, "16 sektörlü rüzgar & üretim dağılımı hesaplanıyor...")
-        wr_df = _collect_wind_rose_16(plants, start_date, end_date)
+
+def _sec_windrose(ctx: _BundleCtx) -> None:
+    """GRUP 5: Rüzgar Gülü (sektörel üretim dağılımı)."""
+    if "tech_wind_rose" in ctx.sel_set:
+        wr_df = _collect_wind_rose_16(ctx.plants, ctx.start_date, ctx.end_date)
         if not wr_df.empty:
-            sections.append({
+            ctx.sections.append({
                 "id": "tech_wind_rose",
                 "title": "Hakim Rüzgar Yönü & Sektörel Üretim Dağılımı (16 Yön)",
                 "group": "Rüzgar & Teknik Analiz",
@@ -718,10 +691,14 @@ def build_report_bundle(
                 },
             })
 
-    # ------------------------------------------------------------------
-    # GRUP 6: OPERASYONEL & EKİPMAN KAYITLARI
-    # ------------------------------------------------------------------
-    _prog(0.88, "Operasyonel kayıtlar (Majör, Şalt, Trafo) ekleniyor...")
+
+def _sec_ops(ctx: _BundleCtx) -> None:
+    """GRUP 6: Operasyonel & Ekipman Kayıtları (majör, şalt, trafo termal)."""
+    plants = ctx.plants
+    start_date = ctx.start_date
+    end_date = ctx.end_date
+    sel_set = ctx.sel_set
+    sections = ctx.sections
     sel_shorts = {_norm_tr(_plant_short_name(p)) for p in plants}
 
     if "ops_major_downtimes" in sel_set:
@@ -832,6 +809,115 @@ def build_report_bundle(
                 })
         except Exception as exc:
             logger.debug("Trafo termal atlandı: %s", exc)
+
+
+def build_report_bundle(
+    plants: List[str],
+    start_date: datetime.date,
+    end_date: datetime.date,
+    selected_blocks: List[str],
+    generated_by: str = "Kullanıcı",
+    report_title: str = "Kurumsal Santral Performans ve Operasyon Raporu",
+    progress_cb: Optional[Callable[[float, str], None]] = None,
+    use_density: bool = True,
+) -> Dict[str, Any]:
+    """Seçilen kapsam ve bloklar için tek geçişli ReportBundle üretir."""
+    block_map = get_block_map()
+    sel_set = set(selected_blocks)
+    period_days = max(1, (end_date - start_date).days + 1)
+
+    def _prog(pct: float, msg: str):
+        if progress_cb:
+            try:
+                progress_cb(min(1.0, max(0.0, pct)), msg)
+            except Exception:
+                pass
+
+    warnings_list: List[str] = []
+    sections: List[Dict[str, Any]] = []
+
+    need_ds = any(block_map.get(b, {}).get("source") == "daily_summary" for b in sel_set)
+    need_ev = any(block_map.get(b, {}).get("source") == "event" for b in sel_set)
+
+    ds_by_plant: Dict[str, pd.DataFrame] = {}
+    kpi_by_plant: Dict[str, Dict[str, Any]] = {}
+    ev_by_plant: Dict[str, pd.DataFrame] = {}
+
+    # 1. Günlük özet ve Event okuma
+    total_p = max(1, len(plants))
+    for i, pid in enumerate(plants):
+        _prog(0.05 + 0.35 * (i / total_p), f"Veriler okunuyor: {_plant_short_name(pid)} ({i+1}/{total_p})")
+        if need_ds:
+            df_ds = _load_daily_summary_slice(pid, start_date, end_date)
+            ds_by_plant[pid] = df_ds
+            kpi = _compute_plant_kpis(pid, df_ds, period_days, use_density=use_density)
+            kpi_by_plant[pid] = kpi
+            if df_ds.empty:
+                warnings_list.append(f"{_plant_short_name(pid)}: Seçili dönemde ({start_date:%d.%m.%Y}–{end_date:%d.%m.%Y}) SCADA / günlük özet verisi bulunamadı.")
+            elif kpi["days_covered"] < period_days:
+                miss = period_days - kpi["days_covered"]
+                warnings_list.append(f"{_plant_short_name(pid)}: Dönemde {miss} gün SCADA verisi eksik ({kpi['days_covered']}/{period_days} gün mevcut).")
+        if need_ev:
+            df_ev = _load_event_slice(pid, start_date, end_date, use_density=use_density)
+            ev_by_plant[pid] = df_ev
+            if df_ev.empty:
+                warnings_list.append(f"{_plant_short_name(pid)}: Seçili dönemde arıza/duruş (Event) kaydı bulunamadı.")
+
+    ds_all_list = [d.assign(Plant=_plant_short_name(pid)) for pid, d in ds_by_plant.items() if not d.empty]
+    df_ds_all = pd.concat(ds_all_list, ignore_index=True) if ds_all_list else pd.DataFrame()
+    ev_all_list = [d.assign(Plant=_plant_short_name(pid)) for pid, d in ev_by_plant.items() if not d.empty]
+    df_ev_all = pd.concat(ev_all_list, ignore_index=True) if ev_all_list else pd.DataFrame()
+
+    ctx = _BundleCtx(
+        plants=list(plants),
+        start_date=start_date,
+        end_date=end_date,
+        sel_set=set(sel_set),
+        period_days=period_days,
+        use_density=use_density,
+        kpi_by_plant=kpi_by_plant,
+        ds_by_plant=ds_by_plant,
+        df_ds_all=df_ds_all,
+        df_ev_all=df_ev_all,
+        need_ev=need_ev,
+        warnings_list=warnings_list,
+        sections=sections,
+        prog=_prog,
+    )
+
+    # ------------------------------------------------------------------
+    # GRUP 1: FİLO ÖZETİ
+    # ------------------------------------------------------------------
+    _prog(0.45, "Filo & Performans özetleri hazırlanıyor...")
+    _sec_fleet(ctx)
+
+    # ------------------------------------------------------------------
+    # GRUP 2: PERFORMANS & ÜRETİM ÖZETİ (SSOT Filo Motoru ile birebir ağırlıklı)
+    # ------------------------------------------------------------------
+    _sec_perf(ctx)
+
+    # ------------------------------------------------------------------
+    # GRUP 3: ARIZA & DURUŞ ANALİZİ
+    # ------------------------------------------------------------------
+    _prog(0.60, "Arıza & duruş analizleri hazırlanıyor...")
+    _sec_downtime(ctx)
+
+    # ------------------------------------------------------------------
+    # GRUP 4: YAT & KISINTI TALİMAT KAYIPLARI
+    # ------------------------------------------------------------------
+    _prog(0.72, "YAT & Kısıntı kayıtları hazırlanıyor...")
+    _sec_curtail(ctx)
+
+    # ------------------------------------------------------------------
+    # GRUP 5: RÜZGAR GÜLÜ (SEKTÖREL)
+    # ------------------------------------------------------------------
+    _sec_windrose(ctx)
+
+    # ------------------------------------------------------------------
+    # GRUP 6: OPERASYONEL & EKİPMAN KAYITLARI
+    # ------------------------------------------------------------------
+    _prog(0.88, "Operasyonel kayıtlar (Majör, Şalt, Trafo) ekleniyor...")
+    _sec_ops(ctx)
 
     _prog(1.0, "Rapor verisi hazırlandı.")
     return {

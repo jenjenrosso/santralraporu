@@ -7,6 +7,7 @@ views/15_Ruzgar_Senaryosu_Deneysel.py (deneysel sayfa).
 import streamlit as st
 import pandas as pd
 import numpy as np
+from loaders.column_resolver import resolve_run_counter_col
 import plotly.express as px
 import plotly.graph_objects as go
 from plotly.subplots import make_subplots
@@ -165,7 +166,7 @@ def render_monthly_table(df_daily_sub, df_scada, df_event, time_col, p_col, w_co
     """Aylık performans tablosunu ve saat hesaplamalarını vektörel hızla oluşturur."""
     render_section_header("📊 Santral Performans Özeti (Tablo)")
 
-    run_col = next((c for c in df_scada.columns if any(k in c.lower() for k in ['hourcounters average run', 'run avg', 'run_hours'])), None) if (df_scada is not None and not df_scada.empty) else None
+    run_col = resolve_run_counter_col(df_scada.columns) if (df_scada is not None and not df_scada.empty) else None
 
     missing_mask = pd.Series(dtype=bool)
     if fleet_monthly_df is not None and not fleet_monthly_df.empty:
@@ -591,7 +592,7 @@ def render_turbine_ranking(df_daily_sub, df_scada, df_event, p_col, dur_col, per
     """Türbin bazlı üretim sıralaması ve emre amadelik grafiğini çizer."""
     render_section_header("📊 Türbin Bazlı Üretim Sıralaması (Yüksekten Düşüğe)")
 
-    run_col = next((c for c in df_scada.columns if any(k in c.lower() for k in ['hourcounters average run', 'run avg', 'run_hours'])), None) if (df_scada is not None and not df_scada.empty) else None
+    run_col = resolve_run_counter_col(df_scada.columns) if (df_scada is not None and not df_scada.empty) else None
 
     if fleet_turbine_df is not None and not fleet_turbine_df.empty:
         turb_summary = pd.DataFrame({

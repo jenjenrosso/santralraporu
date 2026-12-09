@@ -50,7 +50,8 @@ def test_run_filter_present_in_pitch_tab():
     src = (Path(__file__).resolve().parent.parent
            / "views" / "components" / "fault_notification" / "tab_pitch.py").read_text(encoding="utf-8")
     assert "599.0" in src
-    assert "hourcounters average run" in src.lower()
+    # PAKET 6: literal tarama tekilleştirildi — merkezi yardımcı kabul edilir.
+    assert ("hourcounters average run" in src.lower() or "resolve_run_counter_col" in src)
 
 
 def test_run_filter_present_in_power_curve_tab():
@@ -59,4 +60,5 @@ def test_run_filter_present_in_power_curve_tab():
     src = (Path(__file__).resolve().parent.parent
            / "views" / "components" / "fault_notification" / "tab_power_curve.py").read_text(encoding="utf-8")
     assert "599.0" in src
-    assert "hourcounters average run" in src.lower()
+    # PAKET 6: literal tarama tekilleştirildi — merkezi yardımcı kabul edilir.
+    assert ("hourcounters average run" in src.lower() or "resolve_run_counter_col" in src)

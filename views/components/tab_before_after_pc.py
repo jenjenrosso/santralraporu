@@ -25,6 +25,7 @@ import streamlit as st
 from data_processor import normalize_wind_speed_iec
 from services.performance_pipeline import filter_full_operation_slices
 from domain.operational_limits import resolve_reference_density
+from loaders.column_resolver import resolve_run_counter_col
 
 logger = logging.getLogger(__name__)
 
@@ -81,11 +82,7 @@ def _iec_bin_curve(df, w_col, p_col, temp_col, plant_meta, turbine, use_density)
     df_running = df_calc[df_calc[p_col] > 0.0].copy()
 
     # ── run ≥ 599 sn filtresi ──
-    _run_col = next(
-        (c for c in df_running.columns
-         if any(k in str(c).lower() for k in ['hourcounters average run', 'run avg', 'run_hours'])),
-        None,
-    )
+    _run_col = resolve_run_counter_col(df_running.columns)
     if _run_col is not None and not df_running.empty:
         df_running = filter_full_operation_slices(df_running, _run_col, min_run_seconds=599.0)
 

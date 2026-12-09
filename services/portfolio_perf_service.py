@@ -84,7 +84,8 @@ def _resolve_rated_mw(
             except Exception:
                 pass
     pmeta = (turbine_meta_all or {}).get(plant_id, {}) or {}
-    tmeta = pmeta.get(t_code) or {}
+    from loaders.metadata_loader import resolve_turbine_meta as _rtm_pf
+    tmeta = (_rtm_pf(pmeta, t_code) or {}) or (pmeta.get(t_code) or {})
     try:
         cap_kw = float(tmeta.get("capacity_kw") or 0.0)
         if cap_kw > 0:
@@ -99,6 +100,7 @@ def _load_portfolio_perf_cached(
     start_iso: str,
     end_iso: str,
     file_sig: Tuple[Tuple[str, str, float], ...],
+    use_density: bool = True,
 ) -> Tuple[pd.DataFrame, List[str]]:
     start_d = datetime.date.fromisoformat(start_iso)
     end_d = datetime.date.fromisoformat(end_iso)
@@ -177,7 +179,7 @@ def _load_portfolio_perf_cached(
 
             from services.kpi_engine import compute_turbine_kpis
             t_ssot = compute_turbine_kpis(
-                plant_id, sub, use_density=True,
+                plant_id, sub, use_density=use_density,
                 pc_mapping=pc_mapping_all, pc_curves=pc_curves,
             )
             for tr in t_ssot.to_dict("records"):
@@ -209,8 +211,9 @@ def _load_portfolio_perf_cached(
 def load_portfolio_turbine_perf(
     start_date: datetime.date,
     end_date: datetime.date,
+    use_density: bool = True,
 ) -> Tuple[pd.DataFrame, List[str]]:
     file_sig = tuple(_discover_daily_summaries())
     if not file_sig:
         return pd.DataFrame(), ["Hiçbir santral için `daily_summary.parquet` bulunamadı."]
-    return _load_portfolio_perf_cached(start_date.isoformat(), end_date.isoformat(), file_sig)
+    return _load_portfolio_perf_cached(start_date.isoformat(), end_date.isoformat(), file_sig, use_density)
