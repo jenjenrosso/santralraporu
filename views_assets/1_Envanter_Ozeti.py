@@ -14,7 +14,7 @@ def render():
     inject_corporate_css()
     render_page_header(
         "Varlık ve Ana Veri Merkezi",
-        "Santraller, türbinler, güç trafoları, açık/kapalı şalt ekipmanları ve personel sicili için tek doğruluk kaynağı",
+        "Santraller, türbinler, güç trafoları, açık/kapalı şalt ekipmanları için tek doğruluk kaynağı",
         "🏛️",
     )
 

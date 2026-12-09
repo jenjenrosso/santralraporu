@@ -53,7 +53,6 @@ ALL_MODULES = {
         'icon': '🏛️',
         'pages': [
             '📊 Envanter Özeti & Veri Sağlığı',
-            '🌳 Varlık Ağacı & Alt Ekipmanlar',
             '🏭 Santraller & Türbin Envanteri',
             '⚡ Güç Trafoları & Şalt Ekipmanları',
             '👷 Personel & Temsilcilik Sicili',

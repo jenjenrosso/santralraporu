@@ -377,7 +377,6 @@ def render_sidebar_inventory() -> str:
 
         all_assets_items = [
             "📊 Envanter Özeti & Veri Sağlığı",
-            "🌳 Varlık Ağacı & Alt Ekipmanlar",
             "🏭 Santraller & Türbin Envanteri",
             "⚡ Güç Trafoları & Şalt Ekipmanları",
             "👷 Personel & Temsilcilik Sicili",
@@ -390,7 +389,6 @@ def render_sidebar_inventory() -> str:
 
         _ASSETS_GROUPS = [
             ("🏛️ Ana Veri Sicili", [
-                "🌳 Varlık Ağacı & Alt Ekipmanlar",
                 "🏭 Santraller & Türbin Envanteri",
                 "⚡ Güç Trafoları & Şalt Ekipmanları",
                 "👷 Personel & Temsilcilik Sicili",

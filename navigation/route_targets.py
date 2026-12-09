@@ -72,7 +72,7 @@ ANALYSIS_VIEW_MAP: Dict[str, str] = {
 
 ASSETS_VIEW_MAP: Dict[str, str] = {
     "📊 Envanter Özeti & Veri Sağlığı": "views_assets/1_Envanter_Ozeti.py",
-    "🌳 Varlık Ağacı & Alt Ekipmanlar": "views_assets/6_Varlik_Agaci_ve_Alt_Ekipmanlar.py",
+    # "🌳 Varlık Ağacı & Alt Ekipmanlar" gizli/deaktif (TypeError crash; dosya duruyor).
     "🏭 Santraller & Türbin Envanteri": "views_assets/2_Santral_ve_Turbinler.py",
     "⚡ Güç Trafoları & Şalt Ekipmanları": "views_assets/3_Trafo_ve_Salt_Ekipmanlari.py",
     "👷 Personel & Temsilcilik Sicili": "views_assets/4_Personel_Sicili.py",

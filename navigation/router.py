@@ -288,14 +288,6 @@ def render_module_hub():
             "enabled": can_access_module(user_role, 'analysis', username=curr_username),
         },
         {
-            "key": "inventory",
-            "icon": "🏛️",
-            "title": "Varlık ve Ana Veri Merkezi",
-            "subtitle": "KURUMSAL VERİTABANI & ENVANTER",
-            "desc": "Santral, türbin marka/model, güç trafosu etiket bilgileri, şalt ekipmanları ve personel sicili için tekil kurumsal ana veritabanı.",
-            "enabled": can_access_module(user_role, 'inventory', username=curr_username),
-        },
-        {
             "key": "forecast",
             "icon": "🛰️",
             "title": "Üretim & Hava Tahmin Yönetimi",
