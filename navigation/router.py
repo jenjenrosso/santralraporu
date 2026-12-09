@@ -120,43 +120,34 @@ def render_module_hub():
 
     render_html("""
     <style>
-        div[class*="st-key-hub_card_"] button {
+        div[class*="st-key-hub_card_"] button,
+        div[class*="st-key-hub_card_"] button[data-testid^="stBaseButton"] {
             min-height: 182px !important;
             height: 100% !important;
+            width: 100% !important;
             padding: 22px 24px !important;
             border-radius: 14px !important;
-            display: flex !important;
-            flex-direction: column !important;
-            justify-content: flex-start !important;
-            align-items: flex-start !important;
+            display: block !important;
             text-align: left !important;
             white-space: normal !important;
             transition: transform 0.18s ease, box-shadow 0.18s ease, border-color 0.18s ease !important;
             cursor: pointer !important;
         }
-        div[class*="st-key-hub_card_"] button > div {
-            width: 100% !important;
-            max-width: 100% !important;
-            flex: 1 1 100% !important;
-            align-self: stretch !important;
-            margin: 0 !important;
-            text-align: left !important;
-        }
+        div[class*="st-key-hub_card_"] button > div,
         div[class*="st-key-hub_card_"] button div[data-testid="stMarkdownContainer"] {
+            display: block !important;
             width: 100% !important;
             max-width: 100% !important;
-            align-self: stretch !important;
             margin: 0 !important;
+            padding: 0 !important;
             text-align: left !important;
-            display: flex !important;
-            flex-direction: column !important;
-            align-items: flex-start !important;
             white-space: normal !important;
             overflow: visible !important;
         }
         div[class*="st-key-hub_card_"] button div[data-testid="stMarkdownContainer"] p {
             display: block !important;
             width: 100% !important;
+            text-align: left !important;
             white-space: normal !important;
             overflow: visible !important;
             text-overflow: clip !important;
