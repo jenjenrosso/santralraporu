@@ -363,7 +363,7 @@ def render_kpi_cards(metrics):
             f"{tot_loss_mwh:,.1f}",
             "MWh",
             "red" if tot_loss_mwh > 0 else "green",
-            subtitle=f"Potansiyelin %{loss_pct:.1f}'i · Net: {net_loss_mwh:,.0f} MWh"
+            subtitle=f"Potansiyelin %{loss_pct:.1f}'i · Net: {net_loss_mwh:,.0f} MWh (Arıza + YAT + Derate + Performans)"
         )
     with cols_row1[3]:
         sub_maj = f"{maj_cnt} adet · {maj_hrs:,.0f} sa · Majör Komponent" if maj_mwh > 0 else "Dönemde majör hasar kaydı yok"
