@@ -124,7 +124,11 @@ def get_imputed_scada_with_possible_power(
     else:
         plant_meta = turbine_meta.get(plant_name, turbine_meta) if isinstance(turbine_meta, dict) else {}
 
-    df = df_scada.copy()
+    _need_cols = []
+    for _c in (time_col, 'Turbine', w_col, temp_col):
+        if _c and _c in df_scada.columns and _c not in _need_cols:
+            _need_cols.append(_c)
+    df = df_scada[_need_cols].copy()
     if not pd.api.types.is_datetime64_any_dtype(df[time_col]):
         df[time_col] = pd.to_datetime(df[time_col], errors='coerce')
 

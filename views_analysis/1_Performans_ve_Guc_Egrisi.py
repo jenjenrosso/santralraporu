@@ -322,8 +322,15 @@ if active_perf_tab == "📊 Türbin Bazlı Performans Tablosu" and not df_event_
         df_event_filtered = _ev_cache['df']
     else:
         from data_processor import filter_and_clip_event_data
+        # Event dosyasinda IEC/Standart kayip sutunlari zaten varsa 4 yillik tam
+        # SCADA uzerinden yeniden imputasyon tetikleme (RAM + hiz korumasi).
+        _has_precalc_ev = any(
+            c in df_event_raw.columns
+            for c in ('Calculated Lost kWh (IEC)', 'Calculated Lost kWh (Standart)', 'Calculated Lost kWh (Selected)')
+        )
+        _sc_for_ev = None if _has_precalc_ev else df_scada_filtered
         df_event_filtered = filter_and_clip_event_data(
-            df_event_raw, start_date, end_date, df_scada_raw, _mapping, _curves,
+            df_event_raw, start_date, end_date, _sc_for_ev, _mapping, _curves,
             use_density=use_density, turbine_meta=plant_meta
         )
         st.session_state['_cache_an_event_filtered'] = {'sig': _ev_sig, 'df': df_event_filtered}

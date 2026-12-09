@@ -463,7 +463,21 @@ def get_imputed_scada_for_plant(
         return prune_dead_scada_cols(
             parquet_loader_fn(_imp_oku, start_date=start_date, end_date=end_date, columns=columns))
         
-    df_scada = pd.read_parquet(scada_path)
+    # Bellek koruması: 24 sütunun tamamını (1+ GiB) okumak yerine yalnızca
+    # imputasyonun kullandığı 4 sütunu (zaman, Türbin, rüzgar, sıcaklık) oku.
+    _read_cols = None
+    try:
+        import pyarrow.parquet as _pq_imp
+        from loaders.column_resolver import resolve_scada_columns as _rsc_imp
+        _all_names = _pq_imp.ParquetFile(scada_path).schema.names
+        _sch_imp = _rsc_imp(_all_names, plant_id=plant_name)
+        _cands = [_sch_imp.time_col, "Turbine", _sch_imp.wind_col, _sch_imp.temp_col]
+        _sel = [c for c in _cands if c and c in _all_names]
+        if _sch_imp.time_col in _sel and _sch_imp.wind_col in _sel:
+            _read_cols = list(dict.fromkeys(_sel))
+    except Exception:
+        _read_cols = None
+    df_scada = pd.read_parquet(scada_path, columns=_read_cols) if _read_cols else pd.read_parquet(scada_path)
     res = get_imputed_scada_with_possible_power(df_scada, plant_name, use_density=use_density)
     
     # Disk cache'e kaydet (gelecekteki çağrılar anında yüklensin)
