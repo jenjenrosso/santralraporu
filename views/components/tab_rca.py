@@ -385,7 +385,7 @@ def _render_single_turbine_pc_chart(df_t, time_col, p_col, selected_turbine, sel
         if len(df_normal) > 0:
             df_norm_sample = df_normal.iloc[::max(1, len(df_normal) // 2000)] if len(df_normal) > 2000 else df_normal
             t_str_norm = pd.to_datetime(df_norm_sample[time_col], errors='coerce').dt.strftime('%d.%m.%Y %H:%M') if (time_col and time_col in df_norm_sample.columns) else df_norm_sample.index.astype(str)
-            fig_pc.add_trace(go.Scatter(
+            fig_pc.add_trace(go.Scattergl(
                 x=df_norm_sample['ws_plot'], y=df_norm_sample[p_col], mode='markers',
                 marker=dict(size=4, color='#94a3b8', opacity=0.35),
                 name=f'Normal SCADA ({len(df_norm_sample)} Nokta){scatter_label}',
@@ -400,7 +400,7 @@ def _render_single_turbine_pc_chart(df_t, time_col, p_col, selected_turbine, sel
             st_code_raw = pd.to_numeric(df_der_sample['Derate_State'], errors='coerce')
             neden_str = pd.Series([("Güç limiti kısıtlaması" if (pd.notna(s) and float(s) in (0.0, 18.0)) else f"Dahili kod State {int(s)}") if pd.notna(s) else "-" for s in st_code_raw], index=df_der_sample.index)
             tm_sec_str = pd.to_numeric(df_der_sample['Derate_Time'], errors='coerce').map(lambda v: f"{int(v)} sn" if pd.notna(v) else "-")
-            fig_pc.add_trace(go.Scatter(
+            fig_pc.add_trace(go.Scattergl(
                 x=df_der_sample['ws_plot'], y=df_der_sample[p_col], mode='markers',
                 marker=dict(size=5, color='#f59e0b', symbol='diamond', opacity=0.85, line=dict(width=0.5, color='#b45309')),
                 name=f'🟠 Dahili Derate ({len(df_der_sample)} Nokta)',

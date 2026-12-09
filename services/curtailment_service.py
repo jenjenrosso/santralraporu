@@ -278,17 +278,17 @@ def fetch_epias_yat_orders(start_dt: datetime.datetime, end_dt: datetime.datetim
                     h_dt = h_dt + pd.Timedelta(days=1)
                 if not (_s_ts <= h_dt < _e_ts):
                     continue
-                    zero_c = float(it.get("downRegulationZeroCoded", 0.0) or 0.0)
-                    one_c = float(it.get("downRegulationOneCoded", 0.0) or 0.0)
-                    two_c = float(it.get("downRegulationTwoCoded", 0.0) or 0.0)
-                    tot_down = zero_c + one_c + two_c
-                    if tot_down > 0:
-                        active_list.append({
-                            "hour": it.get("hour"),
-                            "down_mw": tot_down,
-                            "zero_coded": zero_c,
-                            "delivered": float(it.get("downRegulationDelivered", 0.0) or 0.0)
-                        })
+                zero_c = float(it.get("downRegulationZeroCoded", 0.0) or 0.0)
+                one_c = float(it.get("downRegulationOneCoded", 0.0) or 0.0)
+                two_c = float(it.get("downRegulationTwoCoded", 0.0) or 0.0)
+                tot_down = zero_c + one_c + two_c
+                if tot_down > 0:
+                    active_list.append({
+                        "hour": it.get("hour"),
+                        "down_mw": tot_down,
+                        "zero_coded": zero_c,
+                        "delivered": float(it.get("downRegulationDelivered", 0.0) or 0.0)
+                    })
             if active_list:
                 res["yat_active"] = True
                 res["total_down_mw"] = round(sum(a["down_mw"] for a in active_list), 1)

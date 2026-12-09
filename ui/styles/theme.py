@@ -253,9 +253,15 @@ def render_page_header(title: str, subtitle: str, icon: str = "", border: bool =
         st.caption(subtitle)
 
 
-def render_section_header(text: str):
-    """Bölüm başlığı şeridi."""
-    st.markdown(f"<div class='section-header'>{text}</div>", unsafe_allow_html=True)
+def render_section_header(text: str, subtitle: str | None = None):
+    """Bölüm başlığı şeridi (subtitle opsiyonel, geriye dönük uyumlu)."""
+    if subtitle:
+        st.markdown(
+            f"<div class='section-header'>{text}<div style='font-size: 12px; font-weight: 500; opacity: 0.75; margin-top: 2px;'>{subtitle}</div></div>",
+            unsafe_allow_html=True,
+        )
+    else:
+        st.markdown(f"<div class='section-header'>{text}</div>", unsafe_allow_html=True)
 
 
 def render_metric_card(label: str, value: str, unit: str = "", color: str = "blue", subtitle: str | None = None):

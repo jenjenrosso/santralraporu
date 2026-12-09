@@ -607,7 +607,7 @@ def preview_single_interval_major_overlap(
         "aktif_turbin_sayisi": int(rec["major_aktif_turbin_sayisi"]),
         "aktif_turbinler": str(rec["major_aktif_turbinler"]),
         "major_potansiyel_mwh": float(rec["major_potansiyel_mwh"]),
-        "emre_amade_possible_mw": float(rec["emre_amade_possible_mw"]) if pd.notna(rec["emre_amade_possible_mw"]) else float(possible_mw),
+        "emre_amade_possible_mw": float(rec["emre_amade_possible_mw"]) if pd.notna(rec["emre_amade_possible_mw"]) else float(possible_mwh),
         "major_cakisma_dusum_mwh": float(rec["major_cakisma_dusum_mwh"]),
         "net_talimat_kayip_mwh": float(rec["net_talimat_kayip_mwh"]),
         "yontem": str(rec["major_hesap_yontemi"]),

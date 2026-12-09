@@ -22,14 +22,15 @@ def test_loader_unique_module_naming():
     assert name1 != name2, "Aynı isimli fakat farklı yoldaki dosyalar farklı modül adı almalıdır!"
 
 def test_loader_executes_isolated_module():
-    """Loader'ın geçici bir test görünümünü başarıyla yükleyip çalıştırdığını doğrular."""
-    with tempfile.NamedTemporaryFile(suffix=".py", mode="w", delete=False, encoding="utf-8") as f:
+    """Loader'ın repo-içi geçici bir test görünümünü başarıyla yükleyip çalıştırdığını doğrular."""
+    import tempfile as _tf
+    fd, temp_path = _tf.mkstemp(prefix="tmp_loader_probe_", suffix=".py", dir="views")
+    os.close(fd)
+    with open(temp_path, "w", encoding="utf-8") as f:
         f.write("""
 def render(msg="ok"):
     return f"LOADED: {msg}"
 """)
-        temp_path = f.name
-
     try:
         res = render_view(temp_path, msg="hello")
         assert res == "LOADED: hello", "render_view çıktısı beklenen değerle eşleşmeli."
