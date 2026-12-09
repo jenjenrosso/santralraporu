@@ -164,18 +164,33 @@ def load_summary_context(need_scada=False):
 
     df_daily_sub = df_daily[(df_daily['Date'] >= start_date) & (df_daily['Date'] <= end_date)].copy()
 
-    # Hızlı sıcaklık ortalaması: SCADA'nın tamamını yüklemek yerine tek kolondan diskten oku (0.05s, 4 MB)
+    # Hızlı sıcaklık ortalaması: merkezi kolon tespiti + seçili tarih filtresi.
+    # SCADA'nın tamamını yüklemek yerine time+temp kolonları diskten okunur.
     avg_temp = 15.0
+    avg_temp_is_default = True
     try:
         from config.data_paths import oku_scada
+        from loaders.column_resolver import resolve_scada_columns
         scada_p = str(oku_scada(active_plant))
         if os.path.exists(scada_p):
             import pyarrow.parquet as pq
-            scada_file = pq.ParquetFile(scada_p)
-            temp_cols = [c for c in scada_file.schema.names if any(k in c.lower() for k in ['ambient temp', 'dış ortam', 'sicaklik', 'temperature']) and not any(ex in c.lower() for ex in ['phase', 'bearing', 'gear', 'gen'])]
-            if temp_cols:
-                _t_series = pd.read_parquet(scada_p, columns=[temp_cols[0]])[temp_cols[0]]
-                avg_temp = float(_t_series.dropna().mean())
+            _names = pq.ParquetFile(scada_p).schema.names
+            _sch = resolve_scada_columns(_names, plant_id=active_plant)
+            _temp_col = _sch.temp_col
+            _time_col_p = _sch.time_col
+            if _temp_col and _temp_col in _names and _time_col_p and _time_col_p in _names:
+                _s_ts = pd.Timestamp(start_date)
+                _e_ts = pd.Timestamp(end_date) + pd.Timedelta(days=1)
+                _t = pd.read_parquet(
+                    scada_p,
+                    columns=[_time_col_p, _temp_col],
+                    filters=[(_time_col_p, ">=", _s_ts), (_time_col_p, "<", _e_ts)],
+                )
+                if not _t.empty:
+                    _v = pd.to_numeric(_t[_temp_col], errors="coerce").dropna()
+                    if not _v.empty:
+                        avg_temp = float(_v.mean())
+                        avg_temp_is_default = False
     except Exception as e_t:
         logger.debug("Ortalama sicaklik okunamadi: %s", e_t)
 
@@ -212,6 +227,7 @@ def load_summary_context(need_scada=False):
         'min_data_date': min_data_date,
         'max_data_date': max_data_date,
         'avg_temp': avg_temp,
+        'avg_temp_is_default': avg_temp_is_default,
         'total_days': total_days,
         'date_str': date_str,
         'period_hours': period_hours,

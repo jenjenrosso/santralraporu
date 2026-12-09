@@ -213,10 +213,23 @@ def main():
         return
 
     density_badge_html = ""
-    avg_temp = ctx.get('avg_temp', 14.9)
+    avg_temp = ctx.get('avg_temp', 15.0)
+    _temp_default = bool(ctx.get('avg_temp_is_default', False))
+    # Secili santralin gercek ortalama hub+arazi rakim (m); meta yoksa 550.0 yedegi korunur.
+    _alt_vals = []
+    try:
+        for _tm in (plant_meta or {}).values():
+            if isinstance(_tm, dict) and _tm.get('total_hub_altitude_m') is not None:
+                _af = float(_tm.get('total_hub_altitude_m'))
+                if _af > 0:
+                    _alt_vals.append(_af)
+    except Exception:
+        _alt_vals = []
+    hub_alt = float(sum(_alt_vals) / len(_alt_vals)) if _alt_vals else 550.0
     if use_density:
-        avg_rho = calculate_air_density(avg_temp, hub_altitude_m=550.0)
-        density_badge_html = f"<div style='margin-top: 6px; font-size: 11.5px; color: #38bdf8;'>⚡ <strong>IEC 61400-12-1 Hava Yoğunluğu Düzeltmesi: AKTİF</strong> (Dönem Ort. Sıcaklık: <strong>{avg_temp:.1f}°C</strong> · Ort. Yoğunluk: <strong>{avg_rho:.3f} kg/m³</strong>)</div>"
+        avg_rho = calculate_air_density(avg_temp, hub_altitude_m=hub_alt)
+        _temp_lbl = f"{avg_temp:.1f}°C (varsayılan)" if _temp_default else f"{avg_temp:.1f}°C"
+        density_badge_html = f"<div style='margin-top: 6px; font-size: 11.5px; color: #38bdf8;'>⚡ <strong>IEC 61400-12-1 Hava Yoğunluğu Düzeltmesi: AKTİF</strong> (Dönem Ort. Sıcaklık: <strong>{_temp_lbl}</strong> · Rakım: <strong>{hub_alt:.0f} m</strong> · Ort. Yoğunluk: <strong>{avg_rho:.3f} kg/m³</strong>)</div>"
 
     st.markdown(f"""<div style='background: #0d2240; padding: 12px 18px; border-radius: 8px; border-left: 4px solid #F47B20; margin-bottom: 18px; display: flex; justify-content: space-between; align-items: center;'><div><div style='color: #ffffff; font-size: 13px;'><strong>📅 İncelenen Veri Aralığı:</strong> <span style='color: #38bdf8; font-weight: bold;'>{date_str}</span></div>{density_badge_html}</div><div style='color: #94a3b8; font-size: 12px; text-align: right;'>Aktif Santral: <span style='color: #F47B20; font-weight: bold;'>{active_plant}</span></div></div>""", unsafe_allow_html=True)
 
