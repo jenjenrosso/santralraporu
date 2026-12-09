@@ -133,10 +133,12 @@ def load_scada_for_plant(plant_name: str, start_date: str = None,
 
 
 def load_event_for_plant(plant_name: str, start_date: str = None,
-                         end_date: str = None) -> Optional[pd.DataFrame]:
+                         end_date: str = None, apply_overrides: bool = True) -> Optional[pd.DataFrame]:
     """
     SADECE seçili santral için Olay (Event) parquet verisini döner.
     Varsayılan pencere SCADA ile aynıdır (YTD).
+    `apply_overrides=False` iken majör duruş ezmesi atlanır (ham okuma);
+    çağıran, gerçekten event kullanan sekmede override uygular.
     """
     from config.data_paths import oku_event as _dp_oku_event
     event_path = str(_dp_oku_event(plant_name))
@@ -149,11 +151,12 @@ def load_event_for_plant(plant_name: str, start_date: str = None,
 
     try:
         df_ev = load_parquet_cached(event_path, start_date=start_date, end_date=end_date, copy=True)
-        try:
-            from services.major_downtime_service import apply_major_downtime_overrides
-            df_ev = apply_major_downtime_overrides(df_ev, plant_name)
-        except Exception as ex_maj:
-            logger.debug("Majör duruş ezme adımı atlandı (%s): %s", plant_name, ex_maj)
+        if apply_overrides:
+            try:
+                from services.major_downtime_service import apply_major_downtime_overrides
+                df_ev = apply_major_downtime_overrides(df_ev, plant_name)
+            except Exception as ex_maj:
+                logger.debug("Majör duruş ezme adımı atlandı (%s): %s", plant_name, ex_maj)
         return df_ev
 
     except Exception as ex_event:

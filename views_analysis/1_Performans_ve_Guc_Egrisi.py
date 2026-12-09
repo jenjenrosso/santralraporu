@@ -92,6 +92,32 @@ active_perf_tab = render_horizontal_tabs(
 st.markdown("<div style='margin-bottom: 14px;'></div>", unsafe_allow_html=True)
 st.session_state['perf_active_tab_nav'] = active_perf_tab
 
+# Lazy event override: sidebar ham event yükler (ucuz parquet okuma); majör
+# ezme yalnızca gerçekten event kullanan sekmede bir kez uygulanır. Power
+# Curve ve diğer SCADA-sekmeler bu bloğu hiç beklemez.
+_EVENT_TABS_NEED_OVERRIDE = frozenset({
+    "📊 Türbin Bazlı Performans Tablosu",
+    "🧭 Kuzey Ayarı ve Yaw Gear & Yaw Ring Monitoring (Deneysel)",
+})
+if active_perf_tab in _EVENT_TABS_NEED_OVERRIDE:
+    try:
+        from services.plant_data_service import load_event_for_plant as _ld_ev_an
+        from services.major_downtime_service import apply_major_downtime_overrides as _apply_ov_an
+        _ev_an = st.session_state.get('df_event')
+        if _ev_an is None or getattr(_ev_an, 'empty', True):
+            try:
+                _ev_an = _ld_ev_an(active_plant, apply_overrides=False)
+                if _ev_an is not None:
+                    st.session_state['df_event'] = _ev_an
+            except Exception:
+                _ev_an = None
+        if _ev_an is not None and not getattr(_ev_an, 'empty', True) and not dict(getattr(_ev_an, 'attrs', {}) or {}).get("major_overrides_applied"):
+            st.session_state['df_event'] = _apply_ov_an(_ev_an, active_plant)
+            df_event_raw = st.session_state.get('df_event', df_event_raw)
+    except Exception:
+        # Sessiz geç: event'siz de tablo SCADA ile render olur.
+        pass
+
 # Kendi zaman penceresini / tam geçmiş SCADA verisini kullanan alt görünümler:
 # bu görünümlerde üstteki genel sıcaklık/tarih filtreleri gizlenir ve kullanılmayan
 # filo snapshot hesabı tamamen atlanır.

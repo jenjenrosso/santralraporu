@@ -329,12 +329,21 @@ def render_sidebar_analysis() -> str:
 
         _cur_an_page = st.session_state.get('an_menu_radio', "📈 Performans ve Güç Eğrisi")
         _need_an_scada = (_cur_an_page != "🛡️ Değişiklik & Denetim Logları")
-        _need_an_event = (_cur_an_page == "📈 Performans ve Güç Eğrisi")
+        # Event yalnızca gerçekten kullanan sekme açıkken yüklenir (ham okuma;
+        # majör override'u ilgili sekme lazy uygular). Power Curve açılırken
+        # apply_major_downtime_overrides hiç beklemez.
+        _perf_tab_now = st.session_state.get('perf_active_tab_nav')
+        _EVENT_TABS_AN = {
+            "📊 Türbin Bazlı Performans Tablosu",
+            "🧭 Kuzey Ayarı ve Yaw Gear & Yaw Ring Monitoring (Deneysel)",
+        }
+        _need_an_event = (_cur_an_page == "📈 Performans ve Güç Eğrisi") and ((_perf_tab_now in _EVENT_TABS_AN) if _perf_tab_now else True)
         render_plant_selector_and_load_data(
             key_suffix="an",
             load_data=_need_an_scada or _need_an_event,
             load_scada=_need_an_scada,
             load_event=_need_an_event,
+            apply_event_overrides=False,
         )
 
         an_menu_items = [

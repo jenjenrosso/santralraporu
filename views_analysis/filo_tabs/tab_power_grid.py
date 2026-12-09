@@ -25,7 +25,8 @@ def render_power_grid(
     get_sorted_turbines_fn,
     turb_net_map: dict = None,
     use_density: bool = None,
-    removed_abnormal_rows: int = 0
+    removed_abnormal_rows: int = 0,
+    already_cleaned: bool = False,
 ):
     _plant_grid = st.session_state.get('selected_plant') or get_default_plant_id()
     _first_t = turbines[0] if turbines else "WTG01"
@@ -70,18 +71,24 @@ def render_power_grid(
 
     # Birleşik çizim şartları (tek merkezli pipeline ile aynı): YAT + saf-normal.
     # run ≥ 599 ve p > 0 aşağıda türbin döngüsünde uygulanır.
+    # Snapshot'tan gelen veri (`already_cleaned=True`) zaten YAT + saf-normal
+    # (+şüpheli kısıntı) temizlidir; yeniden filtreleme yalnızca ek tarama
+    # maliyetidir ve idempotent olduğu için atlanır.
     from services.performance_pipeline import resolve_session_flags, apply_pure_normal_filter, filter_full_operation_slices
     _s_dens, _s_curt, _s_pure = resolve_session_flags()
     _grid_base = df_scada_filtered
     _tcol_grid = next((c for c in _grid_base.columns if pd.api.types.is_datetime64_any_dtype(_grid_base[c])), None)
     _plant_grid = st.session_state.get('selected_plant') or get_default_plant_id()
-    if _s_curt and _tcol_grid is not None and not _grid_base.empty:
+    if not already_cleaned and _s_curt and _tcol_grid is not None and not _grid_base.empty:
         from data_processor import filter_curtailment_scada as _fcs_grid
         _n0 = len(_grid_base)
         _grid_base = _fcs_grid(_grid_base, time_col=_tcol_grid, plant_name=_plant_grid)
         if _n0 != len(_grid_base):
             st.caption(f"⚡ YAT filtresi aktif: {(_n0 - len(_grid_base)):,} talimat dilimi ızgaradan çıkarıldı.")
-    _grid_base, _extra_removed = apply_pure_normal_filter(_grid_base, enabled=_s_pure)
+    if not already_cleaned:
+        _grid_base, _extra_removed = apply_pure_normal_filter(_grid_base, enabled=_s_pure)
+    else:
+        _extra_removed = 0
     _total_pure_removed = int(removed_abnormal_rows or 0) + int(_extra_removed or 0)
     if _total_pure_removed > 0:
         st.caption(f"🛡️ Saf-normal filtre aktif: {_total_pure_removed:,} arızalı/kısıtlı dilim elendi.")

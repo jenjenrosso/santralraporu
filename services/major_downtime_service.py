@@ -20,6 +20,7 @@ from __future__ import annotations
 import datetime
 import logging
 import os
+import time
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
@@ -804,8 +805,35 @@ def _compute_effective_record_values(
         lost_kwh = float(manual_val)
         lost_kwh_iec = float(manual_val)
         loss_source = "Manuel Giriş"
-    elif bool(int(row.get("is_ongoing") or 0)) or not row.get("loss_source"):
-        # Devam eden kayıtlarda güncel saate kadar dinamik hesapla
+    elif bool(int(row.get("is_ongoing") or 0)):
+        # Devam eden kayıtlar: 5-dk TTL önbellek (ucu `now` ile uzar; sayfa
+        # yenilemelerinde parquet tekrar okunmaz).
+        _ock = (str(row.get("plant_id")), str(row.get("turbine")),
+                str(row.get("start_ts")), str(row.get("event_type")),
+                str(power_limit_kw))
+        _now_m = time.monotonic()
+        _ohit = _ONGOING_LOSS_CACHE.get(_ock)
+        if _ohit is not None and _now_m < float(_ohit[0]):
+            lost_kwh, lost_kwh_iec, loss_source = _ohit[1]
+        else:
+            calc = compute_major_downtime_loss(
+                str(row["plant_id"]),
+                str(row["turbine"]),
+                start_ts,
+                end_ts,
+                power_limit_kw=power_limit_kw,
+            )
+            lost_kwh = float(calc["lost_kwh"])
+            lost_kwh_iec = float(calc.get("lost_kwh_iec", lost_kwh))
+            loss_source = str(calc["source"])
+            try:
+                if len(_ONGOING_LOSS_CACHE) >= 512:
+                    _ONGOING_LOSS_CACHE.pop(next(iter(_ONGOING_LOSS_CACHE)))
+                _ONGOING_LOSS_CACHE[_ock] = (_now_m + 300.0, (lost_kwh, lost_kwh_iec, loss_source))
+            except Exception:
+                pass
+    elif not row.get("loss_source"):
+        # Kaynağı hesaplanmamış kapalı kayıt: tek seferlik dinamik hesapla.
         calc = compute_major_downtime_loss(
             str(row["plant_id"]),
             str(row["turbine"]),
@@ -889,6 +917,34 @@ def apply_major_downtime_overrides(
 
     synthetic_rows: List[Dict[str, Any]] = []
     cur_now = now_dt or _istanbul_now()
+
+    # Hızlı yol: taban event aralığıyla kesişmeyen majör kayıtları döngüye sokma
+    # (Bandırma'nın 163 eski kaydı için 163× kopya/hesap kalkar). Ucu açık
+    # (ongoing/end_ts yok) kayıtlar her zaman adaydır; taban boşsa eleme yok.
+    if not base_df.empty and "Time from" in base_df.columns and "Time to" in base_df.columns:
+        try:
+            _ov_min = base_df["Time from"].min()
+            _ov_max = base_df["Time to"].max()
+        except Exception:
+            _ov_min, _ov_max = None, None
+        if _ov_min is not None and _ov_max is not None and pd.notna(_ov_min) and pd.notna(_ov_max):
+            def _m_overlaps(_r) -> bool:
+                try:
+                    _s = pd.to_datetime(_r.get("start_ts"), errors="coerce")
+                    if pd.isna(_s):
+                        return True
+                    if bool(int(_r.get("is_ongoing") or 0)) or not str(_r.get("end_ts") or "").strip():
+                        return True
+                    _e = pd.to_datetime(_r.get("end_ts"), errors="coerce")
+                    if pd.isna(_e):
+                        return True
+                    return not (_e <= _ov_min or _s >= _ov_max)
+                except Exception:
+                    return True
+            try:
+                df_major = df_major[df_major.apply(_m_overlaps, axis=1)]
+            except Exception:
+                pass
 
     for _, m_row in df_major.iterrows():
         m_dict = m_row.to_dict()
@@ -1031,39 +1087,103 @@ def get_major_downtimes_summary_for_period(
     start_date: Any,
     end_date: Any,
     now_dt: Optional[datetime.datetime] = None,
+    use_cache: bool = True,
 ) -> pd.DataFrame:
     """
     Yönetici Özeti için ağır SCADA/Event Parquet yüklemeden doğrudan major_downtimes.db'den
     seçili dönemle kesişen majör duruş özet tablosunu (dönem içi kırpılmış saat & kayıp) üretir.
+
+    Hızlı yol: dönemle kesişmeyen kayıtlar 0 ms'de elenir; dönemin tamamen içinde
+    kalan kapalı kayıtlar için DB'deki hazır kayıp doğrudan kullanılır (compute
+    çalışmaz). Yalnızca dönem sınırını kesen veya devam eden kayıtlarda kesit
+    hesabı yapılır. Sonuçlar
+    (plant, start, end, major_db_mtime, scada_mtime, om_mtime) anahtarıyla
+    TTL önbelleğinde tutulur.
     """
+    p_start = pd.Timestamp(start_date)
+    p_end = pd.Timestamp(end_date) + pd.Timedelta(days=1)
+
+    def _mtime_of(getter, *args) -> float:
+        try:
+            return float(os.path.getmtime(str(getter(*args))))
+        except Exception:
+            return 0.0
+
+    _cache_key = None
+    if use_cache:
+        try:
+            from repositories.major_downtime_repo import _db_path as _mdb_path_fn  # type: ignore
+            _mdb = str(_mdb_path_fn())
+        except Exception:
+            try:
+                from config.data_paths import oku_ortak as _oo
+                _mdb = str(_oo("major_downtimes.db"))
+            except Exception:
+                _mdb = ""
+        try:
+            from config.data_paths import oku_scada as _os, oku_ortak as _oo2
+            _sm = _mtime_of(_os, plant_name)
+            _om = _mtime_of(_oo2, "open_meteo_cache.parquet")
+        except Exception:
+            _sm, _om = 0.0, 0.0
+        try:
+            _mm = float(os.path.getmtime(_mdb)) if _mdb and os.path.exists(_mdb) else 0.0
+        except Exception:
+            _mm = 0.0
+        _cache_key = (str(plant_name), p_start.isoformat(), p_end.isoformat(), _mm, _sm, _om)
+        _hit = _SUMMARY_CACHE.get(_cache_key)
+        if _hit is not None:
+            try:
+                _exp, _dfc = _hit
+                if time.monotonic() < float(_exp) and _dfc is not None:
+                    return _dfc.copy()
+            except Exception:
+                pass
+
     df_m = list_major_downtimes(plant_id=plant_name, include_archived=False)
     if df_m.empty:
         return pd.DataFrame()
 
-    p_start = pd.Timestamp(start_date)
-    p_end = pd.Timestamp(end_date) + pd.Timedelta(days=1)
     cur_now = now_dt or _istanbul_now()
 
     rows: List[Dict[str, Any]] = []
     for rd in df_m.to_dict("records"):
-        eff = _compute_effective_record_values(rd, now_dt=cur_now)
-        m_s, m_e = eff["start_ts"], eff["end_ts"]
-        if m_e <= p_start or m_s >= p_end:
+        # Hızlı yol: kesişme kontrolü önce (eski yıllar 0 ms'de elenir, hesap yok).
+        try:
+            _ms0 = pd.to_datetime(rd.get("start_ts"), errors="coerce")
+        except Exception:
+            continue
+        if pd.isna(_ms0):
+            continue
+        _me0 = resolve_effective_end(rd, now_dt=cur_now)
+        if _me0 <= p_start or _ms0 >= p_end:
             continue
 
-        clip_s = max(m_s, p_start)
-        clip_e = min(m_e, p_end)
+        clip_s = max(_ms0, p_start)
+        clip_e = min(_me0, p_end)
         clip_hours = max(0.0, (clip_e - clip_s).total_seconds() / 3600.0)
-        tot_hours = max(1e-6, eff["duration_min"] / 60.0)
-        # Dönem kesiti gerçek kayıpla hesaplanır (doğrusal saat oranı yalnızca yedek).
-        try:
-            _clip_calc = compute_major_downtime_loss(
-                str(rd["plant_id"]), str(rd["turbine"]),
-                clip_s, clip_e, power_limit_kw=eff.get("power_limit_kw"),
-            )
-            clip_mwh = float(_clip_calc["lost_kwh"]) / 1000.0
-        except Exception:
-            clip_mwh = (eff["lost_kwh"] / 1000.0) * min(1.0, clip_hours / tot_hours)
+
+        is_open = bool(int(rd.get("is_ongoing") or 0))
+        _has_src = bool(str(rd.get("loss_source") or "").strip())
+        if not is_open and _has_src and clip_s == _ms0 and clip_e == _me0:
+            # Dönemin tamamen içinde kalan kapalı kayıt: DB'deki hazır değer.
+            eff = _compute_effective_record_values(rd, now_dt=cur_now)
+            m_s, m_e = eff["start_ts"], eff["end_ts"]
+            tot_hours = max(1e-6, eff["duration_min"] / 60.0)
+            clip_mwh = float(eff["lost_kwh"]) / 1000.0
+        else:
+            eff = _compute_effective_record_values(rd, now_dt=cur_now)
+            m_s, m_e = eff["start_ts"], eff["end_ts"]
+            tot_hours = max(1e-6, eff["duration_min"] / 60.0)
+            # Dönem kesiti gerçek kayıpla hesaplanır (doğrusal saat oranı yalnızca yedek).
+            try:
+                _clip_calc = compute_major_downtime_loss(
+                    str(rd["plant_id"]), str(rd["turbine"]),
+                    clip_s, clip_e, power_limit_kw=eff.get("power_limit_kw"),
+                )
+                clip_mwh = float(_clip_calc["lost_kwh"]) / 1000.0
+            except Exception:
+                clip_mwh = (eff["lost_kwh"] / 1000.0) * min(1.0, clip_hours / tot_hours)
 
         is_der = bool(eff.get("is_derate"))
         lim_kw = eff.get("power_limit_kw")
@@ -1086,7 +1206,27 @@ def get_major_downtimes_summary_for_period(
                 "Hesap Kaynağı": eff["loss_source"],
             }
         )
-    return pd.DataFrame(rows)
+    _out_df = pd.DataFrame(rows)
+    if _cache_key is not None:
+        _summary_cache_store(_cache_key, _out_df)
+    return _out_df
+
+
+_SUMMARY_CACHE: Dict[tuple, tuple] = {}
+_SUMMARY_TTL_SEC = 120.0
+_SUMMARY_CACHE_MAX = 64
+
+
+_ONGOING_LOSS_CACHE: Dict[tuple, tuple] = {}
+
+
+def _summary_cache_store(key: tuple, df: "pd.DataFrame") -> None:
+    try:
+        if len(_SUMMARY_CACHE) >= _SUMMARY_CACHE_MAX:
+            _SUMMARY_CACHE.pop(next(iter(_SUMMARY_CACHE)))
+        _SUMMARY_CACHE[key] = (time.monotonic() + _SUMMARY_TTL_SEC, df.copy())
+    except Exception:
+        pass
 
 
 def parse_major_downtimes_excel(file_obj: Any) -> Tuple[pd.DataFrame, List[str]]:

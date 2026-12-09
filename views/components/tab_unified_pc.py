@@ -119,6 +119,9 @@ def render(**ctx):
             turb_net_map=_net,
             use_density=ctx.get('use_density', True),
             removed_abnormal_rows=ctx.get('removed_abnormal_rows', 0),
+            # ctx.df_scada_filtered snapshot-çıktısıdır (YAT + saf-normal temizli);
+            # ızgarada yeniden filtreleme yapılmaz.
+            already_cleaned=True,
         )
     elif sel == PC_UNIFIED_OPTS[1]:
         from views.components.tab_power_curve import render as render_single

@@ -31,10 +31,12 @@ HEADER_PLANT_KEY = "header_active_plant"
 HEADER_PLANT_PENDING = "_hdr_plant_pending"
 
 
-def render_plant_selector_and_load_data(key_suffix: str, load_data: bool = True, load_scada: bool = True, load_event: bool = True) -> str:
+def render_plant_selector_and_load_data(key_suffix: str, load_data: bool = True, load_scada: bool = True, load_event: bool = True, apply_event_overrides: bool = True) -> str:
     """
     Renders the plant dropdown or display, detects plant changes,
     and delegates SCADA + Event Parquet data loading to PlantDataService.
+    `apply_event_overrides=False` iken event ham okunur (majör ezme atlanır);
+    gerçekten event kullanan sekme override'u kendisi uygular.
     Returns the active plant name.
     """
     if not load_data:
@@ -237,7 +239,7 @@ def render_plant_selector_and_load_data(key_suffix: str, load_data: bool = True,
                 st.session_state.pop('df_scada_recent', None)
 
         if load_event:
-            df_event = load_event_for_plant(active_plant)
+            df_event = load_event_for_plant(active_plant, apply_overrides=apply_event_overrides)
             if df_event is not None:
                 st.session_state['df_event'] = df_event
             else:
