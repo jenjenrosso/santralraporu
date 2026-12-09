@@ -61,7 +61,6 @@ FORECAST_VIEW_MAP: Dict[str, str] = {
     "⚡ Türbin Mikro-Üretim Tahmini": "views_forecast/1_Turbin_Mikro_Uretim_Tahmini.py",
     "❄️ Buzlanma & İSG Emniyeti [Deneysel Model]": "views_forecast/2_Buzlanma_ve_ISG_Bakim.py",
     "🎯 Tahmin vs. Gerçekleşen Doğrulama": "views_forecast/3_Tahmin_ve_Gerceklesen_Dogrulama.py",
-    "🌐 NVIDIA FourCastNet (AI Global Tahmin)": "views_forecast/4_NVIDIA_FourCastNet_Tahmin.py",
     "🗺️ ERA5 İklim & Rüzgar Sapma Haritası": "views_forecast/5_ERA5_Ruzgar_Sapma_Haritasi.py",
 }
 

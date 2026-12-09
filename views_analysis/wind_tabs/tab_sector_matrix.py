@@ -240,25 +240,43 @@ def render_sector_matrix_tab(
         # Sektörel Sıralama Tablosu
         st.markdown(f"#### 📋 {selected_mat_turb} — Sektörel Sapma Özeti")
         
-        sec_summary = df_mt.groupby('Sector_Name').agg(
-            Turb_Avg=(ws_col, 'mean'),
-            Farm_Avg=('Farm_Med_Wind', 'mean'),
-            Delta_Avg=(target_metric_col, 'mean'),
-            Rec_Count=(ws_col, 'count')
-        ).reindex(sectors_16_names).dropna().reset_index()
-        
+        if target_metric_col == 'Wind_Delta':
+            sec_summary = df_mt.groupby('Sector_Name').agg(
+                Turb_Avg=(ws_col, 'mean'),
+                Farm_Avg=('Farm_Med_Wind', 'mean'),
+                Delta_Avg=(target_metric_col, 'mean'),
+                Rec_Count=(ws_col, 'count')
+            ).reindex(sectors_16_names).dropna().reset_index()
+            _val_unit = 'm/s'
+            _pos_thr, _neg_thr = 0.5, -0.5
+        else:
+            # Güç metriklerinde türbin/santral ortalaması kW'tır (m/s değil);
+            # başlıklar da buna göre yazılır, Net Sapma seçili birimde kalır.
+            _p_col = act_pow_col if (act_pow_col and act_pow_col in df_mt.columns) else ws_col
+            _f_col = 'Farm_Med_Power' if 'Farm_Med_Power' in df_mt.columns else ws_col
+            sec_summary = df_mt.groupby('Sector_Name').agg(
+                Turb_Avg=(_p_col, 'mean'),
+                Farm_Avg=(_f_col, 'mean'),
+                Delta_Avg=(target_metric_col, 'mean'),
+                Rec_Count=(ws_col, 'count')
+            ).reindex(sectors_16_names).dropna().reset_index()
+            _val_unit = 'kW'
+            _pos_thr, _neg_thr = (50.0, -50.0) if target_metric_col == 'Power_Delta_kW' else (5.0, -5.0)
+
         sec_summary['Status'] = sec_summary['Delta_Avg'].apply(
-            lambda x: "🔴 Santral Üstü (+Sapma)" if x >= 0.5 else ("🔵 Santral Altı (-Sapma / Wake)" if x <= -0.5 else "🟢 Santralle Uyumlu")
+            lambda x: "🔴 Santral Üstü (+Sapma)" if x >= _pos_thr else ("🔵 Santral Altı (-Sapma / Wake)" if x <= _neg_thr else "🟢 Santralle Uyumlu")
         )
-        
+
         sec_summary = sec_summary.sort_values(by='Delta_Avg', ascending=False).reset_index(drop=True)
-        sec_summary.columns = ['Rüzgar Sektörü', f'{selected_mat_turb} Ort. ({metric_unit})', f'Santral Ort. ({metric_unit})', f'Net Sapma ({metric_unit})', 'Kayıt Sayısı', 'Sektör Durumu']
-        
+        sec_summary.columns = ['Rüzgar Sektörü', f'{selected_mat_turb} Ort. ({_val_unit})', f'Santral Ort. ({_val_unit})', f'Net Sapma ({metric_unit})', 'Kayıt Sayısı', 'Sektör Durumu']
+
+        _fmt_val = "{:.2f}" if _val_unit == 'm/s' else "{:,.0f}"
+        _fmt_delta = "{:+.2f}" if metric_unit == 'm/s' else ("{:+.1f}%" if metric_unit == '%' else "{:+,.0f}")
         st.dataframe(
             sec_summary.style.format({
-                f'{selected_mat_turb} Ort. ({metric_unit})': "{:.2f}",
-                f'Santral Ort. ({metric_unit})': "{:.2f}",
-                f'Net Sapma ({metric_unit})': "{:+.2f}",
+                f'{selected_mat_turb} Ort. ({_val_unit})': _fmt_val,
+                f'Santral Ort. ({_val_unit})': _fmt_val,
+                f'Net Sapma ({metric_unit})': _fmt_delta,
                 'Kayıt Sayısı': "{:,} adet"
             }).set_properties(**{'border': '1px solid #e2e8f0'}),
             width="stretch",

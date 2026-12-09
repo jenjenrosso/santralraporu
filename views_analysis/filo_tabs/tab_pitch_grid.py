@@ -99,7 +99,7 @@ def render_pitch_grid(
             st.plotly_chart(fig_pit, width="stretch")
             
             if st.button(f"🔍 {t_name} Pitch Analizine Git ➔", key=f"btn_nav_pit_grid_{t_name}", width="stretch"):
-                st.session_state['nav_page_target'] = "Performans ve Güç Eğrisi"
+                st.session_state['nav_page_target'] = "📈 Performans ve Güç Eğrisi"
                 st.session_state['perf_tab_target'] = "📐 Karşılaştırmalı Pitch Analizi"
                 st.session_state['p_tgt_turb_sel'] = t_name
                 st.rerun()

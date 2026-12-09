@@ -38,7 +38,7 @@ def render_tab_power_curve(
     with col_f1:
         threshold_pct = st.slider("🔴 Minimum Güç Sapma Eşiği (%):", min_value=5.0, max_value=30.0, value=10.0, step=1.0, help="Teorik güç eğrisine göre bu oranın üzerinde üretim kaybı yaşayan türbinler anomali listesine alınır.")
 
-    from utils.date_filter_store import clamp_date_range
+    from utils.date_filter_store import apply_custom_range, clamp_date_range
     default_ab_dates = clamp_date_range(
         st.session_state.get('global_date_picker', (min_date, max_date)),
         min_date,
@@ -71,11 +71,9 @@ def render_tab_power_curve(
     with col_f3:
         wind_speed_range = st.slider("🌪️ Rüzgar Hızı Aralığı (m/s):", min_value=0.0, max_value=25.0, value=(3.0, 25.0), step=0.5, help="Analize dahil edilecek rüzgar hızı aralığı.")
         
-    if selected_dates != default_ab_dates and isinstance(selected_dates, (tuple, list)) and len(selected_dates) >= 1:
-        st.session_state['global_date_picker'] = selected_dates
-        st.session_state['global_start_date'] = selected_dates[0]
-        st.session_state['global_end_date'] = selected_dates[1] if len(selected_dates) == 2 else selected_dates[0]
-        st.rerun()
+    if isinstance(selected_dates, (tuple, list)) and len(selected_dates) == 2:
+        if apply_custom_range(st.session_state, tuple(selected_dates), [], skip_keys=("pc_date_filter",)):
+            st.rerun()
 
     # Tarih filtrelemesi
     if len(selected_dates) == 2:

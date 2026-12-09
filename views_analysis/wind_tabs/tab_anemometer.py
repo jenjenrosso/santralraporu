@@ -268,7 +268,9 @@ def render_anemometer_tab(
     ))
     
     # Yüksek Okuma Noktaları (Kırmızı Üçgenler - WebGL)
-    if total_high_spikes > 0:
+    _show_high = anomaly_filter_type in ("Tümü", "Yüksek Okuma (Over-Reading)")
+    _show_low = anomaly_filter_type in ("Tümü", "Düşük Okuma (Under-Reading)")
+    if total_high_spikes > 0 and _show_high:
         df_high = df_st[high_mask]
         fig_ts.add_trace(go.Scattergl(
             x=df_high[time_col], y=df_high[ws_col],
@@ -279,7 +281,7 @@ def render_anemometer_tab(
         ))
         
     # Düşük Okuma Noktaları (Turuncu Ters Üçgenler - WebGL)
-    if total_low_spikes > 0:
+    if total_low_spikes > 0 and _show_low:
         df_low = df_st[low_mask]
         fig_ts.add_trace(go.Scattergl(
             x=df_low[time_col], y=df_low[ws_col],

@@ -354,8 +354,8 @@ def render(*args, **kwargs):
                         st.success(f"✅ **{_target_rec['olay_adi']}** güncellendi — Yeni termin: **{_next_dl.strftime('%d.%m.%Y')}**")
                         st.rerun()
     st.markdown("<br>", unsafe_allow_html=True)
-    render_section_header("📧 İlgili Temsilciye Özel Otomatik / Manuel E-Posta Bildirimi")
-    with st.expander("✉️ Sorumlu Temsilcilere (İSG, Çevre, IT) Hatırlatma Maili Gönder", expanded=True):
+    render_section_header("🔔 Yaklaşan Termin Hatırlatma Listesi (bu ekranda otomatik e-posta gönderilmez)")
+    with st.expander("✉️ Sorumlu Temsilcilere (İSG, Çevre, IT) Hatırlatma Listesi — e-posta gönderimi bu ekrandan yapılmaz", expanded=True):
         st.markdown("""
 <div style='background: #f8fafc; border-left: 4px solid #F47B20; padding: 12px 16px; border-radius: 6px; margin-bottom: 15px;'>
 <div style='font-size: 13px; color: #1e293b;'>

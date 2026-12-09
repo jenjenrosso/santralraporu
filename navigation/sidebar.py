@@ -436,7 +436,6 @@ def render_sidebar_forecast() -> str:
         ]
         if _is_msk:
             fc_menu_items.extend([
-                "🌐 NVIDIA FourCastNet (AI Global Tahmin)",
                 "🗺️ ERA5 İklim & Rüzgar Sapma Haritası",
             ])
 
@@ -451,7 +450,6 @@ def render_sidebar_forecast() -> str:
                 "⚡ Türbin Mikro-Üretim Tahmini",
                 "❄️ Buzlanma & İSG Emniyeti [Deneysel Model]",
                 "🎯 Tahmin vs. Gerçekleşen Doğrulama",
-                "🌐 NVIDIA FourCastNet (AI Global Tahmin)",
                 "🗺️ ERA5 İklim & Rüzgar Sapma Haritası"
             ])
         ]

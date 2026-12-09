@@ -127,12 +127,26 @@ def render():
 
             up_xl = st.file_uploader("Doldurulmuş Parametre Matrisi Excel Yükle (.xlsx)", type=["xlsx"], key="lkp_up_xl")
             if up_xl is not None:
-                if st.button("🚀 Excel Matrisini Sözlüğe İşle", width="stretch", key="lkp_commit_xl"):
+                try:
                     df_up = pd.read_excel(io.BytesIO(up_xl.getvalue()))
-                    counts = repo.save_lookup_matrix_df(df_up, username=username)
-                    log_activity("Varlık ve Ana Veri Merkezi", "Parametre Sözlüğü", "Excel", "📥 Sözlük Excel Yükleme", f"{len(counts)} sütun yüklendi.")
-                    st.success(f"✅ Excel'den {len(counts)} parametre sütunu güncellendi.")
-                    st.rerun()
+                except Exception as exc:
+                    st.error(f"❌ Excel okunamadı: {exc}")
+                    df_up = None
+                if df_up is not None:
+                    if df_up.empty or len(df_up.columns) == 0:
+                        st.warning("Yüklenen Excel boş veya sütun içermiyor; işlem yapılmadı.")
+                    else:
+                        st.caption(f"Önizleme: {len(df_up)} satır × {len(df_up.columns)} sütun — {', '.join([str(c) for c in df_up.columns[:12]])}")
+                        st.dataframe(df_up.head(10), width="stretch", hide_index=True)
+                        _confirm_xl = st.checkbox("Önizlemeyi kontrol ettim, sözlüğe işlemek istiyorum", key="lkp_confirm_xl")
+                        if st.button("🚀 Excel Matrisini Sözlüğe İşle", width="stretch", key="lkp_commit_xl", disabled=not _confirm_xl):
+                            try:
+                                counts = repo.save_lookup_matrix_df(df_up, username=username)
+                                log_activity("Varlık ve Ana Veri Merkezi", "Parametre Sözlüğü", "Excel", "📥 Sözlük Excel Yükleme", f"{len(counts)} sütun yüklendi.")
+                                st.success(f"✅ Excel'den {len(counts)} parametre sütunu güncellendi.")
+                                st.rerun()
+                            except Exception as exc:
+                                st.error(f"❌ Sözlüğe işlenemedi: {exc}")
 
 
 if __name__ == "__main__":

@@ -1,8 +1,9 @@
 import streamlit as st
 """
 Modüler Görünüm Yükleyicisi (Modular View Loader)
-Bu modül, Streamlit sayfalarını 'exec()' kullanmadan, gerçek ve izlenebilir Python modülleri
-olarak belleğe yükler ve 'render()' fonksiyonunu çağırır.
+Bu modül, Streamlit sayfalarını izole bir ModuleType ad alanında
+compile(source, path, "exec") + exec(code, namespace) ile yükler ve
+'render()' fonksiyonunu çağırır (doğrudan eval/kullanıcı girdisi yoktur).
 Böylece tüm hata mesajlarında gerçek dosya adı ve satır numarası görünür.
 """
 

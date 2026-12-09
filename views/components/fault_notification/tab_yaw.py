@@ -38,7 +38,7 @@ def render_tab_yaw(
             help="Model ortalamasından bu dereceden fazla sapan türbinler anomali listesine alınır."
         )
 
-    from utils.date_filter_store import clamp_date_range
+    from utils.date_filter_store import apply_custom_range, clamp_date_range
     default_ab_dates = clamp_date_range(
         default_ab_dates, min_date, max_date, session=st.session_state, widget_key="yaw_anom_date_filter"
     )
@@ -48,11 +48,9 @@ def render_tab_yaw(
     with col_y3:
         yaw_w_range = st.slider("🌪️ Aktif Üretim Rüzgar Aralığı (m/s):", min_value=4.0, max_value=20.0, value=(6.0, 15.0), step=0.5, key="yaw_anom_w_range")
 
-    if selected_yaw_dates != default_ab_dates and isinstance(selected_yaw_dates, (tuple, list)) and len(selected_yaw_dates) >= 1:
-        st.session_state['global_date_picker'] = selected_yaw_dates
-        st.session_state['global_start_date'] = selected_yaw_dates[0]
-        st.session_state['global_end_date'] = selected_yaw_dates[1] if len(selected_yaw_dates) == 2 else selected_yaw_dates[0]
-        st.rerun()
+    if isinstance(selected_yaw_dates, (tuple, list)) and len(selected_yaw_dates) == 2:
+        if apply_custom_range(st.session_state, tuple(selected_yaw_dates), [], skip_keys=("yaw_anom_date_filter",)):
+            st.rerun()
 
     if len(selected_yaw_dates) == 2:
         y_start_d, y_end_d = selected_yaw_dates

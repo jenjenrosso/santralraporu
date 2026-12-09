@@ -343,7 +343,6 @@ def can_access_module(role, module_id, username=None):
 # Yalnızca mskaraoglu kullanıcısına özel sayfalar ve bileşenler
 OWNER_USERNAME = "mskaraoglu"
 OWNER_ONLY_PAGES = (
-    "🌐 NVIDIA FourCastNet (AI Global Tahmin)",
     "🗺️ ERA5 İklim & Rüzgar Sapma Haritası",
 )
 

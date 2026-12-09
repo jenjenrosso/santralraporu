@@ -46,7 +46,7 @@ def render_tab_pitch(
             help="4-9 m/s kısmi yük bölgesinde model medyanına göre bu açıdan fazla sapan (erken kapanan) türbinler anomali sayılır."
         )
 
-    from utils.date_filter_store import clamp_date_range
+    from utils.date_filter_store import apply_custom_range, clamp_date_range
     default_ab_dates = clamp_date_range(
         default_ab_dates, min_date, max_date, session=st.session_state, widget_key="pitch_anom_date_filter"
     )
@@ -56,11 +56,9 @@ def render_tab_pitch(
     with col_p3:
         storm_pitch_w = st.slider("🌪️ Fırtına Bölgesi (m/s):", min_value=12.0, max_value=22.0, value=(13.0, 17.0), step=0.5, key="pitch_anom_storm_w")
 
-    if selected_pitch_dates != default_ab_dates and isinstance(selected_pitch_dates, (tuple, list)) and len(selected_pitch_dates) >= 1:
-        st.session_state['global_date_picker'] = selected_pitch_dates
-        st.session_state['global_start_date'] = selected_pitch_dates[0]
-        st.session_state['global_end_date'] = selected_pitch_dates[1] if len(selected_pitch_dates) == 2 else selected_pitch_dates[0]
-        st.rerun()
+    if isinstance(selected_pitch_dates, (tuple, list)) and len(selected_pitch_dates) == 2:
+        if apply_custom_range(st.session_state, tuple(selected_pitch_dates), [], skip_keys=("pitch_anom_date_filter",)):
+            st.rerun()
 
     if len(selected_pitch_dates) == 2:
         p_start_d, p_end_d = selected_pitch_dates

@@ -344,6 +344,7 @@ def render(**kwargs):
                         _b = float(df_fleet_yaw.loc[df_fleet_yaw['Turbine'] == _t, 'Abs_Yaw_Bias'].iloc[0])
                     except Exception as e:
                         logger.debug("sessiz gecildi [Exception/continue] render: %s", e)
+                        continue
                     if _b < 3.0:
                         continue
                     _n = _edge_map.get(_t)

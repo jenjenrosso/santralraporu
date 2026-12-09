@@ -38,7 +38,7 @@ def render_tab_availability(
     with col_a1:
         avail_threshold = st.slider("🔴 Minimum Utility Availability Eşiği (%):", min_value=70.0, max_value=99.0, value=95.0, step=0.5, help="Bu oranın altında Utility Availability değerine sahip türbinler anomali olarak işaretlenir.")
 
-    from utils.date_filter_store import clamp_date_range
+    from utils.date_filter_store import apply_custom_range, clamp_date_range
     default_avail_dates = clamp_date_range(
         st.session_state.get('global_date_picker', (min_date, max_date)),
         min_date,
@@ -55,11 +55,9 @@ def render_tab_availability(
             key="avail_date_filter"
         )
 
-    if selected_avail_dates != default_avail_dates and isinstance(selected_avail_dates, (tuple, list)) and len(selected_avail_dates) >= 1:
-        st.session_state['global_date_picker'] = selected_avail_dates
-        st.session_state['global_start_date'] = selected_avail_dates[0]
-        st.session_state['global_end_date'] = selected_avail_dates[1] if len(selected_avail_dates) == 2 else selected_avail_dates[0]
-        st.rerun()
+    if isinstance(selected_avail_dates, (tuple, list)) and len(selected_avail_dates) == 2:
+        if apply_custom_range(st.session_state, tuple(selected_avail_dates), [], skip_keys=("avail_date_filter",)):
+            st.rerun()
 
     if len(selected_avail_dates) == 2:
         a_start, a_end = selected_avail_dates
