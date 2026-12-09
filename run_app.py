@@ -29,6 +29,7 @@ def main() -> None:
         print(f"[run_app] AutoSync başlatılamadı: {ex_as}")
 
     snapshot_cmd = [sys.executable, "-m", "services.forecast_snapshot_service", "--daemon"]
+    prewarm_cmd = [sys.executable, "-m", "services.cache_prewarm_service"]
     streamlit_cmd = [
         sys.executable,
         "-m",
@@ -48,11 +49,12 @@ def main() -> None:
         kwargs["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
 
     snap_proc = subprocess.Popen(snapshot_cmd, **kwargs)
+    prewarm_proc = subprocess.Popen(prewarm_cmd, **kwargs)
     st_proc = subprocess.Popen(streamlit_cmd, cwd=str(PROJECT_ROOT))
-    print(f"[run_app] Snapshot daemon PID={snap_proc.pid} | Streamlit PID={st_proc.pid}")
+    print(f"[run_app] Snapshot PID={snap_proc.pid} | PreWarm PID={prewarm_proc.pid} | Streamlit PID={st_proc.pid}")
 
     def _shutdown(*_args):
-        for p in (st_proc, snap_proc):
+        for p in (st_proc, snap_proc, prewarm_proc):
             if p.poll() is None:
                 p.terminate()
         sys.exit(0)
