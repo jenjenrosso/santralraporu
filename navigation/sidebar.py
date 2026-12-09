@@ -166,6 +166,8 @@ def render_sidebar_turbine() -> str:
 
         # Bu sayfalar yalnızca daily_summary.parquet veya kendi hafif servisleriyle çalışır;
         # sidebar'da 150 MB'lık ham scada.parquet'i boşu boşuna RAM'e yüklememelidir.
+        # NOT: tarih filtresi UI'ı bundan bağımsızdır — global aralık kullanan tüm
+        # veri sayfalarında görünür (yalnızca tarihle işi olmayan sayfalarda gizlenir).
         _NO_SCADA_PAGES = {
             '',
             '📊 Filo Özeti',
@@ -177,6 +179,13 @@ def render_sidebar_turbine() -> str:
             'Admin Paneli',
             '🎯 Aksiyon Takibi',
             '🛡️ Değişiklik & Denetim Logları',
+        }
+        _NO_DATE_FILTER_PAGES = {
+            'Veri Yükleme',
+            'Admin Paneli',
+            '🛡️ Değişiklik & Denetim Logları',
+            '⏱️ Gerçek Zamanlı İzleme',
+            '🎯 Aksiyon Takibi',
         }
         _EVENT_ONLY_PAGES = {'Arıza ve Duruş Analizi', 'Otomatik Raporlama'}
         _cur_page = st.session_state.get('sidebar_menu_radio', '')
@@ -240,7 +249,7 @@ def render_sidebar_turbine() -> str:
             menu_title="RAPORLAMA & KPI MENÜSÜ",
             purple_items=_TURBINE_PURPLE,
         )
-        if page not in _NO_SCADA_PAGES:
+        if page not in _NO_DATE_FILTER_PAGES:
             render_date_and_engineering_filters(key_suffix="turb")
 
         render_logout_button(key_suffix="turb")

@@ -1,7 +1,7 @@
 """Saha değişiminde tarih filtresi modunun korunması için birim testler."""
 
 import datetime
-from utils.date_filter_store import resolve_plant_switch_range
+from utils.date_filter_store import month_range, resolve_plant_switch_range
 
 
 def _presets(min_d, max_d):
@@ -62,4 +62,28 @@ def test_custom_aralik_global_date_picker_silinse_de_prev_yedekten_korunur():
     assert res == (datetime.date(2026, 7, 1), datetime.date(2026, 8, 1))
     assert session["active_filter_mode"] == "custom"
     assert "_prev_date_picker_for_switch" not in session
+
+
+def test_month_range_veritabani_sinirlarina_kirpar():
+    min_k, max_k = datetime.date(2026, 1, 1), datetime.date(2026, 11, 27)
+    # Tam iç ay birebir döner
+    assert month_range(2026, 3, min_k, max_k) == (datetime.date(2026, 3, 1), datetime.date(2026, 3, 31))
+    # Şubat artık yıl değil
+    assert month_range(2026, 2, min_k, max_k) == (datetime.date(2026, 2, 1), datetime.date(2026, 2, 28))
+    # Sınır ayları kırpılır
+    assert month_range(2026, 1, min_k, max_k) == (datetime.date(2026, 1, 1), datetime.date(2026, 1, 31))
+    assert month_range(2026, 11, min_k, max_k) == (datetime.date(2026, 11, 1), datetime.date(2026, 11, 27))
+    assert month_range(2026, 12, min_k, max_k) is None
+    assert month_range(2025, 6, min_k, max_k) is None
+    # Geçersiz ay reddedilir
+    assert month_range(2026, 0, min_k, max_k) is None
+    assert month_range(2026, 13, min_k, max_k) is None
+
+
+def test_sidebar_ay_izgarasi_sozlesmesi():
+    from pathlib import Path
+    src = (Path(__file__).resolve().parent.parent / "navigation" / "sidebar_data_and_filters.py").read_text(encoding="utf-8")
+    assert "date_year_sel_" in src
+    assert "date_mon_" in src
+    assert "month_range" in src
 

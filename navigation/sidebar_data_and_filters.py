@@ -461,17 +461,33 @@ def render_date_and_engineering_filters(key_suffix: str):
         set_global_range(st.session_state, range_tuple[0], range_tuple[1], mode_name)
         st.rerun()
 
-    _csb1, _csb2 = st.columns(2)
-    with _csb1:
-        if st.button("⚡ Son 24 Saat", width="stretch", type="primary" if _is_24h else "secondary", key=f"g_btn_24h_{key_suffix}"):
-            _apply_preset_date(_range_24h, '24h')
-        if st.button("📅 Son 1 Ay", width="stretch", type="primary" if _is_30d else "secondary", key=f"g_btn_30d_{key_suffix}"):
-            _apply_preset_date(_range_30d, '30d')
-    with _csb2:
-        if st.button("📊 Son 7 Gün", width="stretch", type="primary" if _is_7d else "secondary", key=f"g_btn_7d_{key_suffix}"):
-            _apply_preset_date(_range_7d, '7d')
-        if st.button("🌐 Tüm Veri", width="stretch", type="primary" if _is_all else "secondary", key=f"g_btn_all_{key_suffix}"):
-            _apply_preset_date(_range_all, 'all')
+    # Yıl + ay hızlı seçimi: en üstte yıl, altında 3x4 ay ızgarası, en altta manuel aralık.
+    from utils.date_filter_store import month_range as _month_range
+    _db_years = list(range(_min_d.year, _max_d.year + 1))
+    _cur_r0 = _curr_r[0] if isinstance(_curr_r, (tuple, list)) and len(_curr_r) >= 1 else None
+    _def_year = _cur_r0.year if isinstance(_cur_r0, datetime.date) and _cur_r0.year in _db_years else _max_d.year
+    _year_key = f"date_year_sel_{key_suffix}"
+    if _year_key not in st.session_state or st.session_state.get(_year_key) not in _db_years:
+        st.session_state[_year_key] = _def_year
+    _sel_year = st.selectbox("📅 Yıl:", _db_years, key=_year_key)
+    try:
+        _sel_year = int(_sel_year)
+    except Exception:
+        _sel_year = _def_year
+    _MON_SHORT = ["Oca", "Şub", "Mar", "Nis", "May", "Haz", "Tem", "Ağu", "Eyl", "Eki", "Kas", "Ara"]
+    for _mr in range(4):
+        _mcols = st.columns(3)
+        for _mc in range(3):
+            _m = _mr * 3 + _mc + 1
+            _mrng = _month_range(_sel_year, _m, _min_d, _max_d)
+            _mlab = _MON_SHORT[_m - 1]
+            with _mcols[_mc]:
+                if _mrng is None:
+                    st.button(_mlab, width="stretch", disabled=True, key=f"date_mon_{_sel_year}_{_m:02d}_{key_suffix}")
+                else:
+                    _is_mon = isinstance(_curr_r, (tuple, list)) and len(_curr_r) >= 2 and _curr_r[0] == _mrng[0] and _curr_r[1] == _mrng[1]
+                    if st.button(_mlab, width="stretch", type="primary" if _is_mon else "secondary", key=f"date_mon_{_sel_year}_{_m:02d}_{key_suffix}"):
+                        _apply_preset_date(_mrng, 'custom')
 
     st.markdown("<div style='margin-top: 10px;'></div>", unsafe_allow_html=True)
 

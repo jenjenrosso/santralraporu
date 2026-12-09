@@ -6,7 +6,9 @@ Faz 2 kilidi: sidebar'daki tüm tarih yazımları buradan geçer.
 Yazılan anahtarlar ve değerler birebir korunur; yalnızca yazım
 noktası tekilleşir. Okuma tarafları (view'lar) değişmez.
 """
-from typing import Any, Dict, List, Tuple
+from typing import Any, Dict, List, Optional, Tuple
+import calendar as _calendar
+import datetime as _datetime
 
 # Preset uygulandığında yazılan anahtarlar (sıra korunur)
 PRESET_KEYS_WIDGET = [
@@ -23,6 +25,30 @@ PRESET_KEYS_MIRROR = [
     "avail_date_filter",
     "rep_date_filter",
 ]
+
+
+def month_range(year: int, month: int, min_d: Any, max_d: Any) -> Optional[Tuple[Any, Any]]:
+    """Seçili yılın ayını veritabanı sınırlarına kırparak döndürür.
+
+    Ay tamamen veri aralığının dışındaysa None döner (buton pasifleşir).
+    Saf fonksiyondur; Streamlit bağımlılığı yoktur.
+    """
+    try:
+        y, m = int(year), int(month)
+        if not 1 <= m <= 12:
+            return None
+        first = _datetime.date(y, m, 1)
+        last = _datetime.date(y, m, _calendar.monthrange(y, m)[1])
+    except Exception:
+        return None
+    try:
+        s = max(first, min_d) if min_d is not None else first
+        e = min(last, max_d) if max_d is not None else last
+    except Exception:
+        return None
+    if s is None or e is None or s > e:
+        return None
+    return (s, e)
 
 
 def set_global_range(session: Dict[str, Any], start: Any, end: Any, mode: str) -> Tuple[Any, Any]:
