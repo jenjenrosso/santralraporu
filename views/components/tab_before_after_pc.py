@@ -653,6 +653,112 @@ def render(**ctx):
 
     st.plotly_chart(fig, width="stretch")
 
+    # ── TEAMS WEBHOOK İLE PAYLAŞ (MEVCUT FİLTRE & GRAFİK GÖRSELİ) ──
+    with st.expander("📨 Teams Kanalına Gönder (Mevcut Filtre ile)", expanded=False):
+        from teams_notifier import (
+            get_webhook_for_plant,
+            save_plant_webhook,
+            send_teams_before_after_card,
+        )
+        _plant_lbl = _active_plant_ba or str(active_plant or "Santral")
+        _wh_url, _wh_src = get_webhook_for_plant(_plant_lbl)
+        _src_badge = {
+            "plant": f"🏭 Santrale Özel Webhook (`{_plant_lbl}`)",
+            "global": "🌐 Genel Teams Webhook (santrale özel tanımlı değil)",
+            "none": "⚠️ Kayıtlı Webhook yok — aşağıdan ekleyebilirsiniz",
+        }.get(_wh_src, "")
+        st.caption(f"**Aktif Hedef:** {_src_badge}")
+
+        _tc1, _tc2 = st.columns([2, 1])
+        with _tc1:
+            _teams_note = st.text_input(
+                "Ek Not / Mesaj (Opsiyonel):",
+                value=intervention_note or "",
+                placeholder="Örn: Pitch kalibrasyonu sonrası iyileşme doğrulandı",
+                key=f"ba_teams_note_{_plant_lbl}_{selected_turbine}",
+            )
+        with _tc2:
+            _wh_scope = st.radio(
+                "Webhook Kayıt Kapsamı",
+                ["Santrale Özel", "Genel"],
+                horizontal=True,
+                key=f"ba_wh_scope_{_plant_lbl}",
+            )
+
+        _wh_input = st.text_input(
+            f"Teams Webhook URL ({_plant_lbl} / Genel):",
+            value=_wh_url,
+            type="password",
+            placeholder="https://...powerplatform.com/... veya https://...office.com/webhook/...",
+            key=f"ba_wh_url_{_plant_lbl}",
+        )
+
+        _pc_x_arr = d_pc[d_pc.columns[0]].to_numpy(dtype=float) if (has_theo and d_pc is not None) else None
+        _pc_y_arr = d_pc[d_pc.columns[1]].to_numpy(dtype=float) if (has_theo and d_pc is not None) else None
+        _bef_rng = f"{before_start.strftime('%d.%m.%Y')} → {int_dt.strftime('%d.%m.%Y')}"
+        _aft_rng = f"{int_dt.strftime('%d.%m.%Y')} → {after_end.strftime('%d.%m.%Y')}"
+        _db_str = f"{dev_before:+.2f}%" if pd.notna(dev_before) else "—"
+        _da_str = f"{dev_after:+.2f}%" if pd.notna(dev_after) else "—"
+        _imp_s = f"{improvement:+.2f}%" if pd.notna(improvement) else "—"
+        _eg_s = f"{est_gain:+.1f} MWh/ay" if pd.notna(est_gain) else "—"
+
+        _b1, _b2, _b3 = st.columns([1.2, 1.3, 1.5])
+        with _b1:
+            if st.button("💾 Webhook Kaydet", key=f"ba_wh_save_{_plant_lbl}", width="stretch"):
+                save_plant_webhook(_plant_lbl, _wh_input, as_global=(_wh_scope == "Genel"))
+                st.success("✅ Teams Webhook URL kaydedildi.")
+        with _b2:
+            _do_preview = st.button("👁️ Görsel Önizleme", key=f"ba_wh_prev_{_plant_lbl}_{selected_turbine}", width="stretch")
+        with _b3:
+            _do_send = st.button("📨 Teams'e Gönder", type="primary", key=f"ba_wh_send_{_plant_lbl}_{selected_turbine}", width="stretch")
+
+        if _do_preview or _do_send:
+            from services.before_after_card_renderer import render_before_after_snapshot
+            with st.spinner("Grafik görseli hazırlanıyor..."):
+                _img_bytes, _img_mime = render_before_after_snapshot(
+                    curve_before=curve_before,
+                    curve_after=curve_after,
+                    plant_name=_plant_lbl,
+                    turbine=selected_turbine,
+                    intervention_date_str=intervention_date.strftime("%d.%m.%Y"),
+                    before_days=int(before_days),
+                    after_days=int(after_days),
+                    dev_before=dev_before,
+                    dev_after=dev_after,
+                    improvement=improvement,
+                    est_gain_mwh=est_gain,
+                    pc_x=_pc_x_arr,
+                    pc_y=_pc_y_arr,
+                    use_density=bool(use_density),
+                    note=_teams_note,
+                    max_kb=20,
+                )
+            if _do_preview:
+                st.image(_img_bytes, caption=f"Teams Kart Görseli Önizleme ({len(_img_bytes)/1024:.1f} KB · {_img_mime})", use_container_width=True)
+            if _do_send:
+                _u_obj = st.session_state.get("user") or {}
+                _sender = _u_obj.get("name") or st.session_state.get("username") or ""
+                ok_t, msg_t = send_teams_before_after_card(
+                    plant_name=_plant_lbl,
+                    turbine=selected_turbine,
+                    intervention_date_str=intervention_date.strftime("%d.%m.%Y"),
+                    before_range_str=_bef_rng,
+                    after_range_str=_aft_rng,
+                    dev_before_str=_db_str,
+                    dev_after_str=_da_str,
+                    improvement_str=_imp_s,
+                    est_gain_str=_eg_s,
+                    image_bytes=_img_bytes,
+                    image_mime=_img_mime,
+                    note=_teams_note,
+                    sender_name=_sender,
+                    webhook_url_override=_wh_input,
+                )
+                if ok_t:
+                    st.success(f"✅ {msg_t}")
+                else:
+                    st.error(f"❌ {msg_t}")
+
     # ── DETAYLI TABLO ──
     with st.expander("📋 Bin Bazında Detaylı Karşılaştırma Tablosu", expanded=False):
         if not curve_before.empty and not curve_after.empty:
