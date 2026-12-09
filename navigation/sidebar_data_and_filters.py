@@ -423,7 +423,7 @@ def render_date_and_engineering_filters(key_suffix: str):
                 {'all': _range_all, '30d': _range_30d, '7d': _range_7d, '24h': _range_24h},
                 _min_d,
                 _max_d,
-                default_mode='all',
+                default_mode='30d',
             )
             st.session_state['_date_filter_plant'] = _active_p
 
@@ -433,7 +433,7 @@ def render_date_and_engineering_filters(key_suffix: str):
         _p_mode = str(_pending_dr[2]) if len(_pending_dr) >= 3 and _pending_dr[2] else 'custom'
         _set_gr_pend(st.session_state, _pending_dr[0], _pending_dr[1], _p_mode)
 
-    _curr_r = st.session_state.get('global_date_picker', _range_30d if key_suffix == "an" else (_min_d, _max_d))
+    _curr_r = st.session_state.get('global_date_picker', _range_30d)
     if not isinstance(_curr_r, (tuple, list)) or len(_curr_r) < 2:
         _curr_r = _range_30d if key_suffix == "an" else (_min_d, _max_d)
 
