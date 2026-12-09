@@ -258,7 +258,7 @@ def render() -> None:
                         s_ts = pd.to_datetime(rec["start_ts"])
                         e_ts = resolve_effective_end(rec, now_dt=datetime.datetime.now())
                         lim_kw = rec.get("power_limit_kw") if str(rec.get("event_type") or "Tam Duruş") != "Tam Duruş" else None
-                        calc = compute_major_downtime_loss(rec["plant_id"], rec["turbine"], s_ts, e_ts, power_limit_kw=lim_kw)
+                        calc = compute_major_downtime_loss(rec["plant_id"], rec["turbine"], s_ts, e_ts, power_limit_kw=lim_kw, allow_remote_fetch=True)
                         rec["computed_lost_kwh"] = calc["lost_kwh"]
                         rec["loss_source"] = calc["source"]
                         upsert_major_downtime(rec)
@@ -273,14 +273,14 @@ def render() -> None:
                         st.rerun()
 
             if st.button(
-                "🔄 Tüm Eksik / Open-Meteo / Açık Kayıtları Güncel SCADA ile Toplu Yenile",
+                "🔄 4 Kademeli Kayıp Motoru ile Toplu Yenile (SCADA → Komşu → Open-Meteo → Arşiv)",
                 width="stretch",
                 key="md_btn_bulk_refresh_scada",
-                help="Manuel girilmiş kayıtlara dokunmaz; yalnızca Open-Meteo, Hibrit, Rüzgar Verisi Yok veya Devam Eden kayıtları güncel SCADA verisiyle yeniden hesaplar.",
+                help="Manuel girilmiş kayıtlara dokunmaz; Open-Meteo, Komşu, Hibrit, Rüzgar Verisi Yok, %95 altı kapsamlı veya Devam Eden kayıtları 4 kademeli motorla (gerekirse ERA5 arşivinden uzaktan tamamlayarak) yeniden hesaplar.",
             ):
                 from services.major_downtime_service import refresh_major_downtimes_for_plant
-                with st.spinner("Eksik ve Open-Meteo kayıtları güncel SCADA verisiyle yeniden hesaplanıyor..."):
-                    res_ref = refresh_major_downtimes_for_plant(plant_id=None)
+                with st.spinner("4 kademeli motor çalışıyor: SCADA → Komşu → Open-Meteo → ERA5 arşiv tamamlaması..."):
+                    res_ref = refresh_major_downtimes_for_plant(plant_id=None, force_all=True, allow_remote_fetch=True)
                 st.session_state.pop("df_event", None)
                 st.success(
                     f"✅ Toplu yenileme tamamlandı: **{res_ref['checked']}** kayıt tarandı, "
@@ -414,7 +414,8 @@ def render() -> None:
         # Kaydetmeden önce çakışan/ezilecek ham event önizlemesi + tahmini kayıp önizlemesi
         if end_ts > start_ts:
             calc_prev = compute_major_downtime_loss(
-                sel_plant, sel_turbine, start_ts, end_ts, power_limit_kw=power_limit_kw if is_derate_mode else None
+                sel_plant, sel_turbine, start_ts, end_ts, power_limit_kw=power_limit_kw if is_derate_mode else None,
+                allow_remote_fetch=False,
             )
             if is_derate_mode:
                 st.info(
@@ -460,7 +461,8 @@ def render() -> None:
                         return
 
                 calc_res = compute_major_downtime_loss(
-                    sel_plant, sel_turbine, start_ts, end_ts, power_limit_kw=power_limit_kw if is_derate_mode else None
+                    sel_plant, sel_turbine, start_ts, end_ts, power_limit_kw=power_limit_kw if is_derate_mode else None,
+                    allow_remote_fetch=True,
                 )
                 saved_id = upsert_major_downtime(
                     {

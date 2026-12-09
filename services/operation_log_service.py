@@ -238,7 +238,7 @@ def sync_linked_records_on_create(
         now_ts = pd.Timestamp(datetime.datetime.now()).floor("min")
         calc_end = now_ts if now_ts > s_ts else (s_ts + pd.Timedelta(minutes=10))
         p_lim = maj_power_limit_kw if maj_event_type != "Tam Duruş" else None
-        calc_res = compute_major_downtime_loss(plant_id, str(maj_turbine), s_ts, calc_end, power_limit_kw=p_lim)
+        calc_res = compute_major_downtime_loss(plant_id, str(maj_turbine), s_ts, calc_end, power_limit_kw=p_lim, allow_remote_fetch=True)
         linked_major_id = upsert_major_downtime({
             "plant_id": plant_id,
             "turbine": str(maj_turbine),
@@ -317,6 +317,7 @@ def sync_linked_records_on_update(
                     calc_c = compute_major_downtime_loss(
                         mrec["plant_id"], mrec["turbine"], s_ts_m, e_ts_m,
                         power_limit_kw=float(p_lim_m) if (is_der_m and p_lim_m is not None and pd.notna(p_lim_m)) else None,
+                        allow_remote_fetch=True,
                     )
                     mrec["computed_lost_kwh"] = calc_c["lost_kwh"]
                     if mrec.get("manual_lost_kwh") is None or pd.isna(mrec.get("manual_lost_kwh")):

@@ -7,10 +7,13 @@ Temel İlkeler:
    uygulanır (`apply_major_downtime_overrides`).
 2. Devam eden (`is_ongoing=1`) majör duruşlar için bitiş zamanı otomatik olarak güncel
    saate (`now_dt`) kadar uzatılır.
-3. Kayıp MWh hesabı öncelik sırası (sıfır uydurma):
+3. Kayıp MWh hesabı öncelik sırası (sıfır uydurma) — 4 kademeli rüzgar kaskadı:
    - Kullanıcı manuel değer girdiyse -> `Manuel`
-   - Seçilen aralıkta 10-dk SCADA rüzgarı + türbin güç eğrisi -> `SCADA + Güç Eğrisi`
-   - SCADA henüz yüklenmemiş güncel günler için Open-Meteo ERA5 + güç eğrisi -> `Open-Meteo + Güç Eğrisi`
+   - Kademe 1: hedef türbinin kendi 10-dk SCADA rüzgarı -> `SCADA + Güç Eğrisi`
+   - Kademe 2: 3D en yakın komşu türbin(ler)in 10-dk SCADA rüzgarı -> `Komşu SCADA + Güç Eğrisi`
+   - Kademe 3: yerel Open-Meteo ERA5 saatlik rüzgarı -> `Open-Meteo + Güç Eğrisi`
+   - Ara kademeler birlikte kullanıldıysa `... (Hibrit)`; kapsam <%95 ise `(%XX kapsam)` eki.
+   - Kademe 4 (`allow_remote_fetch=True` ile): arşivden uzaktan ERA5 tamamlama.
 """
 from __future__ import annotations
 
@@ -137,7 +140,11 @@ def _read_scada_wind_series(
     start_ts: pd.Timestamp,
     end_ts: pd.Timestamp,
 ) -> pd.DataFrame:
-    """SCADA veya imputed parquet'ten YALNIZCA ilgili türbin ve zaman/rüzgar sütunlarını okur."""
+    """SCADA veya imputed parquet'ten YALNIZCA ilgili türbin ve zaman/rüzgar sütunlarını okur.
+
+    Turbine filtresi parquet'e itilir (`turb_col == turbine`) ve `use_threads=False`
+    ile düşük RAM'de okunur; üst sınır yarı-açıktır (`< end_ts`).
+    """
     try:
         import pyarrow.parquet as pq
         from config.data_paths import oku_imputed, oku_scada
@@ -177,15 +184,17 @@ def _read_scada_wind_series(
             if not t_col or not turb_col or not w_col:
                 continue
 
-            filters = [(t_col, ">=", start_ts.to_pydatetime()), (t_col, "<=", end_ts.to_pydatetime())]
+            filters = [
+                (t_col, ">=", start_ts.to_pydatetime()),
+                (t_col, "<", end_ts.to_pydatetime()),
+                (turb_col, "==", str(turbine).strip()),
+            ]
             try:
                 read_cols = [t_col, turb_col, w_col] + ([ta_col] if ta_col else [])
-                df_w = pd.read_parquet(str(p), columns=read_cols, filters=filters)
+                df_w = pd.read_parquet(str(p), columns=read_cols, filters=filters, engine="pyarrow")
             except Exception:
                 df_w = pd.read_parquet(str(p), columns=read_cols)
-            if df_w.empty:
-                continue
-            df_w = df_w[df_w[turb_col].astype(str).str.strip() == str(turbine).strip()].copy()
+                df_w = df_w[df_w[turb_col].astype(str).str.strip() == str(turbine).strip()].copy()
             if df_w.empty:
                 continue
             df_w["ts"] = pd.to_datetime(df_w[t_col], errors="coerce")
@@ -198,6 +207,155 @@ def _read_scada_wind_series(
         except Exception as exc:
             logger.debug("SCADA rüzgar okuma atlandı (%s/%s): %s", plant_id, fname, exc)
     return pd.DataFrame()
+
+
+def _scada_time_bounds(plant_id: str) -> Tuple[Optional[pd.Timestamp], Optional[pd.Timestamp]]:
+    """imputed/scada parquet'lerinin kapsadığı [min, max] zaman damgasını döner.
+
+    Satır-grubu istatistikleri üzerinden okunur; dosya yoksa (None, None).
+    """
+    try:
+        import pyarrow.parquet as pq
+        from config.data_paths import oku_imputed, oku_scada
+    except Exception:
+        return None, None
+    bounds_min: Optional[pd.Timestamp] = None
+    bounds_max: Optional[pd.Timestamp] = None
+    for getter in (oku_imputed, oku_scada):
+        try:
+            p = Path(str(getter(plant_id)))
+        except Exception:
+            continue
+        if not p.exists():
+            continue
+        try:
+            pf = pq.ParquetFile(str(p))
+            cols = pf.schema.names
+            t_col = next((c for c in cols if any(k in c.lower() for k in ("pctimestamp", "timestamp", "time", "date"))), None)
+            if not t_col:
+                continue
+            t_idx = cols.index(t_col)
+            for rg in range(pf.num_row_groups):
+                try:
+                    stats = pf.metadata.row_group(rg).column(t_idx).statistics
+                    if stats is None or not stats.has_min_max:
+                        continue
+                    _mn = pd.to_datetime(stats.min, errors="coerce")
+                    _mx = pd.to_datetime(stats.max, errors="coerce")
+                except Exception:
+                    continue
+                if pd.isna(_mn) or pd.isna(_mx):
+                    continue
+                if bounds_min is None or _mn < bounds_min:
+                    bounds_min = _mn
+                if bounds_max is None or _mx > bounds_max:
+                    bounds_max = _mx
+        except Exception as exc:
+            logger.debug("SCADA zaman sınırı okunamadı (%s): %s", plant_id, exc)
+    return bounds_min, bounds_max
+
+
+def _read_neighbor_scada_wind_series(
+    plant_id: str,
+    turbine: str,
+    gap_start: pd.Timestamp,
+    gap_end: pd.Timestamp,
+    neighbors: List[str],
+    scada_bounds: Optional[Tuple[Optional[pd.Timestamp], Optional[pd.Timestamp]]] = None,
+) -> pd.DataFrame:
+    """Boşluk aralığında 3D en yakın komşu türbinlerin 10-dk SCADA rüzgarını okur.
+
+    Her zaman damgasında geçerli (`finite`) rüzgarı olan en yakın komşu seçilir;
+    sıcaklık varsa taşınır, yoksa çağrı tarafı `fill_missing_temp_from_local_cache`
+    uygular. Dönen çerçeve `ts/ws/ta/neighbor` sütunlarını taşır.
+    """
+    if not neighbors or gap_end <= gap_start:
+        return pd.DataFrame()
+    try:
+        import pyarrow.parquet as pq
+        from config.data_paths import oku_imputed, oku_scada
+    except Exception:
+        return pd.DataFrame()
+
+    if scada_bounds is None:
+        scada_bounds = _scada_time_bounds(plant_id)
+    b_min, b_max = scada_bounds
+    # Boşluk SCADA zaman aralığıyla hiç kesişmiyorsa dosyayı bile açma.
+    if b_min is not None and b_max is not None:
+        if gap_end <= b_min or gap_start >= b_max:
+            return pd.DataFrame()
+
+    _ord = {str(n).strip(): i for i, n in enumerate(neighbors)}
+    frames: List[pd.DataFrame] = []
+    for fname, getter in (("imputed.parquet", oku_imputed), ("scada.parquet", oku_scada)):
+        try:
+            p = Path(str(getter(plant_id)))
+        except Exception:
+            continue
+        if not p.exists():
+            continue
+        try:
+            pf = pq.ParquetFile(str(p))
+            cols = pf.schema.names
+            t_col = next((c for c in cols if any(k in c.lower() for k in ("pctimestamp", "timestamp", "time", "date"))), None)
+            turb_col = next((c for c in cols if c.lower() in ("turbine", "türbin", "turbin")), None)
+            ta_col = next((c for c in cols if any(k in c.lower() for k in ("ambienttemp", "ambient temp", "dış ortam", "sicaklik", "temperature")) and not any(ex in c.lower() for ex in ("phase", "bearing", "gear", "gen"))), None)
+            w_col = next(
+                (c for c in cols
+                 if any(k in c.lower() for k in ("wind speed", "windspeed", "wind_speed", "rüzgar hız", "ruzgar hiz", "ws"))
+                 and not any(bad in c.lower() for bad in ("dir", "yön", "yon", "std", "min", "max"))),
+                None,
+            )
+            if not w_col:
+                w_col = next(
+                    (c for c in cols
+                     if any(k in c.lower() for k in ("wind", "rüzgar", "ruzgar"))
+                     and not any(bad in c.lower() for bad in ("dir", "yön", "yon", "std", "min", "max"))),
+                    None,
+                )
+            if not t_col or not turb_col or not w_col:
+                continue
+            read_cols = [t_col, turb_col, w_col] + ([ta_col] if ta_col else [])
+            # 45 günlük bloklar: eski yılların aylık boşluklarında RAM'i sınırlar.
+            blk_s = gap_start
+            while blk_s < gap_end:
+                blk_e = min(blk_s + pd.Timedelta(days=45), gap_end)
+                try:
+                    df_b = pd.read_parquet(
+                        str(p), columns=read_cols,
+                        filters=[(t_col, ">=", blk_s.to_pydatetime()), (t_col, "<", blk_e.to_pydatetime())],
+                        engine="pyarrow",
+                    )
+                except Exception:
+                    blk_s = blk_e
+                    continue
+                if not df_b.empty:
+                    frames.append(df_b.rename(columns={t_col: "_t", turb_col: "_tb", w_col: "_w", **(({ta_col: "_a"}) if ta_col else {})}))
+                    if ta_col is None:
+                        frames[-1]["_a"] = np.nan
+                blk_s = blk_e
+                del df_b
+        except Exception as exc:
+            logger.debug("Komşu SCADA rüzgar okuma atlandı (%s/%s): %s", plant_id, fname, exc)
+        if frames:
+            break  # imputed varsa scada'ya inme
+    if not frames:
+        return pd.DataFrame()
+    df_n = pd.concat(frames, ignore_index=True)
+    del frames
+    df_n["_t"] = pd.to_datetime(df_n["_t"], errors="coerce")
+    df_n["_w"] = pd.to_numeric(df_n["_w"], errors="coerce")
+    df_n["_a"] = pd.to_numeric(df_n["_a"], errors="coerce")
+    df_n["_tb"] = df_n["_tb"].astype(str).str.strip()
+    df_n = df_n.dropna(subset=["_t", "_w"])
+    df_n = df_n[(df_n["_t"] >= gap_start) & (df_n["_t"] < gap_end)]
+    df_n = df_n[df_n["_tb"].isin(set(_ord))]
+    if df_n.empty:
+        return pd.DataFrame()
+    df_n["_rank"] = df_n["_tb"].map(_ord).fillna(10 ** 6).astype(int)
+    df_n = df_n.sort_values(["_t", "_rank"]).drop_duplicates(subset=["_t"], keep="first").sort_values("_t")
+    out = df_n.rename(columns={"_t": "ts", "_w": "ws", "_a": "ta", "_tb": "neighbor"})[["ts", "ws", "ta", "neighbor"]]
+    return out.reset_index(drop=True)
 
 
 def _read_open_meteo_wind_series(
@@ -232,20 +390,96 @@ def _read_open_meteo_wind_series(
         return pd.DataFrame()
 
 
+def _ensure_open_meteo_cache_for_gaps(
+    plant_id: str,
+    gaps: List[Tuple[int, int]],
+) -> int:
+    """Boşlukların takvim yılı bloklarını Open-Meteo ERA5 arşivinden indirip önbelleğe yazar.
+
+    Yalnızca `allow_remote_fetch=True` yolundan çağrılır. Ağ/SSL hatasında çökmez;
+    indirilen saat sayısını döner.
+    """
+    if not gaps:
+        return 0
+    try:
+        from loaders.metadata_loader import load_turbine_metadata
+        from loaders.meteo_service import get_open_meteo_data
+    except Exception as exc:
+        logger.warning("Open-Meteo tamamlayıcı yüklenemedi (%s): %s", plant_id, exc)
+        return 0
+    try:
+        meta_all = load_turbine_metadata() or {}
+        pmeta = meta_all.get(plant_id, {}) if isinstance(meta_all, dict) else {}
+        lats, lons = [], []
+        if isinstance(pmeta, dict):
+            for _tm in pmeta.values():
+                if isinstance(_tm, dict) and _tm.get("latitude") is not None and _tm.get("longitude") is not None:
+                    try:
+                        lats.append(float(_tm.get("latitude")))
+                        lons.append(float(_tm.get("longitude")))
+                    except Exception:
+                        continue
+        if not lats or not lons:
+            logger.warning("Koordinat yok, Open-Meteo tamamlanamadı (%s).", plant_id)
+            return 0
+        lat = float(sum(lats) / len(lats))
+        lon = float(sum(lons) / len(lons))
+    except Exception as exc:
+        logger.warning("Koordinat çözülemedi (%s): %s", plant_id, exc)
+        return 0
+    # Boşlukları yıla göre blokla; gelecek tarihler hariç tutulur.
+    today = pd.Timestamp(_istanbul_now().date()) + pd.Timedelta(days=1)
+    years: Dict[int, List[Tuple[pd.Timestamp, pd.Timestamp]]] = {}
+    for _gs, _ge in gaps:
+        try:
+            s_ts = pd.Timestamp(_gs, unit="s")
+            e_ts = pd.Timestamp(_ge, unit="s")
+        except Exception:
+            continue
+        if e_ts <= s_ts:
+            continue
+        if s_ts >= today:
+            continue
+        e_ts = min(e_ts, today)
+        for _yr in range(s_ts.year, e_ts.year + 1):
+            blk_s = max(s_ts, pd.Timestamp(f"{_yr}-01-01"))
+            blk_e = min(e_ts, pd.Timestamp(f"{_yr + 1}-01-01"))
+            if blk_e > blk_s:
+                years.setdefault(_yr, []).append((blk_s, blk_e))
+    fetched = 0
+    for _yr in sorted(years):
+        blk_s = min(s for s, _ in years[_yr])
+        blk_e = max(e for _, e in years[_yr])
+        try:
+            _df = get_open_meteo_data(plant_id, lat, lon, blk_s, blk_e)
+            if _df is not None and not _df.empty:
+                fetched += int(len(_df))
+        except Exception as exc:
+            logger.warning("Open-Meteo ERA5 indirme hatası (%s %s): %s", plant_id, _yr, exc)
+            continue
+    return fetched
+
+
 def compute_major_downtime_loss(
     plant_id: str,
     turbine: str,
     start_ts: pd.Timestamp,
     end_ts: pd.Timestamp,
     power_limit_kw: Optional[float] = None,
+    allow_remote_fetch: bool = False,
 ) -> Dict[str, Any]:
     """
-    [start_ts, end_ts] aralığı için rüzgar hızı + türbin güç eğrisi üzerinden
-    fiziksel kayıp üretimi (kWh) hesaplar.
+    [start_ts, end_ts] aralığı için 4 kademeli rüzgar kaskadı + türbin güç eğrisi
+    üzerinden fiziksel kayıp üretimi (kWh) hesaplar. Hedef türbinin KENDİ güç
+    eğrisi + KENDİ `h_alt`/`rho_ref` değerleriyle Standart + IEC ayrı hesaplanır:
+    - Kademe 1: hedefin kendi 10-dk SCADA rüzgarı
+    - Kademe 2: 3D en yakın komşu türbin(ler)in 10-dk SCADA rüzgarı
+    - Kademe 3: yerel Open-Meteo ERA5 saatlik rüzgarı
+    - Kademe 4 (`allow_remote_fetch=True` iken): Open-Meteo ERA5 arşivinden
+      uzaktan tamamlama + önbelleğe kalıcı yazma
     - Tam Duruş (`power_limit_kw is None`): kayıp = P_eğri(v)
     - Güç Kısıtı (`power_limit_kw >= 0`): kayıp = max(0, P_eğri(v) - power_limit_kw)
-    1. öncelik: 10-dk SCADA rüzgarı
-    2. öncelik (SCADA kapsamı dışındaki günler için): Open-Meteo ERA5 saatlik rüzgarı
+    Not: normal sayfa/rapor render'ları `allow_remote_fetch=False` ile ağa çıkmaz.
     """
     if end_ts <= start_ts:
         return {"lost_kwh": 0.0, "source": "Geçersiz Aralık", "coverage_pct": 0.0}
@@ -271,20 +505,30 @@ def compute_major_downtime_loss(
     except Exception:
         normalize_wind_speed_iec = None
 
-    df_sc = _read_scada_wind_series(plant_id, turbine, start_ts, end_ts)
+    def _integrate(df_w: pd.DataFrame, s0: int, s1: int, frac_mode: str) -> Tuple[float, float, float, List[Tuple[int, int]]]:
+        """10-dk/dk ya da saatlik rüzgar çerçevesini slot-çakışmasıyla entegre eder.
 
-    scada_kwh = 0.0
-    scada_kwh_iec = 0.0
-    scada_hours = 0.0
-    _covered = []
-
-    if not df_sc.empty:
-        _ts = pd.to_datetime(df_sc["ts"]).values.astype('datetime64[s]').astype('int64')
-        _ws = pd.to_numeric(df_sc["ws"], errors='coerce').to_numpy(dtype=float)
-        _ta = pd.to_numeric(df_sc["ta"], errors='coerce').to_numpy(dtype=float) if "ta" in df_sc.columns else np.full(len(df_sc), np.nan)
+        Dönüş: (kwh_std, kwh_iec, hours, covered_intervals). Sıcaklık yoksa
+        `fill_missing_temp_from_local_cache` + 15.0 °C yedeği kullanılır.
+        """
+        if df_w is None or df_w.empty:
+            return 0.0, 0.0, 0.0, []
+        # Rüzgarı NaN olan dilimler veri boşluğudur: kapsam dışı bırakılır ve
+        # üst kademelerce (komşu/Open-Meteo) doldurulur (eski davranış korunur).
+        _df = df_w.dropna(subset=["ts"]).copy()
+        _df["ws"] = pd.to_numeric(_df["ws"], errors="coerce")
+        _df = _df.dropna(subset=["ws"])
+        if _df.empty:
+            return 0.0, 0.0, 0.0, []
+        _ts = pd.to_datetime(_df["ts"]).values.astype('datetime64[s]').astype('int64')
+        _ws = _df["ws"].to_numpy(dtype=float)
+        if "ta" in _df.columns:
+            _ta = pd.to_numeric(_df["ta"], errors='coerce').to_numpy(dtype=float)
+        else:
+            _ta = np.full(len(_df), np.nan)
         try:
             from loaders.meteo_service import fill_missing_temp_from_local_cache
-            _ta = np.asarray(fill_missing_temp_from_local_cache(df_sc["ts"].values, _ta, plant_name=plant_id, fallback_c=15.0), dtype=float)
+            _ta = np.asarray(fill_missing_temp_from_local_cache(_df["ts"].values, _ta, plant_name=plant_id, fallback_c=15.0), dtype=float)
         except Exception:
             _ta = np.where(np.isfinite(_ta), _ta, 15.0)
         if normalize_wind_speed_iec is not None:
@@ -295,41 +539,79 @@ def compute_major_downtime_loss(
         _pw_iec = np.interp(np.nan_to_num(_w_iec, nan=0.0), ws_curve, pw_curve, left=0.0, right=0.0)
         _d = np.diff(_ts)
         _pos = _d[_d > 0]
-        _step = float(np.median(_pos)) if len(_pos) else 600.0
+        _step = float(np.median(_pos)) if len(_pos) else (3600.0 if frac_mode == "hourly" else 600.0)
         _ends = np.minimum(np.append(_ts[1:], _ts[-1] + _step), _ts + 3600.0)
-        _s0 = int(start_ts.to_datetime64().astype('datetime64[s]').astype('int64'))
-        _s1 = int(end_ts.to_datetime64().astype('datetime64[s]').astype('int64'))
-        _ov = np.maximum(0.0, (np.minimum(_s1, _ends) - np.maximum(_s0, _ts))) / 3600.0
+        _ov = np.maximum(0.0, (np.minimum(s1, _ends) - np.maximum(s0, _ts))) / 3600.0
         _lost = np.clip(_pw - lim_kw, 0.0, None) if lim_kw is not None else np.clip(_pw, 0.0, None)
         _lost_iec = np.clip(_pw_iec - lim_kw, 0.0, None) if lim_kw is not None else np.clip(_pw_iec, 0.0, None)
-        scada_kwh = float(np.sum(_lost * _ov))
-        scada_kwh_iec = float(np.sum(_lost_iec * _ov))
-        scada_hours = float(np.sum(_ov))
-        for a, b in zip(np.maximum(_s0, _ts), np.minimum(_s1, _ends)):
+        _cov: List[Tuple[int, int]] = []
+        for a, b in zip(np.maximum(s0, _ts), np.minimum(s1, _ends)):
             if b > a:
-                _covered.append((int(a), int(b)))
+                _cov.append((int(a), int(b)))
+        return float(np.sum(_lost * _ov)), float(np.sum(_lost_iec * _ov)), float(np.sum(_ov)), _cov
 
-    # SCADA'nın kapsamadığı TÜM alt aralıklar (baş/orta/son) Open-Meteo ile tamamlanır.
-    meteo_kwh = 0.0
-    meteo_kwh_iec = 0.0
-    meteo_hours = 0.0
-    _gaps = []
-    try:
-        _s0i = int(start_ts.to_datetime64().astype('datetime64[s]').astype('int64'))
-        _s1i = int(end_ts.to_datetime64().astype('datetime64[s]').astype('int64'))
-        _cur = _s0i
-        for a, b in sorted(_covered):
-            if a > _cur:
-                _gaps.append((_cur, min(a, _s1i)))
-            _cur = max(_cur, b)
-            if _cur >= _s1i:
-                break
-        if _cur < _s1i:
-            _gaps.append((_cur, _s1i))
-    except Exception:
-        _gaps = []
+    def _gaps_from(covered: List[Tuple[int, int]], s0i: int, s1i: int) -> List[Tuple[int, int]]:
+        _gaps: List[Tuple[int, int]] = []
+        try:
+            _cur = s0i
+            for a, b in sorted(covered):
+                if a > _cur:
+                    _gaps.append((_cur, min(a, s1i)))
+                _cur = max(_cur, b)
+                if _cur >= s1i:
+                    break
+            if _cur < s1i:
+                _gaps.append((_cur, s1i))
+        except Exception:
+            _gaps = []
+        return _gaps
 
+    _s0 = int(start_ts.to_datetime64().astype('datetime64[s]').astype('int64'))
+    _s1 = int(end_ts.to_datetime64().astype('datetime64[s]').astype('int64'))
+
+    # ---- Kademe 1: hedefin kendi SCADA rüzgarı ----
+    df_sc = _read_scada_wind_series(plant_id, turbine, start_ts, end_ts)
+    scada_kwh, scada_kwh_iec, scada_hours, _covered = _integrate(df_sc, _s0, _s1, "slot")
+    _gaps = _gaps_from(_covered, _s0, _s1)
+
+    # ---- Kademe 2: 3D en yakın komşu SCADA rüzgarı ----
+    neighbor_kwh, neighbor_kwh_iec, neighbor_hours = 0.0, 0.0, 0.0
     if _gaps and (total_hours - scada_hours) > 0.25:
+        try:
+            from calculators.imputation import get_turbine_neighbors
+            from loaders.metadata_loader import load_turbine_metadata
+            _pmeta = (load_turbine_metadata().get(plant_id, {}) or {})
+            _neighbors = get_turbine_neighbors(plant_id, turbine, _pmeta) or []
+        except Exception:
+            _neighbors = []
+        if _neighbors:
+            _sb = _scada_time_bounds(plant_id)
+            for _gs, _ge in _gaps:
+                if _ge <= _gs:
+                    continue
+                df_nb = _read_neighbor_scada_wind_series(
+                    plant_id, turbine, pd.Timestamp(_gs, unit="s"), pd.Timestamp(_ge, unit="s"),
+                    _neighbors, scada_bounds=_sb,
+                )
+                if df_nb.empty:
+                    continue
+                _k, _ki, _h, _c = _integrate(df_nb, _s0, _s1, "slot")
+                neighbor_kwh += _k
+                neighbor_kwh_iec += _ki
+                neighbor_hours += _h
+                _covered.extend(_c)
+            _gaps = _gaps_from(_covered, _s0, _s1)
+
+    # ---- Kademe 4 hazırlığı: uzaktan Open-Meteo tamamlama (yalnızca izinliyken) ----
+    if allow_remote_fetch and _gaps and (total_hours - scada_hours - neighbor_hours) > 0.25:
+        try:
+            _ensure_open_meteo_cache_for_gaps(plant_id, _gaps)
+        except Exception as exc:
+            logger.warning("Open-Meteo önbellek tamamlama atlandı (%s): %s", plant_id, exc)
+
+    # ---- Kademe 3: yerel Open-Meteo ERA5 ----
+    meteo_kwh, meteo_kwh_iec, meteo_hours = 0.0, 0.0, 0.0
+    if _gaps and (total_hours - scada_hours - neighbor_hours) > 0.25:
         for _gs, _ge in _gaps:
             if _ge <= _gs:
                 continue
@@ -361,41 +643,89 @@ def compute_major_downtime_loss(
                     meteo_kwh_iec += lost_kw_iec * frac_h
                     meteo_hours += frac_h
 
-    total_kwh = round(scada_kwh + meteo_kwh, 2)
-    total_kwh_iec = round(scada_kwh_iec + meteo_kwh_iec, 2)
-    cov_pct = min(100.0, ((scada_hours + meteo_hours) / total_hours) * 100.0)
+    total_kwh = round(scada_kwh + neighbor_kwh + meteo_kwh, 2)
+    total_kwh_iec = round(scada_kwh_iec + neighbor_kwh_iec + meteo_kwh_iec, 2)
+    cov_pct = min(100.0, ((scada_hours + neighbor_hours + meteo_hours) / total_hours) * 100.0)
 
     suffix = f" [Derate {lim_kw:g} kW]" if lim_kw is not None else ""
-    if scada_hours > 0 and meteo_hours > 0.25:
-        src = f"SCADA + Open-Meteo (Hibrit){suffix}"
-    elif scada_hours > 0:
+    has_scada = scada_hours > 0
+    has_nb = neighbor_hours > 0
+    has_om = meteo_hours > 0.25
+    if has_scada and (has_nb or has_om):
+        if has_nb and has_om:
+            base = "SCADA + Komşu + Open-Meteo (Hibrit)"
+        elif has_nb:
+            base = "SCADA + Komşu (Hibrit)"
+        else:
+            base = "SCADA + Open-Meteo (Hibrit)"
+        src = f"{base}{suffix}"
+    elif has_nb and has_om:
+        base = "Komşu + Open-Meteo (Hibrit)"
+        src = f"{base}{suffix}"
+    elif has_scada:
         src = f"SCADA + Güç Eğrisi{suffix}"
-    elif meteo_hours > 0:
+    elif has_nb:
+        src = f"Komşu SCADA + Güç Eğrisi{suffix}"
+    elif has_om:
         src = f"Open-Meteo + Güç Eğrisi{suffix}"
     else:
         src = "Rüzgar Verisi Yok"
+    if 0.0 < cov_pct < 95.0 and src != "Rüzgar Verisi Yok":
+        src = f"{src} (%{cov_pct:.0f} kapsam)"
 
     return {"lost_kwh": total_kwh, "lost_kwh_iec": total_kwh_iec, "source": src, "coverage_pct": round(cov_pct, 1)}
 
 
-def refresh_major_downtimes_for_plant(plant_id: Optional[str] = None) -> Dict[str, int]:
+
+def refresh_major_downtimes_for_plant(plant_id: Optional[str] = None, force_all: bool = False, allow_remote_fetch: bool = False) -> Dict[str, int]:
     """
     Belirtilen santral (veya plant_id=None ise tüm portföy) için:
     - Manuel giriş yapılmamış (`manual_lost_kwh IS NULL`) ve
-    - Henüz tam SCADA ile hesaplanmamış (`Open-Meteo`, `Hibrit`, `Rüzgar Verisi Yok`) veya devam eden (`is_ongoing=1`)
-    majör duruş / kısıtlama kayıtlarını güncel SCADA/Open-Meteo verisiyle yeniden hesaplar.
-    Yalnızca değer veya kaynak değiştiğinde veritabanına yazar.
+    - Henüz tam SCADA ile hesaplanmamış (`Open-Meteo`, `Komşu`, `Hibrit`, `Rüzgar Verisi Yok`,
+      `%.. kapsam` etiketli) veya devam eden (`is_ongoing=1`)
+    majör duruş / kısıtlama kayıtlarını 4 kademeli motorla yeniden hesaplar.
+    `force_all=True` ise manuel olmayan tüm kayıtlar taranır.
+    `allow_remote_fetch=True` iken kayıt döngüsünden ÖNCE eksik tarih aralıkları
+    Open-Meteo ERA5 arşivinden topluca önbelleğe alınır; döngüde yalnızca yerel
+    bellekten hesap yapılır. Yalnızca değer veya kaynak değiştiğinde veritabanına yazar.
     """
     from repositories.major_downtime_repo import upsert_major_downtime
 
     df = list_major_downtimes(plant_id=plant_id, include_archived=False)
     if df.empty:
-        return {"checked": 0, "updated": 0, "upgraded_to_scada": 0}
+        return {"checked": 0, "updated": 0, "upgraded_to_scada": 0, "filled_from_neighbor": 0, "filled_from_meteo": 0}
 
     now_dt = _istanbul_now()
     checked = 0
     updated = 0
     upgraded_to_scada = 0
+    filled_from_neighbor = 0
+    filled_from_meteo = 0
+
+    # Toplu Open-Meteo ön-ısıtma: taranacak kayıtların SCADA-dışı tarih aralıklarını
+    # santral bazında birleştirip yıllık bloklarla tek seferde önbelleğe al.
+    if allow_remote_fetch:
+        try:
+            _pre_gaps: Dict[str, List[Tuple[int, int]]] = {}
+            for _r in df.to_dict("records"):
+                if _r.get("manual_lost_kwh") is not None and pd.notna(_r.get("manual_lost_kwh")):
+                    continue
+                _s = pd.to_datetime(_r.get("start_ts"), errors="coerce")
+                if pd.isna(_s):
+                    continue
+                _e = resolve_effective_end(_r, now_dt=now_dt)
+                if _e <= _s:
+                    continue
+                _s0i = int(_s.to_datetime64().astype('datetime64[s]').astype('int64'))
+                _s1i = int(_e.to_datetime64().astype('datetime64[s]').astype('int64'))
+                _pre_gaps.setdefault(str(_r.get("plant_id")), []).append((_s0i, _s1i))
+            for _pid, _gl in _pre_gaps.items():
+                try:
+                    _ensure_open_meteo_cache_for_gaps(_pid, _gl)
+                except Exception as exc:
+                    logger.warning("Toplu Open-Meteo ön-ısıtma atlandı (%s): %s", _pid, exc)
+        except Exception as exc:
+            logger.warning("Toplu ön-ısıtma hazırlığı atlandı: %s", exc)
 
     for _, r in df.iterrows():
         rec = r.to_dict()
@@ -405,7 +735,7 @@ def refresh_major_downtimes_for_plant(plant_id: Optional[str] = None) -> Dict[st
 
         prev_src = str(rec.get("loss_source") or "").strip()
         is_open = bool(int(rec.get("is_ongoing") or 0))
-        if (not is_open) and prev_src.startswith("SCADA + Güç Eğrisi"):
+        if not force_all and not is_open and prev_src.startswith("SCADA + Güç Eğrisi") and ("kapsam)" not in prev_src):
             continue
 
         checked += 1
@@ -426,6 +756,7 @@ def refresh_major_downtimes_for_plant(plant_id: Optional[str] = None) -> Dict[st
             s_ts,
             e_ts,
             power_limit_kw=lim_val,
+            allow_remote_fetch=False,
         )
         new_kwh = float(calc["lost_kwh"])
         new_src = str(calc["source"])
@@ -438,8 +769,12 @@ def refresh_major_downtimes_for_plant(plant_id: Optional[str] = None) -> Dict[st
             updated += 1
             if ("SCADA" in new_src) and ("SCADA" not in prev_src):
                 upgraded_to_scada += 1
+            if "Komşu" in new_src:
+                filled_from_neighbor += 1
+            if "Open-Meteo" in new_src:
+                filled_from_meteo += 1
 
-    return {"checked": checked, "updated": updated, "upgraded_to_scada": upgraded_to_scada}
+    return {"checked": checked, "updated": updated, "upgraded_to_scada": upgraded_to_scada, "filled_from_neighbor": filled_from_neighbor, "filled_from_meteo": filled_from_meteo}
 
 
 def _compute_effective_record_values(

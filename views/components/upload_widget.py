@@ -301,6 +301,20 @@ def process_uploaded_files(
 
     if processed_any:
         clear_upload_caches(active_plant)
+        # Majör duruş kayıtları ÖNCE güncellenir; ardından günlük özetler güncel
+        # majör DB ile tek seferde üretilir (bayat parquet önlenir).
+        if scada_done:
+            try:
+                from services.major_downtime_service import refresh_major_downtimes_for_plant
+                render_upload_overlay(overlay_slot, "⏳ Majör Kayıplar Güncelleniyor...", "2/3 Majör duruş kayıtları yeni SCADA rüzgarıyla güncelleniyor...")
+                with st.spinner("Majör duruş kayıpları yeni SCADA rüzgarıyla güncelleniyor..."):
+                    _md_ref = refresh_major_downtimes_for_plant(active_plant)
+                if _md_ref.get("updated", 0) > 0:
+                    st.toast(
+                        f"🔄 {_md_ref['updated']} majör duruş kaydı yeni SCADA rüzgarıyla otomatik güncellendi."
+                    )
+            except Exception as _ex_mdr:
+                logger.debug("Majör duruş otomatik yenileme atlandı: %s", _ex_mdr)
         try:
             from services.ingestion_service import prebuild_plant_summaries
             render_upload_overlay(overlay_slot, "⏳ Özetler Hazırlanıyor...", "3/3 Günlük özet ve yoğunluk dosyaları güncelleniyor...")
@@ -312,15 +326,6 @@ def process_uploaded_files(
         except Exception as _ex_pre:
             logger.debug("Özet ön-hazırlık atlandı: %s", _ex_pre)
         if scada_done:
-            try:
-                from services.major_downtime_service import refresh_major_downtimes_for_plant
-                _md_ref = refresh_major_downtimes_for_plant(active_plant)
-                if _md_ref.get("updated", 0) > 0:
-                    st.toast(
-                        f"🔄 {_md_ref['updated']} majör duruş kaydı yeni SCADA rüzgarıyla otomatik güncellendi."
-                    )
-            except Exception as _ex_mdr:
-                logger.debug("Majör duruş otomatik yenileme atlandı: %s", _ex_mdr)
             try:
                 from services.ingestion_service import LAST_GAPFILL, LAST_BOUNDARY_TRIM
                 _gap = LAST_GAPFILL.get(active_plant)
