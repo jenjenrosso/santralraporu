@@ -141,6 +141,18 @@ def render_module_hub():
         div[class*="st-key-hub_card_"] button div[data-testid="stMarkdownContainer"] {
             width: 100% !important;
             text-align: left !important;
+            display: flex !important;
+            flex-direction: column !important;
+            align-items: flex-start !important;
+            white-space: normal !important;
+            overflow: visible !important;
+        }
+        div[class*="st-key-hub_card_"] button div[data-testid="stMarkdownContainer"] p {
+            display: block !important;
+            width: 100% !important;
+            white-space: normal !important;
+            overflow: visible !important;
+            text-overflow: clip !important;
         }
         div[class*="st-key-hub_card_"] button div[data-testid="stMarkdownContainer"] p:nth-child(1) {
             font-size: 18.5px !important;
