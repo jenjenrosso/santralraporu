@@ -127,12 +127,14 @@ def test_p2_ram_tracker_ctypes_rss():
 
 
 def test_p2_ram_log_throttle_and_atomic(tmp_path, monkeypatch):
+    import time as _time
     from utils import ram_tracker as rt
 
     target = tmp_path / "ram_log.json"
     monkeypatch.setattr(rt, "RAM_LOG_FILE", str(target))
     monkeypatch.setattr(rt, "RAM_LOG_THROTTLE_SEC", 3600.0)
-    monkeypatch.setattr(rt, "_LAST_RAM_LOG_TS", 0.0)
+    # Ilk cagri esigi asacak kadar eski bir son-yazimla baslar (uptime'dan bagimsiz).
+    monkeypatch.setattr(rt, "_LAST_RAM_LOG_TS", _time.monotonic() - 100000.0)
     e1 = rt.log_page_ram("sayfa_a", rss_before=1.0)
     assert e1 is not None and target.exists()
     mtime1 = target.stat().st_mtime_ns

@@ -162,7 +162,11 @@ def load_summary_context(need_scada=False):
     total_days = max(1, (end_date - start_date).days + 1)
     date_str = f"{start_date.strftime('%d.%m.%Y')} – {end_date.strftime('%d.%m.%Y')} ({total_days} Gün)"
 
-    df_daily_sub = df_daily[(df_daily['Date'] >= start_date) & (df_daily['Date'] <= end_date)].copy()
+    # P-hotfix (OOM): maske dilimde `.copy()` YOK — ebeveyn df_daily çağrı başına taze
+    # pd.read_parquet çıktısıdır (paylaşılan önbellek yok) ve aşağı akış (compute_plant_kpis,
+    # strip_boundary_tail_days, render_* ) dilime yerinde yazmaz (yalnızca okuma + yeniden atama).
+    # Tam-aralıkta 12+ MB'lık ikinci kopya 4 GB sunucuda ArrayMemoryError veriyordu.
+    df_daily_sub = df_daily[(df_daily['Date'] >= start_date) & (df_daily['Date'] <= end_date)]
 
     # Hızlı sıcaklık ortalaması: merkezi kolon tespiti + seçili tarih filtresi.
     # SCADA'nın tamamını yüklemek yerine time+temp kolonları diskten okunur.
