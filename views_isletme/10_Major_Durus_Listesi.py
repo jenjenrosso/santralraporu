@@ -315,7 +315,7 @@ def render() -> None:
                 "Türbin*",
                 plant_turbs,
                 index=plant_turbs.index(t_default) if t_default in plant_turbs else 0,
-                key="md_form_turbine",
+                key=f"md_form_turbine_{sel_plant}",
             )
 
         c_comp1, c_comp2, c_comp3, c_comp4 = st.columns([1.3, 1.1, 1.0, 1.1])
