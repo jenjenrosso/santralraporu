@@ -85,6 +85,39 @@ def resolve_effective_end(row: Dict[str, Any], now_dt: Optional[datetime.datetim
     return parsed
 
 
+_PC_MASTER_CACHE: Dict[tuple, tuple] = {}
+_PC_MASTER_CACHE_MAX = 4
+
+
+def _load_pc_master_cached(master_xlsx: str) -> tuple:
+    """PowerCurveMaster.xlsx ayrıştırmasını (path, mtime) anahtarıyla önbellekler.
+
+    compute_major_downtime_loss her kayıtta bu dosyayı openpyxl ile yeniden
+    açıyordu (yüzlerce kayıtta on saniyeler). mtime değişince otomatik tazelenir.
+    Dönen sözlükler salt-okunur kabul edilir (çağıranlar yalnızca okur).
+    """
+    try:
+        from loaders.metadata_loader import load_power_curve_master
+    except Exception:
+        return {}, {}
+    try:
+        _mt = float(os.path.getmtime(master_xlsx)) if os.path.exists(master_xlsx) else -1.0
+    except Exception:
+        _mt = -1.0
+    _key = (str(master_xlsx), _mt)
+    _hit = _PC_MASTER_CACHE.get(_key)
+    if _hit is not None:
+        return _hit
+    pc_map_all, pc_curves = load_power_curve_master(master_xlsx)
+    try:
+        if len(_PC_MASTER_CACHE) >= _PC_MASTER_CACHE_MAX:
+            _PC_MASTER_CACHE.pop(next(iter(_PC_MASTER_CACHE)))
+        _PC_MASTER_CACHE[_key] = (pc_map_all, pc_curves)
+    except Exception:
+        pass
+    return pc_map_all, pc_curves
+
+
 def _resolve_turbine_power_curve(
     plant_id: str,
     turbine: str,
@@ -92,12 +125,12 @@ def _resolve_turbine_power_curve(
     """Türbinin kendi güç eğrisini (wind_m/s, power_kw) ve anma gücünü döner."""
     try:
         from config.data_paths import oku_ortak
-        from loaders.metadata_loader import load_power_curve_master, load_turbine_metadata, resolve_turbine_meta
+        from loaders.metadata_loader import load_turbine_metadata, resolve_turbine_meta
 
         master_xlsx = str(oku_ortak("PowerCurveMaster.xlsx"))
         if not os.path.exists(master_xlsx):
             master_xlsx = "data/PowerCurveMaster.xlsx"
-        pc_map_all, pc_curves = load_power_curve_master(master_xlsx)
+        pc_map_all, pc_curves = _load_pc_master_cached(master_xlsx)
         plant_map = pc_map_all.get(plant_id, {}) or {}
         curve_name = plant_map.get(turbine)
         if not curve_name:

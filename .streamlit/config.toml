@@ -1,0 +1,19 @@
+# Streamlit sunucu ayarları — 4 GB Windows kutusu için performans profili.
+# Bu dosya repoda durur; deploy scripti ekstra bayrak geçirmez.
+
+[server]
+# data/ altında on binlerce dosya var; watchdog izleme CPU/RAM yer.
+# runOnSave zaten kapalı başlatılıyor; izleyiciyi tamamen kapatıyoruz.
+fileWatcherType = "none"
+# Telemetri gidiş-gelişi yok.
+gatherUsageStats = false
+# Yükleme sınırı küçük tutulur (büyük Excel'ler RAM'i şişirmesin).
+maxUploadSize = 50
+
+[runner]
+# Hızlı yeniden çalıştırma (varsayılan davranışın kilitli hali).
+fastReruns = true
+
+[browser]
+# Kullanım istatistiği toplanmaz.
+gatherUsageStats = false
