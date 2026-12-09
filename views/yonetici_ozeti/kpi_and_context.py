@@ -96,7 +96,7 @@ def load_summary_context(need_scada=False):
                     if isinstance(_g_p_ctx, (tuple, list)) and len(_g_p_ctx) == 2 and _g_p_ctx[0] and _g_p_ctx[1]:
                         g_start_ctx, g_end_ctx = _g_p_ctx[0], _g_p_ctx[1]
                 st.session_state['df_scada'] = load_parquet_cached(
-                    scada_path, start_date=g_start_ctx, end_date=g_end_ctx, copy=False
+                    scada_path, start_date=g_start_ctx, end_date=g_end_ctx, copy=True
                 )
                 st.session_state['_loaded_plant'] = active_plant
                 if os.path.exists(event_path):

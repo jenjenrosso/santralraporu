@@ -108,6 +108,34 @@ def _render_fleet_timeline_chart(
     st.plotly_chart(fig, width="stretch")
 
 
+def _cp_fleet_signature(
+    plant_id, baseline_mode, min_delta_pct, min_seg_days,
+    window_days, min_turbines, event_check,
+):
+    """Filo tarama imzası: herhangi bir parametre değişince bayat sonuç gösterilmez."""
+    return (
+        str(plant_id),
+        str(baseline_mode),
+        float(min_delta_pct),
+        int(min_seg_days),
+        int(window_days),
+        int(min_turbines),
+        bool(event_check),
+    )
+
+
+def _cp_fleet_cached_result(session_dict, sig):
+    """İmza eşleşirse saklı filo tarama sonucu sözlüğü, yoksa None (saf fonksiyon)."""
+    try:
+        if session_dict.get("cp_fleet_scan_sig") == sig and "cp_fleet_scan_res" in session_dict:
+            _cached = session_dict["cp_fleet_scan_res"]
+            if isinstance(_cached, dict):
+                return _cached
+    except Exception:
+        return None
+    return None
+
+
 def render_fleet_changepoint_alerts_tab(
     plant_id: str,
     turbines: list,
@@ -188,22 +216,60 @@ def render_fleet_changepoint_alerts_tab(
         key="cp_fleet_event_check",
     )
 
-    res_all = analyze_plant_changepoints(
-        plant_id=plant_id,
-        min_segment_days=int(min_seg_days),
-        min_delta_pct=float(min_delta_pct),
-        baseline_mode=baseline_mode,
+    # P2-K10: çift ağır tarama (bitişik rejim + event çapraz kontrol) yalnızca butonla çalışır.
+    _fleet_sig = _cp_fleet_signature(
+        plant_id, baseline_mode, min_delta_pct, min_seg_days,
+        cluster_window_days, cluster_min_turbines, cluster_event_check,
     )
-    cluster_res = analyze_plant_synchronized_clusters(
-        plant_id=plant_id,
-        min_segment_days=int(min_seg_days),
-        min_delta_pct=float(min_delta_pct),
-        baseline_mode=baseline_mode,
-        window_days=int(cluster_window_days),
-        min_turbines=int(cluster_min_turbines),
-        include_event_evidence=bool(cluster_event_check),
-        res_active=res_all,
+    _fleet_scan_now = st.button(
+        "🔍 Taramayı Başlat",
+        key="cp_fleet_run_scan",
+        type="primary",
+        help="Tam-geçmiş filo taramasını başlatır (ağır hesap yalnızca bu butonla çalışır).",
     )
+    if _fleet_scan_now:
+        with st.spinner("⏳ Filo geçmişi taranıyor (veri boyutuna göre ilk çalıştırmada sürebilir)..."):
+            _fresh_all = analyze_plant_changepoints(
+                plant_id=plant_id,
+                min_segment_days=int(min_seg_days),
+                min_delta_pct=float(min_delta_pct),
+                baseline_mode=baseline_mode,
+            )
+            _fresh_clusters = analyze_plant_synchronized_clusters(
+                plant_id=plant_id,
+                min_segment_days=int(min_seg_days),
+                min_delta_pct=float(min_delta_pct),
+                baseline_mode=baseline_mode,
+                window_days=int(cluster_window_days),
+                min_turbines=int(cluster_min_turbines),
+                include_event_evidence=bool(cluster_event_check),
+                res_active=_fresh_all,
+            )
+        st.session_state["cp_fleet_scan_sig"] = _fleet_sig
+        st.session_state["cp_fleet_scan_res"] = {
+            "res_all": _fresh_all,
+            "cluster_res": _fresh_clusters,
+        }
+        res_all = _fresh_all
+        cluster_res = _fresh_clusters
+    else:
+        _fleet_cached = _cp_fleet_cached_result(st.session_state, _fleet_sig)
+        if _fleet_cached is None:
+            if "cp_fleet_scan_res" in st.session_state:
+                st.warning(
+                    "⚠️ Santral veya parametreler değişti — bayat sonuç gizlendi. "
+                    "Güncel tarama için **🔍 Taramayı Başlat** butonuna basın."
+                )
+                st.session_state.pop("cp_fleet_scan_res", None)
+                st.session_state.pop("cp_fleet_scan_sig", None)
+            else:
+                st.info(
+                    "ℹ️ Parametreleri seçip **🔍 Taramayı Başlat** butonuna basın. "
+                    "Tarama yalnızca istek üzerine çalışır (RAM koruması)."
+                )
+            return
+        res_all = _fleet_cached["res_all"]
+        cluster_res = _fleet_cached["cluster_res"]
 
     deg_clusters = cluster_res.get("degradation_clusters") or []
     imp_clusters = cluster_res.get("improvement_clusters") or []

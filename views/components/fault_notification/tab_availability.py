@@ -372,23 +372,35 @@ def render_tab_availability(
         sender_display_name_a = selected_sender_a.split("—")[0].strip()
         sender_email_address_a = selected_sender_a.split("—")[-1].strip() if "—" in selected_sender_a else current_user_email
 
-        # Utility Availability Grafik Üretimi
-        chart_base64_a = None
+        # P2-K11: grafik üretimi yalnızca önizleme açıkken veya gönderimde çalışır (RAM koruması).
+        avail_mail_preview_on = st.toggle(
+            "👁️ E-posta önizlemesi ve grafik üretimi",
+            value=False,
+            key="avail_mail_preview_toggle",
+            help="Açıkken availability grafiği (PNG/base64) üretilir ve önizleme gösterilir. Kapalıyken her filtre değişiminde grafik üretilmez; gönderim sırasında grafik otomatik üretilir.",
+        )
+
+        # Utility Availability Grafik Üretimi (yalnızca önizleme açıksa; her rerun'da değil)
+        chart_base64_a = ""
         from config.data_paths import mail_gecici as _dp_mg_fa
         chart_img_path_a = str(_dp_mg_fa("temp_email_avail_chart.png"))
         from services.fault.attachment_builder import generate_availability_chart_images
         from services.fault.mail_builder import build_availability_email_html
 
-        _, chart_base64_a = generate_availability_chart_images(
-            df_avail_res=df_avail_res,
-            avail_threshold=avail_threshold,
-            plant_name=active_plant,
-            chart_img_path=chart_img_path_a
-        )
+        _has_avail_chart = df_avail_res is not None and not df_avail_res.empty
+        if _has_avail_chart and avail_mail_preview_on:
+            _, chart_base64_a = generate_availability_chart_images(
+                df_avail_res=df_avail_res,
+                avail_threshold=avail_threshold,
+                plant_name=active_plant,
+                chart_img_path=chart_img_path_a
+            )
+            if not chart_base64_a:
+                chart_base64_a = ""
 
         date_str_a = f"{selected_avail_dates[0].strftime('%d.%m.%Y')} – {selected_avail_dates[1].strftime('%d.%m.%Y')}" if len(selected_avail_dates) == 2 else ""
 
-        def build_avail_html_email(for_outlook=False):
+        def build_avail_html_email(for_outlook=False, _b64=None):
             return build_availability_email_html(
                 df_avail_anomalies=df_avail_anomalies,
                 recipient_emails=recipient_email_list_a,
@@ -400,21 +412,38 @@ def render_tab_availability(
                 total_downtime_hours=total_downtime_hours,
                 sender_name=sender_display_name_a,
                 sender_email=sender_email_address_a,
-                chart_base64=chart_base64_a,
+                chart_base64=(_b64 if _b64 is not None else chart_base64_a),
                 for_outlook=for_outlook
             )
-        html_avail_preview = build_avail_html_email(for_outlook=False)
-        html_avail_outlook = build_avail_html_email(for_outlook=True)
-
-        with col_am2:
-            st.markdown("##### 👁️ E-Posta Önizlemesi (Grafikli)")
-            st.components.v1.html(html_avail_preview, height=530, scrolling=True)
+        if avail_mail_preview_on:
+            html_avail_preview = build_avail_html_email(for_outlook=False)
+            with col_am2:
+                st.markdown("##### 👁️ E-Posta Önizlemesi (Grafikli)")
+                st.components.v1.html(html_avail_preview, height=530, scrolling=True)
+        else:
+            with col_am2:
+                st.caption("👁️ Önizleme kapalı — grafik üretimi için yukarıdaki düğmeyi açın (RAM koruması). Gönderim sırasında grafik otomatik üretilir.")
 
         st.markdown("<br>", unsafe_allow_html=True)
         send_btn_a = st.button("📌 Açık Aksiyon Kaydı Oluştur", type="primary", width="stretch", key="avail_send_btn")
 
         if send_btn_a:
             with st.spinner("Açık aksiyon kaydı oluşturuluyor..."):
+                # P2-K11: önizleme kapalıysa gönderim anında grafik üretilir (akış bozulmaz).
+                send_chart_b64_a = chart_base64_a
+                if _has_avail_chart and not send_chart_b64_a:
+                    try:
+                        _, send_chart_b64_a = generate_availability_chart_images(
+                            df_avail_res=df_avail_res,
+                            avail_threshold=avail_threshold,
+                            plant_name=active_plant,
+                            chart_img_path=chart_img_path_a
+                        )
+                    except Exception:
+                        send_chart_b64_a = ""
+                    if not send_chart_b64_a:
+                        send_chart_b64_a = ""
+                html_avail_outlook = build_avail_html_email(for_outlook=True, _b64=send_chart_b64_a)
                 avail_turbine_details = []
                 if not df_avail_anomalies.empty:
                     for _, r_row in df_avail_anomalies.iterrows():

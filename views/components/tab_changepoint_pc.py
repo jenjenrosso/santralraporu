@@ -11,6 +11,26 @@ import streamlit as st
 from services.pc_changepoint_service import analyze_plant_changepoints
 
 
+def _cp_scan_signature(plant_id, baseline_mode, min_delta_pct, min_seg_days):
+    """Aktif tarama imിന്ası: santral veya parametre değişince bayat sonuç gösterilmez."""
+    return (
+        str(plant_id),
+        str(baseline_mode),
+        float(min_delta_pct),
+        int(min_seg_days),
+    )
+
+
+def _cp_cached_result(session_dict, sig):
+    """İmza eşleşirse saklı tarama sonucu, yoksa None (saf fonksiyon, test edilebilir)."""
+    try:
+        if session_dict.get("cp_scan_sig") == sig and "cp_scan_res" in session_dict:
+            return session_dict["cp_scan_res"]
+    except Exception:
+        return None
+    return None
+
+
 def render_changepoint_pc_tab(
     plant_id: str,
     turbines: list,
@@ -69,12 +89,42 @@ def render_changepoint_pc_tab(
             key="cp_min_days",
         )
 
-    res_all = analyze_plant_changepoints(
-        plant_id=plant_id,
-        min_segment_days=int(min_seg_days),
-        min_delta_pct=float(min_delta_pct),
-        baseline_mode=baseline_mode,
+    # P2-K10: ağır tam-geçmiş tarama yalnızca butonla çalışır (4 GB sunucu RAM koruması).
+    # Sonuç aktif imza ile session'da tutulur; santral/parametre değişince bayat sonuç gizlenir.
+    _cp_sig = _cp_scan_signature(plant_id, baseline_mode, min_delta_pct, min_seg_days)
+    _scan_now = st.button(
+        "🔍 Taramayı Başlat",
+        key="cp_run_scan",
+        type="primary",
+        help="Tam-geçmiş changepoint taramasını başlatır. Tarama yalnızca bu butonla çalışır.",
     )
+    if _scan_now:
+        with st.spinner("⏳ Geçmiş taranıyor (veri boyutuna göre ilk çalıştırmada sürebilir)..."):
+            _fresh = analyze_plant_changepoints(
+                plant_id=plant_id,
+                min_segment_days=int(min_seg_days),
+                min_delta_pct=float(min_delta_pct),
+                baseline_mode=baseline_mode,
+            )
+        st.session_state["cp_scan_sig"] = _cp_sig
+        st.session_state["cp_scan_res"] = _fresh
+        res_all = _fresh
+    else:
+        res_all = _cp_cached_result(st.session_state, _cp_sig)
+        if res_all is None:
+            if "cp_scan_res" in st.session_state:
+                st.warning(
+                    "⚠️ Santral veya parametreler değişti — bayat sonuç gizlendi. "
+                    "Güncel tarama için **🔍 Taramayı Başlat** butonuna basın."
+                )
+                st.session_state.pop("cp_scan_res", None)
+                st.session_state.pop("cp_scan_sig", None)
+            else:
+                st.info(
+                    "ℹ️ Parametreleri seçip **🔍 Taramayı Başlat** butonuna basın. "
+                    "Tarama yalnızca istek üzerine çalışır (RAM koruması)."
+                )
+            return
 
     by_turb = res_all.get("by_turbine", {})
     t_res = by_turb.get(str(sel_turb))

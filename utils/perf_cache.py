@@ -4,13 +4,13 @@ logger = logging.getLogger(__name__)
 Oturum-içi hesap önbelleği (Performans/Hızlandırma).
 YALNIZCA Sistem Yöneticisi + sidebar'daki 'perf_cache_toggle' açıkken çalışır.
 Kapalıyken (varsayılan) compute_fn doğrudan çalışır, iz bırakmaz.
-Bütçe: en fazla 3 GB ve 12 kayıt (FIFO); aşınca en eskiler atılır.
+Bütçe: en fazla 512 MB ve 12 kayıt (FIFO); aşınca en eskiler atılır (4 GB sunucu koruması).
 """
 
 PERF_CACHE_KEY = 'perf_cache_toggle'
 STORE_KEY = '_perf_cache_store'
 ORDER_KEY = '_perf_cache_order'
-BUDGET_BYTES = 3 * 1024 * 1024 * 1024
+BUDGET_BYTES = 512 * 1024 * 1024
 MAX_ENTRIES = 12
 
 

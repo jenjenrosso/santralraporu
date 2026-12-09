@@ -585,9 +585,11 @@ def _load_slim_scada_for_event_losses(plant_name: str, min_dt=None, max_dt=None)
     if max_dt is not None and pd.notna(max_dt):
         filters.append((time_c, '<=', pd.Timestamp(max_dt) + pd.Timedelta(hours=1)))
     try:
-        df_s = pd.read_parquet(sp, columns=want, filters=filters if filters else None)
+        # P2-K9: tek seferde tek thread (4 GB sunucuda IO patlaması olmasın).
+        df_s = pd.read_parquet(sp, columns=want, filters=filters if filters else None,
+                               engine="pyarrow", use_threads=False)
     except Exception:
-        df_s = pd.read_parquet(sp, columns=want)
+        df_s = pd.read_parquet(sp, columns=want, engine="pyarrow", use_threads=False)
     if not df_s.empty:
         df_s[time_c] = pd.to_datetime(df_s[time_c], errors='coerce')
     return df_s

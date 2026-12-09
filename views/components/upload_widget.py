@@ -154,6 +154,46 @@ def read_scada_excel_smart(scada_file, sheet_name, ui=None):
     return pd.read_excel(xls_s, sheet_name=sheet_name, header=hdr_row), sheet_name
 
 
+def _upload_size_limits_mb():
+    """Tek dosya / toplam yükleme üst limiti (MB). Env ile ayarlanabilir."""
+    import os as _os
+
+    def _num(key, default):
+        try:
+            return float(_os.getenv(key, default))
+        except Exception:
+            return float(default)
+
+    return _num("UPLOAD_MAX_SINGLE_MB", 150.0), _num("UPLOAD_MAX_TOTAL_MB", 300.0)
+
+
+def _check_upload_size_limits(files, ui):
+    """Boyut aşımında OOM yerine açık hata verip False döner (yükleme durur)."""
+    single_mb, total_mb = _upload_size_limits_mb()
+    total = 0.0
+    for f in files:
+        try:
+            sz = float(getattr(f, "size", 0) or 0)
+        except Exception:
+            sz = 0.0
+        total += sz
+        if sz > single_mb * 1024 * 1024:
+            (ui or st).error(
+                f"⛔ Dosya boyutu limiti aşıldı: `{getattr(f, 'name', '?')}` "
+                f"({sz / 1048576:.1f} MB > {single_mb:.0f} MB). "
+                f"Dosyayı bölerek yükleyin (sunucu RAM koruması)."
+            )
+            return False
+    if total > total_mb * 1024 * 1024:
+        (ui or st).error(
+            f"⛔ Toplam yükleme boyutu limiti aşıldı "
+            f"({total / 1048576:.1f} MB > {total_mb:.0f} MB). "
+            f"Dosyaları gruplar halinde yükleyin (sunucu RAM koruması)."
+        )
+        return False
+    return True
+
+
 def process_uploaded_files(
     active_plant,
     safe_plant,
@@ -189,6 +229,14 @@ def process_uploaded_files(
     target_ui = status_box or ui
 
     scada_list = scada_file if isinstance(scada_file, list) else ([scada_file] if scada_file else [])
+
+    # P2-Y6: read_excel/concat öncesi boyut kapısı (OOM yerine açık hata).
+    _size_files = list(scada_list)
+    if event_file:
+        _size_files.append(event_file)
+    if not _check_upload_size_limits(_size_files, target_ui):
+        overlay_slot.empty()
+        return False
 
     if scada_list:
         try:

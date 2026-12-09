@@ -576,7 +576,16 @@ def render_tab_power_curve(
         sender_display_name = selected_sender.split("—")[0].strip()
         sender_email_address = selected_sender.split("—")[-1].strip() if "—" in selected_sender else current_user_email
 
-        # Power Curve Grafik Üretimi: yalnızca anomali türbin varsa.
+        # P2-K11: PNG/base64 grafik üretimi yalnızca önizleme açıkken veya gönderimde çalışır
+        # (her filtre/rerun'da otomatik üretim 4 GB sunucuda OOM'a yol açıyordu).
+        pc_mail_preview_on = st.toggle(
+            "👁️ E-posta önizlemesi ve grafik üretimi",
+            value=False,
+            key="pc_mail_preview_toggle",
+            help="Açıkken anomali grafiği (PNG/base64) üretilir ve önizleme gösterilir. Kapalıyken her filtre değişiminde grafik üretilmez; gönderim sırasında grafik otomatik üretilir.",
+        )
+
+        # Power Curve Grafik Üretimi: yalnızca anomali türbin varsa VE önizleme açıksa.
         # Anomali yoksa grafik üretilmez (boş mailde ilk türbinin eğrisi yanıltıcı olur).
         chart_base64 = ""
         from config.data_paths import mail_gecici as _dp_mg_fpc
@@ -591,7 +600,7 @@ def render_tab_power_curve(
         plot_turbines = [target_turb] if target_turb else []
 
         has_anomaly_chart = bool(plot_turbines) and not df_anomalies.empty
-        if has_anomaly_chart:
+        if has_anomaly_chart and pc_mail_preview_on:
             chart_img_path, chart_base64 = generate_power_curve_chart_images(
                 df_filtered=df_filtered,
                 wind_col=wind_col,
@@ -606,7 +615,7 @@ def render_tab_power_curve(
             if not chart_base64:
                 chart_base64 = ""
 
-        def build_pc_html_email(for_outlook=False):
+        def build_pc_html_email(for_outlook=False, _b64=None):
             return build_power_curve_email_html(
                 df_anomalies=df_anomalies,
                 df_sub_threshold=df_sub_threshold,
@@ -615,23 +624,45 @@ def render_tab_power_curve(
                 plant_name=active_plant,
                 date_str=date_str_pc,
                 threshold_pct=threshold_pct,
-                chart_base64=chart_base64,
+                chart_base64=(_b64 if _b64 is not None else chart_base64),
                 for_outlook=for_outlook,
                 tot_loss_mwh=total_underperf_loss,
                 tot_sub_loss=tot_sub_loss
             )
-        html_email_preview = build_pc_html_email(for_outlook=False)
-        html_email_outlook = build_pc_html_email(for_outlook=True)
-
-        with col_mail2:
-            st.markdown("##### 👁️ E-Posta Önizlemesi (Grafikli)")
-            st.components.v1.html(html_email_preview, height=530, scrolling=True)
+        if pc_mail_preview_on:
+            html_email_preview = build_pc_html_email(for_outlook=False)
+            with col_mail2:
+                st.markdown("##### 👁️ E-Posta Önizlemesi (Grafikli)")
+                st.components.v1.html(html_email_preview, height=530, scrolling=True)
+        else:
+            with col_mail2:
+                st.caption("👁️ Önizleme kapalı — grafik üretimi için yukarıdaki düğmeyi açın (RAM koruması). Gönderim sırasında grafik otomatik üretilir.")
 
         st.markdown("<br>", unsafe_allow_html=True)
         send_btn = st.button("📌 Açık Aksiyon Kaydı Oluştur", type="primary", width="stretch", key="pc_send_btn")
 
         if send_btn:
             with st.spinner("Açık aksiyon kaydı oluşturuluyor..."):
+                # P2-K11: önizleme kapalıysa gönderim anında grafik üretilir (akış bozulmaz).
+                send_chart_b64 = chart_base64
+                if has_anomaly_chart and not send_chart_b64:
+                    try:
+                        chart_img_path, send_chart_b64 = generate_power_curve_chart_images(
+                            df_filtered=df_filtered,
+                            wind_col=wind_col,
+                            power_col=power_col,
+                            plot_turbines=plot_turbines,
+                            pc_mapping=pc_mapping,
+                            pc_curves=pc_curves,
+                            threshold_pct=threshold_pct,
+                            wind_speed_range=wind_speed_range,
+                            chart_img_path=chart_img_path
+                        )
+                    except Exception:
+                        send_chart_b64 = ""
+                    if not send_chart_b64:
+                        send_chart_b64 = ""
+                html_email_outlook = build_pc_html_email(for_outlook=True, _b64=send_chart_b64)
                 pc_turbine_details = []
                 if not df_anomalies.empty:
                     for r_a in df_anomalies.itertuples():

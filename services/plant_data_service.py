@@ -66,6 +66,9 @@ def compute_recent_scada(df_scada: pd.DataFrame, days: int = 30) -> Optional[pd.
     if not time_col:
         time_col = df_scada.columns[0]
         if not pd.api.types.is_datetime64_any_dtype(df_scada[time_col]):
+            # P2-Y8: önbellekli çerçeveye yerinde yazma YOK — dönüşüm kopya üzerinde yapılır
+            # (copy=False ile paylaşılan önbellek kirlenmesin).
+            df_scada = df_scada.copy()
             df_scada[time_col] = pd.to_datetime(df_scada[time_col], errors='coerce')
 
     max_t = df_scada[time_col].max()
