@@ -33,19 +33,62 @@ from services.major_downtime_service import (
 )
 
 
+def _normalize_wtg_label(raw: str) -> str:
+    """'T01', 'T1', 'WTG1', 'WTG01' gibi etiketleri kanonik 'WTG01' biçimine çevirir."""
+    import re
+    s = str(raw or "").strip()
+    m = re.match(r"^(?:WTG|T)[\s_\-]*0*(\d+)$", s, re.IGNORECASE)
+    if m:
+        return f"WTG{int(m.group(1)):02d}"
+    return s
+
+
+def _natural_turb_key(s: str):
+    import re
+    return [int(p) if p.isdigit() else p.lower() for p in re.split(r"(\d+)", str(s))]
+
+
 def _get_plant_turbines(plant_id: str) -> List[str]:
+    # 1. Öncelik: daily_summary.parquet içindeki kanonik SCADA/Event türbin adları (WTG01, WTG02, ...)
+    try:
+        import os
+        from config.data_paths import oku_daily
+        dp = str(oku_daily(plant_id))
+        if os.path.exists(dp):
+            df_d = pd.read_parquet(dp, columns=["Turbine"])
+            turbs = [str(x).strip() for x in df_d["Turbine"].dropna().unique().tolist() if str(x).strip()]
+            if turbs:
+                return sorted(turbs, key=_natural_turb_key)
+    except Exception:
+        pass
+
+    # 2. Öncelik: turbine_metadata.json içindeki designation ('T01' -> 'WTG01', seri no yerine)
+    try:
+        from loaders.metadata_loader import load_turbine_metadata
+        meta = (st.session_state.get("turbine_metadata") or {}).get(plant_id) or (load_turbine_metadata() or {}).get(plant_id) or {}
+        if isinstance(meta, dict) and meta:
+            out = []
+            for k, v in meta.items():
+                des = v.get("designation") if isinstance(v, dict) else None
+                lbl = _normalize_wtg_label(des if des else k)
+                if lbl and lbl not in out:
+                    out.append(lbl)
+            if out:
+                return sorted(out, key=_natural_turb_key)
+    except Exception:
+        pass
+
+    # 3. Yedek: master_asset_repo (seri no gelirse designation'a çevrilir)
     try:
         from repositories import master_asset_repo as mrepo
         from services.master_asset_service import ensure_master_assets_seeded
         ensure_master_assets_seeded()
         df_t = mrepo.list_turbines(plant_id=plant_id)
         if not df_t.empty and "turbine_code" in df_t.columns:
-            return sorted(df_t["turbine_code"].astype(str).tolist())
+            codes = [_normalize_wtg_label(c) for c in df_t["turbine_code"].astype(str).tolist()]
+            return sorted(dict.fromkeys(codes), key=_natural_turb_key)
     except Exception:
         pass
-    meta = (st.session_state.get("turbine_metadata", {}) or {}).get(plant_id, {}) or {}
-    if meta:
-        return sorted(meta.keys())
     return [f"WTG{i:02d}" for i in range(1, 30)]
 
 
