@@ -71,7 +71,6 @@ $Principal = New-ScheduledTaskPrincipal `
     -RunLevel Highest
 
 $Settings = New-ScheduledTaskSettingsSet `
-    -AllowStartIfOnDemand `
     -StartWhenAvailable `
     -DontStopIfGoingOnBatteries `
     -ExecutionTimeLimit ([TimeSpan]::Zero) `
