@@ -207,6 +207,8 @@ def render_tab_pitch(
         render_metric_card("PITCH 0 HATALI TÜRBİN", f"{critical_zero_count}", "adet (Acil)", "red" if critical_zero_count > 0 else "green")
     with kp4:
         render_metric_card("ERKEN KAPANMA KAYBI", f"{total_pitch_loss_mwh:,.1f}", "MWh", "red" if total_pitch_loss_mwh > 0 else "blue")
+    if not turb_dev_map:
+        st.caption("\u2139\uFE0F G\u00fc\u00e7 e\u011frisi sapma haritas\u0131 bu ekranda bo\u015F; erken kapanma kayb\u0131 tahmin edilemedi (0 g\u00f6steriliyor).")
 
     st.markdown("<br>", unsafe_allow_html=True)
     render_section_header(f"📋 Tespit Edilen Pitch Dinamiği Anomali Listesi ({len(anom_pitch_list)} Türbin)")

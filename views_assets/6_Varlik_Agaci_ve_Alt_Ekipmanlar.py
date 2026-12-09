@@ -354,6 +354,8 @@ def render():
                             n_specs = _render_dynamic_spec_inputs(nschema, {}, key_prefix=f"addsp_{sel_aid}_{new_type}")
                             if st.button("➕ Alt Ekipmanı Kaydet", type="primary", width="stretch", key=f"btn_add_ch_{sel_aid}"):
                                 try:
+                                    if not str(n_code or "").strip() or not str(n_name or "").strip():
+                                        raise ValueError("Varlık Kodu ve Ekipman Adı zorunludur.")
                                     repo.upsert_asset(
                                         {
                                             "plant_id": sel_plant,
@@ -392,6 +394,8 @@ def render():
                                     r_reason = st.text_input("Değişim Nedeni*", placeholder="Örn: HSS rulman hasarı / Garanti değişimi", key=f"rep_rsn_{sel_aid}")
                                 if st.button("🔄 Değişimi Onayla ve Kaydet", type="primary", width="stretch", key=f"btn_rep_{sel_aid}"):
                                     try:
+                                        if not str(r_sn or "").strip() or not str(r_reason or "").strip():
+                                            raise ValueError("Yeni Seri No ve Değişim Nedeni zorunludur.")
                                         replace_asset_component(
                                             old_asset_id=sel_aid,
                                             new_manufacturer=r_mfg,

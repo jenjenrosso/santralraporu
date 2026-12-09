@@ -11,7 +11,7 @@ from navigation.sidebar import render_page_header_with_plant
 
 def render(*args, **kwargs):
     inject_corporate_css()
-    render_page_header_with_plant("Santral Periyodik Kontrol & Yasal Termin Takibi [Demo / Takip Şablonu]", "İSG, Çevre, IT, Yangın, Elektrik periyodik muayene ve yasal yükümlülüklerin ilgili temsilcilerine otomatik bildirimi (Örnek Şablon Takvimi)", "⏱️")
+    render_page_header_with_plant("Santral Periyodik Kontrol & Yasal Termin Takibi [Demo / Takip Şablonu]", "İSG, Çevre, IT, Yangın, Elektrik periyodik muayene ve yasal yükümlülüklerin liste takibi (Örnek Şablon Takvimi; otomatik e-posta bu ekranda g\u00f6nderilmez)", "⏱️")
     try:
         from config.data_paths import oku_ortak as _dp_ortak
         TERMIN_FILE = str(_dp_ortak("periyodik_terminler.json"))

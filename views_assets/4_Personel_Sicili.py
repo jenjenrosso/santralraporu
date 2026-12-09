@@ -163,10 +163,18 @@ def render():
                     del_rep = st.selectbox("Listeden Kaldırılacak Temsilcilik", rep_catalog, key="ma_del_rep_sel")
                 with d2:
                     st.markdown("<div style='height:28px;'></div>", unsafe_allow_html=True)
-                    if st.button("🗑️ Kaldır", width="stretch", key="ma_del_rep_btn"):
-                        repo.delete_representative_type(del_rep)
-                        st.warning(f"🗑️ `{del_rep}` listeden kaldırıldı.")
-                        st.rerun()
+                    _arm_del = st.checkbox("Silme işlemini onayla", key="ma_del_rep_confirm")
+                    if st.button("🗑️ Kaldır", width="stretch", key="ma_del_rep_btn", disabled=not _arm_del):
+                        try:
+                            ok = repo.delete_representative_type(del_rep)
+                        except Exception as exc:
+                            st.error(f"Hata: {exc}")
+                        else:
+                            if ok:
+                                st.warning(f"🗑️ `{del_rep}` listeden kaldırıldı.")
+                                st.rerun()
+                            else:
+                                st.warning(f"`{del_rep}` bulunamadı; işlem yapılmadı.")
 
         with st.expander("➕ Yeni Personel Ekle", expanded=False):
             with st.form("ma_person_form"):

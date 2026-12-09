@@ -577,25 +577,28 @@ def preview_single_interval_major_overlap(
     start_dt: datetime.datetime,
     end_dt: datetime.datetime,
     talimat_turu: str,
-    possible_mw: float,
-    kgup_mw: float,
-    talimat_mw: float,
-    osos_mw: float,
+    possible_mwh: float,
+    kgup_mwh: float,
+    talimat_mwh: float,
+    osos_mwh: float,
     sure_saat: float,
     brut_kayip_mwh: float,
 ) -> Dict[str, Any]:
     """
     `7_Talimat_Girisleri.py` formundaki tek bir canlı kayıt için aktif majör çakışma önizlemesi döner.
+    Not: parametre adları `add_curtailment_entry` ile birebir `_mwh` sözlüşmesindedir;
+    1 saatlik dilimde MW seviyesi sayısal olarak dilim enerjisine eşittir, o yüzden
+    önizleme ve kayıt aynı sayıyı saklar (sayısal davranış değişmez).
     """
     sample = pd.DataFrame([{
         "sheet_name": str(santral_adi).strip(),
         "start_dt": pd.to_datetime(start_dt),
         "end_dt": pd.to_datetime(end_dt),
         "talimat_turu": str(talimat_turu),
-        "possible_power_mwh": float(possible_mw),
-        "kgup_mwh": float(kgup_mw),
-        "yat_talimati_mwh": float(talimat_mw),
-        "osos_uretim_mwh": float(osos_mw),
+        "possible_power_mwh": float(possible_mwh),
+        "kgup_mwh": float(kgup_mwh),
+        "yat_talimati_mwh": float(talimat_mwh),
+        "osos_uretim_mwh": float(osos_mwh),
         "talimat_suresi_saat": float(sure_saat),
         "saatlik_kayip_mwh": float(brut_kayip_mwh),
     }])

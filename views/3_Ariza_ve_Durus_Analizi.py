@@ -401,6 +401,8 @@ def render_top5_analysis(df_event, turb_col, dur_col, fault_col, has_loss):
     render_section_header("🛠️ En Kritik İlk 5 Arıza / Duruş Kodu")
     col_f1, col_f2 = st.columns(2)
 
+    if not fault_col:
+        st.info("ℹ️ Arıza kodu sütunu (Event text/Category) bulunamadı; Top-5 arıza kırılımı atlandı.")
     if fault_col:
         with col_f1:
             st.markdown("#### 🔢 Sayı Bazlı (En Sık Yaşanan Arızalar)")

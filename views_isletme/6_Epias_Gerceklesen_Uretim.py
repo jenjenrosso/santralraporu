@@ -118,12 +118,12 @@ def render():
                     ⚡ EPİAŞ Şeffaflık — Gerçekleşen Üretim Portalı
                 </h2>
                 <p style="color: #cbd5e1; margin: 4px 0 0 0; font-size: 13.5px;">
-                    EPİAŞ Şeffaflık Platformu 2.0 Web Servisleri üzerinden çekilen resmi uzlaştırma & sayaç verileri (2013 – Günümüz)
+                    EPİAŞ formatında demo gösterim (2013 – Günümüz \u00f6nbellek verisi; resmi uzlaştırma iddiası yok)
                 </p>
             </div>
             <div style="display: flex; align-items: center; gap: 8px;">
                 <span style="background: rgba(16, 185, 129, 0.18); color: #34d399; border: 1px solid rgba(52, 211, 153, 0.4); padding: 5px 14px; border-radius: 20px; font-size: 12px; font-weight: 700;">
-                    🟢 Resmi Sayaç Verisi (Saatlik)
+                    🟡 Demo Verisi (EPİAŞ formatı)
                 </span>
             </div>
         </div>

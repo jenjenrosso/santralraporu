@@ -111,6 +111,8 @@ if _mapping:
     for t_n, m_n in _mapping.items():
         if not str(t_n).strip().isdigit():
             model_turb_map.setdefault(m_n, []).append(t_n)
+# Pitch sekmesine guc egrisi sapmasi bu ekranda hesaplanmaz; bos harita
+# bilerek gecilir (tab_pitch kaybi 0 gosterir ve bunu acikca yazar).
 turb_dev_map = {}
 
 # Kullanıcılar dosyasından ilgili sahadaki yönetici ve teknisyenleri çek

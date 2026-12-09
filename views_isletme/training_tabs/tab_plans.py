@@ -13,7 +13,7 @@ logger = logging.getLogger(__name__)
 
 def render_plan_tab(df_certs: pd.DataFrame, cert_data: list, plan_data: list) -> None:
     """Renders Training & Renewal Planning Calendar Tab."""
-    render_section_header("📅 Planlanan Eğitimler ve 1 Hafta Öncesi Otomatik Hatırlatma Takvimi")
+    render_section_header("📅 Planlanan Eğitimler ve 1 Hafta Kala Hatırlatma Listesi (otomatik e-posta bu ekranda gönderilmez)")
 
     df_plans = pd.DataFrame(plan_data) if plan_data else pd.DataFrame()
 
@@ -51,7 +51,7 @@ def render_plan_tab(df_certs: pd.DataFrame, cert_data: list, plan_data: list) ->
                     <div style='flex: 1; min-width: 320px;'>
                         <div style='display: flex; align-items: center; gap: 8px; margin-bottom: 6px;'>
                             <span style='background: #f59e0b; color: #000; padding: 3px 10px; border-radius: 12px; font-weight: 800; font-size: 11px;'>
-                                ⚠️ 1 HAFTA KALA OTOMATİK HATIRLATMA DEVREDE
+                                ℹ️ 1 HAFTA KALA LİSTE TAKİBİ (OTOMATİK MAİL YOK)
                             </span>
                             <span style='color: #fde68a; font-size: 12px;'>Eğitim Başlangıcına ≤ 7 Gün Kalanlar</span>
                         </div>
@@ -59,7 +59,7 @@ def render_plan_tab(df_certs: pd.DataFrame, cert_data: list, plan_data: list) ->
                             🔔 {len(one_week_plans)} Personelin Eğitimi Önümüzdeki 7 Gün İçinde Başlıyor!
                         </h3>
                         <p style='color: #fef3c7; font-size: 13px; margin: 0; line-height: 1.5;'>
-                            Sistem kuralı gereğince, planlanan eğitim tarihine 1 hafta kala ilgili <strong>Şef Teknisyenlere</strong> ve <strong>Bölge Müdürlerine</strong> lojistik, izin ve hazırlık amaçlı otomatik hatırlatma e-postası iletilecektir.
+                            Sistem kuralı gereğince, planlanan eğitim tarihine 1 hafta kala ilgili <strong>Şef Teknisyenlere</strong> ve <strong>Bölge Müdürlerine</strong> lojistik, izin ve hazırlık için bu listede izlenir (otomatik e-posta gönderimi sunucu modunda devre dışıdır).
                         </p>
                     </div>
                     <div style='background: rgba(245, 158, 11, 0.2); border: 2px solid #f59e0b; padding: 14px 22px; border-radius: 12px; text-align: center; min-width: 220px;'>
