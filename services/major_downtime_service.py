@@ -191,9 +191,9 @@ def _read_scada_wind_series(
             ]
             try:
                 read_cols = [t_col, turb_col, w_col] + ([ta_col] if ta_col else [])
-                df_w = pd.read_parquet(str(p), columns=read_cols, filters=filters, engine="pyarrow")
+                df_w = pd.read_parquet(str(p), columns=read_cols, filters=filters, engine="pyarrow", use_threads=False)
             except Exception:
-                df_w = pd.read_parquet(str(p), columns=read_cols)
+                df_w = pd.read_parquet(str(p), columns=read_cols, use_threads=False)
                 df_w = df_w[df_w[turb_col].astype(str).str.strip() == str(turbine).strip()].copy()
             if df_w.empty:
                 continue
@@ -325,6 +325,7 @@ def _read_neighbor_scada_wind_series(
                         str(p), columns=read_cols,
                         filters=[(t_col, ">=", blk_s.to_pydatetime()), (t_col, "<", blk_e.to_pydatetime())],
                         engine="pyarrow",
+                        use_threads=False,
                     )
                 except Exception:
                     blk_s = blk_e
@@ -373,7 +374,13 @@ def _read_open_meteo_wind_series(
     if not om_path.exists():
         return pd.DataFrame()
     try:
-        df_om = pd.read_parquet(str(om_path), columns=["Plant", "PCTimeStamp", "WindSpeed"])
+        df_om = pd.read_parquet(
+            str(om_path),
+            columns=["Plant", "PCTimeStamp", "WindSpeed"],
+            filters=[("Plant", "==", str(plant_id))],
+            engine="pyarrow",
+            use_threads=False,
+        )
         df_om = df_om[df_om["Plant"].astype(str).str.strip() == str(plant_id).strip()].copy()
         if df_om.empty:
             return pd.DataFrame()
@@ -595,7 +602,7 @@ def compute_major_downtime_loss(
                 )
                 if df_nb.empty:
                     continue
-                _k, _ki, _h, _c = _integrate(df_nb, _s0, _s1, "slot")
+                _k, _ki, _h, _c = _integrate(df_nb, _gs, _ge, "slot")
                 neighbor_kwh += _k
                 neighbor_kwh_iec += _ki
                 neighbor_hours += _h
@@ -666,12 +673,12 @@ def compute_major_downtime_loss(
         src = f"SCADA + Güç Eğrisi{suffix}"
     elif has_nb:
         src = f"Komşu SCADA + Güç Eğrisi{suffix}"
-    elif has_om:
+    elif meteo_hours > 0:
         src = f"Open-Meteo + Güç Eğrisi{suffix}"
     else:
         src = "Rüzgar Verisi Yok"
     if 0.0 < cov_pct < 95.0 and src != "Rüzgar Verisi Yok":
-        src = f"{src} (%{cov_pct:.0f} kapsam)"
+        src = f"{src} (%{int(cov_pct)} kapsam)"
 
     return {"lost_kwh": total_kwh, "lost_kwh_iec": total_kwh_iec, "source": src, "coverage_pct": round(cov_pct, 1)}
 
