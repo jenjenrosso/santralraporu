@@ -59,14 +59,23 @@ def apply_custom_range(
         return False
     _skip = set(skip_keys or ())
     session["global_date_picker"] = selected
+    # Ayna anahtarlar best-effort yazılır: o turda kurulu bir Streamlit
+    # widget'ına ait anahtarlar StreamlitAPIException üretir; o anahtar
+    # atlanıp diğerleri yazılmaya devam edilir (sayfa çökmez).
     for k in PRESET_KEYS_WIDGET:
         if k in _skip:
             continue
-        session[k] = selected
+        try:
+            session[k] = selected
+        except Exception:
+            continue
     for k in PRESET_KEYS_MIRROR:
         if k in _skip:
             continue
-        session[k] = selected
+        try:
+            session[k] = selected
+        except Exception:
+            continue
     if selected not in presets:
         session["active_filter_mode"] = "custom"
     session["global_start_date"] = selected[0]

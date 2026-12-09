@@ -37,7 +37,6 @@ def test_boundary_half_open():
     for rel in [
         ("views", "components", "fault_notification", "tab_power_curve.py"),
         ("views", "components", "fault_notification", "tab_availability.py"),
-        ("views", "components", "fault_notification", "tab_yaw.py"),
         ("views", "components", "fault_notification", "tab_pitch.py"),
         ("views", "15_Ruzgar_Senaryosu_Deneysel.py"),
     ]:

@@ -163,11 +163,9 @@ from theme import render_horizontal_tabs
 
 anom_tab_options = [
     "🌐 Genel Konsolide Bakış (Tüm Anomaliler)",
-    "📈 Power Curve Anomalileri", 
-    "🎯 Yaw Offset Hatası Anomalileri", 
-    "📐 Pitch Dinamikleri Anomalileri", 
+    "📈 Power Curve Anomalileri",
+    "📐 Pitch Dinamikleri Anomalileri",
     "⏱️ Utility Availability Anomalileri",
-    "📝 Manuel Arıza & Warning Bildirimi (Türbin Üreticisi)"
 ]
 
 active_anom_tab = render_horizontal_tabs(
@@ -215,10 +213,8 @@ def build_consolidated_anomalies(df_scada, time_col, wind_col, power_col, active
 from views.components.fault_notification import (
     render_tab_consolidated,
     render_tab_power_curve,
-    render_tab_yaw,
     render_tab_pitch,
     render_tab_availability,
-    render_tab_manual
 )
 
 if active_anom_tab == anom_tab_options[0]:
@@ -251,23 +247,6 @@ elif active_anom_tab == anom_tab_options[1]:
         get_anomaly_timestamp=get_anomaly_timestamp
     )
 elif active_anom_tab == anom_tab_options[2]:
-    render_tab_yaw(
-        df_scada=df_scada,
-        time_col=time_col,
-        wind_col=wind_col,
-        power_col=power_col,
-        active_plant=active_plant,
-        all_turbines=all_turbines,
-        min_date=min_date,
-        max_date=max_date,
-        default_ab_dates=default_ab_dates,
-        plant_recipients=plant_recipients,
-        cc_recipients=cc_recipients,
-        all_user_options=all_user_options,
-        dispatch_outlook_mail=dispatch_outlook_mail,
-        get_anomaly_timestamp=get_anomaly_timestamp
-    )
-elif active_anom_tab == anom_tab_options[3]:
     render_tab_pitch(
         df_scada=df_scada,
         time_col=time_col,
@@ -286,7 +265,7 @@ elif active_anom_tab == anom_tab_options[3]:
         model_turb_map=model_turb_map,
         turb_dev_map=turb_dev_map
     )
-elif active_anom_tab == anom_tab_options[4]:
+elif active_anom_tab == anom_tab_options[3]:
     render_tab_availability(
         df_scada=df_scada,
         time_col=time_col,
@@ -305,17 +284,6 @@ elif active_anom_tab == anom_tab_options[4]:
         current_user_email=current_user_email,
         dispatch_outlook_mail=dispatch_outlook_mail,
         get_anomaly_timestamp=get_anomaly_timestamp
-    )
-elif active_anom_tab == anom_tab_options[5]:
-    render_tab_manual(
-        active_plant=active_plant,
-        all_turbines=all_turbines,
-        all_user_options=all_user_options,
-        default_selected_cc=default_selected_cc,
-        current_user_name=current_user_name,
-        current_user_email=current_user_email,
-        current_user_role=current_user_role,
-        dispatch_outlook_mail=dispatch_outlook_mail
     )
 # Not: 3'lü AI Heyeti sekmesi kaldırıldı. 3 ajanlı arka plan kod taraması
 # services/code_auditor.py üzerinden sürüyor; sonuçlar Admin Paneli'ndeki

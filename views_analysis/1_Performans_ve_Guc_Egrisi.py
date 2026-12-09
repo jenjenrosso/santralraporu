@@ -293,8 +293,6 @@ else:
     all_champions = _snapshot.all_champions
     removed_abnormal_rows = _snapshot.removed_abnormal_rows
 
-    if _snapshot.curtailment_intervals_count > 0:
-        st.info(f"⚡ **{_snapshot.curtailment_intervals_count} adet YAT/Curtailment talimat aralığı** güç eğrisi hesaplamalarından temizlendi.")
     if getattr(_snapshot, "removed_suspected_curtailment_rows", 0) > 0:
         st.caption(
             f"🛡️ Auto/Suspected Filo Kısıntı Koruması: Etiketsiz **{_snapshot.suspected_curtailment_intervals_count} dönem** "

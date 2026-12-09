@@ -263,5 +263,5 @@ def render_tab_consolidated(
 
     # 6. Sekme Yönlendirme Bilgi Kutusu
     st.markdown("<br>", unsafe_allow_html=True)
-    st.info("💡 **Detaylı Analiz & Aksiyon İpuçları:**\n\nYukarıdaki **Power Curve**, **Yaw Offset Hatası**, **Pitch Dinamikleri** veya **Utility Availability** sekmelerine tıklayarak türbin bazlı tekil eğrileri, scatter kıyaslamalarını, rüzgar gülü kutupsal sapma grafiklerini inceleyebilir ve **açık aksiyon takibi** başlatabilirsiniz.")
+    st.info("💡 **Detaylı Analiz & Aksiyon İpuçları:**\n\nYukarıdaki **Power Curve**, **Pitch Dinamikleri** veya **Utility Availability** sekmelerine tıklayarak türbin bazlı tekil eğrileri, scatter kıyaslamalarını inceleyebilir ve **açık aksiyon takibi** başlatabilirsiniz.")
 
