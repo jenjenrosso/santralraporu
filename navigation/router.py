@@ -136,10 +136,17 @@ def render_module_hub():
         }
         div[class*="st-key-hub_card_"] button > div {
             width: 100% !important;
+            max-width: 100% !important;
+            flex: 1 1 100% !important;
+            align-self: stretch !important;
+            margin: 0 !important;
             text-align: left !important;
         }
         div[class*="st-key-hub_card_"] button div[data-testid="stMarkdownContainer"] {
             width: 100% !important;
+            max-width: 100% !important;
+            align-self: stretch !important;
+            margin: 0 !important;
             text-align: left !important;
             display: flex !important;
             flex-direction: column !important;
