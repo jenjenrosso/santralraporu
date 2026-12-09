@@ -608,8 +608,12 @@ def build_daily_summary(
     _iec_int_act = (~is_down_loss) & (~missing_power_mask) & (p_int_lim < (oem_iec - 20.0)) & (p_int_lim > 50.0)
     _der_state = (~is_down_loss) & (d_time > 10.0) & (~np.isin(d_state, [0.0, 18.0]))
 
-    b_curt_down = is_down_loss & (event_is_grid | in_curt)
-    b_down = is_down_loss & event_covered & (~b_curt_down)
+    # Öncelik kuralı: Türbinin kendi arızası / bakımı / majör duruşu (event_covered & ~event_is_grid)
+    # varsa, santralde aynı anda YAT olsa bile o türbin zaten üretemeyeceği için kayıp
+    # Arıza (b_down) kovasına yazılır; yalnızca YAT/RCS kaynaklı veya arızasız YAT duruşları
+    # YAT (b_curt_down) kovasına girer.
+    b_down = is_down_loss & event_covered & (~event_is_grid)
+    b_curt_down = is_down_loss & (~b_down) & (event_is_grid | in_curt)
     b_micro = np.zeros(len(df_s), dtype=bool)
     b_under = (is_pure_loss | (is_down_loss & (~b_curt_down) & (~b_down))) & (~missing_power_mask)
 
