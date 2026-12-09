@@ -20,6 +20,9 @@ PROJECT_ROOT = Path(__file__).resolve().parent
 
 def main() -> None:
     os.chdir(PROJECT_ROOT)
+    # Sunucuda coklu Python sureclerinin OpenBLAS sanal bellek havuzunu sisirmesini onle
+    for _env_k in ("OPENBLAS_NUM_THREADS", "OMP_NUM_THREADS", "MKL_NUM_THREADS", "NUMEXPR_NUM_THREADS"):
+        os.environ.setdefault(_env_k, "1")
     try:
         from services.auto_sync_scheduler import ensure_auto_sync_scheduler_started
 
@@ -49,13 +52,14 @@ def main() -> None:
         kwargs["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
 
     snap_proc = subprocess.Popen(snapshot_cmd, **kwargs)
-    prewarm_proc = subprocess.Popen(prewarm_cmd, **kwargs)
+    prewarm_proc = subprocess.Popen(prewarm_cmd, **kwargs) if "--prewarm" in sys.argv else None
     st_proc = subprocess.Popen(streamlit_cmd, cwd=str(PROJECT_ROOT))
-    print(f"[run_app] Snapshot PID={snap_proc.pid} | PreWarm PID={prewarm_proc.pid} | Streamlit PID={st_proc.pid}")
+    _pw_pid = prewarm_proc.pid if prewarm_proc is not None else "off"
+    print(f"[run_app] Snapshot PID={snap_proc.pid} | PreWarm={_pw_pid} | Streamlit PID={st_proc.pid}")
 
     def _shutdown(*_args):
         for p in (st_proc, snap_proc, prewarm_proc):
-            if p.poll() is None:
+            if p is not None and p.poll() is None:
                 p.terminate()
         sys.exit(0)
 
