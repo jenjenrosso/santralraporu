@@ -1,7 +1,7 @@
 """Saha değişiminde tarih filtresi modunun korunması için birim testler."""
 
 import datetime
-from utils.date_filter_store import month_range, months_span, resolve_plant_switch_range
+from utils.date_filter_store import compute_ytd_range, month_range, months_span, resolve_plant_switch_range
 
 
 def _presets(min_d, max_d):
@@ -102,4 +102,33 @@ def test_months_span_coklu_ay_birlesik_aralik():
     assert months_span([[2026, 12]], min_k, max_k) is None
     assert months_span([], min_k, max_k) is None
     assert months_span([[2026, 0]], min_k, max_k) is None
+
+
+def test_compute_ytd_range_clamps_to_db_bounds_and_handles_past_year():
+    # Normal yil: 1 Ocak'tan bugüne.
+    assert compute_ytd_range(
+        datetime.date(2026, 6, 15), datetime.date(2026, 1, 1), datetime.date(2026, 11, 27)
+    ) == (datetime.date(2026, 1, 1), datetime.date(2026, 6, 15))
+    # Veritabani sinirina kirpilir (gec baslangic / erken bitis).
+    assert compute_ytd_range(
+        datetime.date(2026, 6, 15), datetime.date(2026, 3, 1), datetime.date(2026, 5, 20)
+    ) == (datetime.date(2026, 3, 1), datetime.date(2026, 5, 20))
+    # Bugün veritabani sonundan ilerideyse max_d'ye kirpilir.
+    assert compute_ytd_range(
+        datetime.date(2026, 12, 10), datetime.date(2026, 1, 1), datetime.date(2026, 11, 27)
+    ) == (datetime.date(2026, 1, 1), datetime.date(2026, 11, 27))
+    # Bu yila ait veri yoksa en güncel yila düser.
+    assert compute_ytd_range(
+        datetime.date(2027, 5, 1), datetime.date(2026, 1, 1), datetime.date(2026, 11, 27)
+    ) == (datetime.date(2026, 1, 1), datetime.date(2026, 11, 27))
+
+
+def test_sidebar_has_ytd_button_wiring():
+    from pathlib import Path
+    src = (Path(__file__).resolve().parent.parent / "navigation" / "sidebar_data_and_filters.py").read_text(encoding="utf-8")
+    assert "date_mon_ytd_" in src
+    assert "date_mon_clr_" in src
+    assert "compute_ytd_range" in src
+    assert "Yıl Başı" in src
+    assert "Temizle" in src
 

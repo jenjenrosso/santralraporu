@@ -514,10 +514,28 @@ def render_date_and_engineering_filters(key_suffix: str):
                         if _span is None:
                             _span = _months_span([(_sel_year, mm) for mm in range(1, 13)], _min_d, _max_d) or (_min_d, _max_d)
                         _apply_preset_date(_span, 'custom')
-    if st.button("\u2716 Se\u00e7imi Temizle", width="stretch", key=f"date_mon_clr_{key_suffix}"):
-        st.session_state[_mon_key] = []
-        _fully = _months_span([(_sel_year, mm) for mm in range(1, 13)], _min_d, _max_d) or (_min_d, _max_d)
-        _apply_preset_date(_fully, 'custom')
+    _ytd_col, _clr_col = st.columns(2)
+    with _ytd_col:
+        if st.button("📅 Yıl Başı–Bugün", width="stretch", key=f"date_mon_ytd_{key_suffix}", help="Sene başından (01.01) günümüze kadar filtreler"):
+            from utils.date_filter_store import compute_ytd_range as _ytd_range
+            _ytd_s, _ytd_e = _ytd_range(_today, _min_d, _max_d)
+            if _ytd_e.year in _db_years:
+                st.session_state[_year_key] = _ytd_e.year
+            _ytd_months = []
+            _yy, _mm = _ytd_s.year, _ytd_s.month
+            while (_yy, _mm) <= (_ytd_e.year, _ytd_e.month):
+                _ytd_months.append([int(_yy), int(_mm)])
+                _mm += 1
+                if _mm > 12:
+                    _mm = 1
+                    _yy += 1
+            st.session_state[_mon_key] = _ytd_months
+            _apply_preset_date((_ytd_s, _ytd_e), 'custom')
+    with _clr_col:
+        if st.button("✖ Temizle", width="stretch", key=f"date_mon_clr_{key_suffix}", help="Ay seçimini temizler ve seçili yılın tamamını gösterir"):
+            st.session_state[_mon_key] = []
+            _fully = _months_span([(_sel_year, mm) for mm in range(1, 13)], _min_d, _max_d) or (_min_d, _max_d)
+            _apply_preset_date(_fully, 'custom')
 
     st.markdown("<div style='margin-top: 10px;'></div>", unsafe_allow_html=True)
 

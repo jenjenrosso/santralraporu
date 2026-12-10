@@ -208,3 +208,20 @@ def resolve_plant_switch_range(
         default_mode if default_mode in presets_by_mode else "all",
     )
 
+
+def compute_ytd_range(today: Any, min_d: Any, max_d: Any) -> Tuple[Any, Any]:
+    """Yıl başından bugüne aralığını veritabanı sınırlarına kırparak döndürür.
+
+    Bu yılda veri yoksa (`start > end`), veritabanındaki en güncel yılın
+    başından son gününe düşer. Saf fonksiyondur; Streamlit bağımlılığı yoktur.
+    """
+    import datetime as _dt
+
+    jan1 = _dt.date(today.year, 1, 1)
+    start = max(jan1, min_d)
+    end = min(today, max_d)
+    if start <= end:
+        return (start, end)
+    latest_jan1 = _dt.date(max_d.year, 1, 1)
+    return (max(latest_jan1, min_d), max_d)
+
