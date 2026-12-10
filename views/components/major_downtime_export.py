@@ -131,3 +131,136 @@ def build_major_downtime_excel_bytes(df_disp: pd.DataFrame) -> bytes:
         frame.to_excel(writer, index=False, sheet_name="Major Duruslar")
     bio.seek(0)
     return bio.getvalue()
+
+
+def compute_major_kpi_stats(df_scope: pd.DataFrame, now_dt) -> Dict[str, Any]:
+    """Filtrelenmiş kapsam için 5 KPI sayısını saf şekilde hesaplar (UI yok)."""
+    from services.major_downtime_service import resolve_effective_end
+
+    stats: Dict[str, Any] = {
+        "n_stop": 0,
+        "n_derate": 0,
+        "n_ongoing": 0,
+        "n_ongoing_stop": 0,
+        "n_ongoing_derate": 0,
+        "stop_hours": 0.0,
+        "derate_hours": 0.0,
+        "tot_mwh": 0.0,
+    }
+    if df_scope is None or getattr(df_scope, "empty", True):
+        return stats
+    n_stop = 0
+    n_derate = 0
+    n_ongoing_stop = 0
+    n_ongoing_derate = 0
+    stop_hours = 0.0
+    derate_hours = 0.0
+    tot_mwh = 0.0
+    for _, r in df_scope.iterrows():
+        rd = r.to_dict() if hasattr(r, "to_dict") else dict(r)
+        ev_type = str(rd.get("event_type") or "Tam Duruş").strip()
+        is_derate = (ev_type == "Güç Kısıtı (Derate)")
+        try:
+            is_open = int(rd.get("is_ongoing") or 0) == 1
+        except (TypeError, ValueError):
+            is_open = False
+        try:
+            s_ts = pd.to_datetime(rd.get("start_ts"))
+        except Exception:
+            s_ts = pd.NaT
+        try:
+            e_ts = resolve_effective_end(rd, now_dt=now_dt)
+        except Exception:
+            e_ts = s_ts
+        try:
+            hrs = max(0.0, (e_ts - s_ts).total_seconds() / 3600.0) if pd.notna(s_ts) and pd.notna(e_ts) else 0.0
+        except Exception:
+            hrs = 0.0
+        if is_derate:
+            n_derate += 1
+            derate_hours += hrs
+            if is_open:
+                n_ongoing_derate += 1
+        else:
+            n_stop += 1
+            stop_hours += hrs
+            if is_open:
+                n_ongoing_stop += 1
+        try:
+            m_val = rd.get("manual_lost_kwh")
+            if m_val is not None and pd.notna(m_val):
+                tot_mwh += float(m_val) / 1000.0
+            elif rd.get("computed_lost_kwh") is not None and pd.notna(rd.get("computed_lost_kwh")):
+                tot_mwh += float(rd.get("computed_lost_kwh") or 0.0) / 1000.0
+            elif "lost_mwh" in rd and rd.get("lost_mwh") is not None and pd.notna(rd.get("lost_mwh")):
+                tot_mwh += float(rd.get("lost_mwh") or 0.0)
+        except (TypeError, ValueError):
+            continue
+    stats.update({
+        "n_stop": int(n_stop),
+        "n_derate": int(n_derate),
+        "n_ongoing": int(n_ongoing_stop + n_ongoing_derate),
+        "n_ongoing_stop": int(n_ongoing_stop),
+        "n_ongoing_derate": int(n_ongoing_derate),
+        "stop_hours": float(stop_hours),
+        "derate_hours": float(derate_hours),
+        "tot_mwh": float(tot_mwh),
+    })
+    return stats
+
+
+def render_major_kpi_strip(df_scope: pd.DataFrame, now_dt) -> Dict[str, Any]:
+    """Mevcut 5 `st.metric` kartını filtrelenmiş kapsamla çizer (PTF delta dahil)."""
+    import streamlit as st
+
+    stats = compute_major_kpi_stats(df_scope, now_dt)
+    n_stop = stats["n_stop"]
+    n_derate = stats["n_derate"]
+    n_ongoing = stats["n_ongoing"]
+    n_ongoing_stop = stats["n_ongoing_stop"]
+    n_ongoing_derate = stats["n_ongoing_derate"]
+    stop_hours = stats["stop_hours"]
+    derate_hours = stats["derate_hours"]
+    tot_mwh = stats["tot_mwh"]
+
+    _ptf_delta = None
+    try:
+        from utils.role_manager import can_view_financial_ptf as _cv_kpi
+
+        if bool(_cv_kpi()):
+            from services.ptf_service import load_ptf_hourly as _lp_kpi
+            from calculators.financial_loss import compute_period_ptf_usd as _cp_kpi, format_usd as _fu_kpi
+
+            _dfp = _lp_kpi()
+            if _dfp is not None and not getattr(_dfp, "empty", True) and tot_mwh > 0:
+                try:
+                    _s = pd.to_datetime(df_scope["start_ts"], errors="coerce").min() if (df_scope is not None and not getattr(df_scope, "empty", True) and "start_ts" in getattr(df_scope, "columns", [])) else None
+                    _e = now_dt
+                except Exception:
+                    _s, _e = None, now_dt
+                _info = _cp_kpi(float(tot_mwh), _dfp, _s, _e)
+                if _info and _info.get("usd") is not None:
+                    _ptf_delta = f"≈ {_fu_kpi(_info['usd'])} (PTF)"
+    except Exception:
+        _ptf_delta = None
+
+    k1, k2, k3, k4, k5 = st.columns(5)
+    k1.metric("🛑 Majör Duruş", f"{n_stop}")
+    k2.metric(
+        "⚡ Majör Kısıtlama (Derate)",
+        f"{n_derate}",
+        delta=f"{derate_hours:,.1f} sa kısıtlı",
+        delta_color="off",
+    )
+    k3.metric(
+        "🔴 Devam Eden (Açık)",
+        f"{n_ongoing}",
+        delta=f"{n_ongoing_stop} duruş · {n_ongoing_derate} kısıtlama",
+        delta_color="off",
+    )
+    k4.metric("⏱️ Majör Duruş Saati", f"{stop_hours:,.1f} sa")
+    if _ptf_delta:
+        k5.metric("📉 Toplam Kayıp Üretim", f"{tot_mwh:,.1f} MWh", delta=_ptf_delta, delta_color="off")
+    else:
+        k5.metric("📉 Toplam Kayıp Üretim", f"{tot_mwh:,.1f} MWh")
+    return stats

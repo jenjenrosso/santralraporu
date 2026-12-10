@@ -747,6 +747,13 @@ def render_major_edit_tab(
             st.info("Seçili kriterlere uygun majör duruş kaydı bulunmuyor.")
             return
 
+        try:
+            from views.components.major_downtime_export import render_major_kpi_strip as _render_kpi_edit
+
+            _render_kpi_edit(df_raw, now_dt)
+        except Exception:
+            pass
+
         disp_rows = build_major_display_rows(df_raw, now_dt)
         df_disp = pd.DataFrame(disp_rows)
 

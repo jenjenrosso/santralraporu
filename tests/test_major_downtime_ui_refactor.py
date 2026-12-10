@@ -442,3 +442,49 @@ def test_needs_recalc_triggers():
     ong = {**old, "is_ongoing": 1, "end_ts": None}
     assert needs_loss_recalc(ong, {**ong, "end_ts": "2026-11-01 00:00:00"}) is False
     assert needs_loss_recalc(ong, {**ong, "component": "X"}) is False
+
+
+def _kpi_row(plant, etype, ongoing, start, end, lost_kwh):
+    return {
+        "plant_id": plant,
+        "turbine": "WTG01",
+        "component": "Gearbox",
+        "category": "Major",
+        "event_type": etype,
+        "is_ongoing": ongoing,
+        "start_ts": start,
+        "end_ts": end,
+        "manual_lost_kwh": None,
+        "computed_lost_kwh": lost_kwh,
+    }
+
+
+def test_compute_major_kpi_stats_filtered_vs_portfolio():
+    import datetime as _dt
+
+    from views.components.major_downtime_export import compute_major_kpi_stats
+
+    now = _dt.datetime(2026, 11, 1, 12, 0, 0)
+    df_all = pd.DataFrame([
+        _kpi_row("2 - Bandirma WPP", "Tam Duruş", 0, "2026-10-10 10:00:00", "2026-10-12 10:00:00", 5000.0),
+        _kpi_row("2 - Bandirma WPP", "Güç Kısıtı (Derate)", 1, "2026-10-15 00:00:00", None, 2000.0),
+        _kpi_row("9 - Saros WPP", "Tam Duruş", 0, "2026-10-11 00:00:00", "2026-10-11 12:00:00", 3000.0),
+    ])
+    full = compute_major_kpi_stats(df_all, now)
+    assert full["n_stop"] == 2
+    assert full["n_derate"] == 1
+    assert full["n_ongoing"] == 1
+    assert abs(full["tot_mwh"] - 10.0) < 1e-9
+    assert abs(full["stop_hours"] - (48.0 + 12.0)) < 1e-6
+
+    df_one = df_all[df_all["plant_id"] == "9 - Saros WPP"]
+    one = compute_major_kpi_stats(df_one, now)
+    assert one["n_stop"] == 1
+    assert one["n_derate"] == 0
+    assert one["n_ongoing"] == 0
+    assert abs(one["tot_mwh"] - 3.0) < 1e-9
+    assert one["tot_mwh"] < full["tot_mwh"]
+    assert one["stop_hours"] < full["stop_hours"]
+
+    empty = compute_major_kpi_stats(pd.DataFrame(), now)
+    assert empty["n_stop"] == 0 and empty["tot_mwh"] == 0.0

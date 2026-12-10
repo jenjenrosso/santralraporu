@@ -158,56 +158,6 @@ def render() -> None:
         st.stop()
     now_dt = datetime.datetime.now()
 
-    # 1. Üst Özet KPI Şeridi (Majör Duruş ve Majör Kısıtlama ayrı)
-    n_stop = 0
-    n_derate = 0
-    n_ongoing_stop = 0
-    n_ongoing_derate = 0
-    stop_hours = 0.0
-    derate_hours = 0.0
-    tot_mwh = 0.0
-    if not df_all.empty:
-        for _, r in df_all.iterrows():
-            ev_type = str(r.get("event_type") or "Tam Duruş").strip()
-            is_derate = (ev_type == "Güç Kısıtı (Derate)")
-            is_open = int(r.get("is_ongoing") or 0) == 1
-            s_ts = pd.to_datetime(r["start_ts"])
-            e_ts = resolve_effective_end(r.to_dict(), now_dt=now_dt)
-            hrs = max(0.0, (e_ts - s_ts).total_seconds() / 3600.0)
-            if is_derate:
-                n_derate += 1
-                derate_hours += hrs
-                if is_open:
-                    n_ongoing_derate += 1
-            else:
-                n_stop += 1
-                stop_hours += hrs
-                if is_open:
-                    n_ongoing_stop += 1
-            m_val = r.get("manual_lost_kwh")
-            if pd.notna(m_val):
-                tot_mwh += float(m_val) / 1000.0
-            else:
-                tot_mwh += float(r.get("computed_lost_kwh") or 0.0) / 1000.0
-
-    n_ongoing = n_ongoing_stop + n_ongoing_derate
-    k1, k2, k3, k4, k5 = st.columns(5)
-    k1.metric("🛑 Majör Duruş", f"{n_stop}")
-    k2.metric(
-        "⚡ Majör Kısıtlama (Derate)",
-        f"{n_derate}",
-        delta=f"{derate_hours:,.1f} sa kısıtlı",
-        delta_color="off",
-    )
-    k3.metric(
-        "🔴 Devam Eden (Açık)",
-        f"{n_ongoing}",
-        delta=f"{n_ongoing_stop} duruş · {n_ongoing_derate} kısıtlama",
-        delta_color="off",
-    )
-    k4.metric("⏱️ Majör Duruş Saati", f"{stop_hours:,.1f} sa")
-    k5.metric("📉 Toplam Kayıp Üretim", f"{tot_mwh:,.1f} MWh")
-
     tab_list, tab_add, tab_edit = st.tabs(
         [
             "📋 Aktif & Geçmiş Majör Duruşlar",

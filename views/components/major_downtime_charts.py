@@ -327,6 +327,13 @@ def render_major_filters_and_charts(df_all: pd.DataFrame, now_dt: datetime.datet
             f"⏱️ Duruş: **{f_hrs:,.1f} sa** · 📉 Kayıp: **{f_mwh:,.1f} MWh**"
         )
 
+    try:
+        from views.components.major_downtime_export import render_major_kpi_strip as _render_kpi
+
+        _render_kpi(df_view, now_dt)
+    except Exception:
+        pass
+
     if df_view.empty:
         return df_view
 
