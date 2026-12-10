@@ -67,7 +67,9 @@ ALL_MODULES = {
         'name': 'Üretim ve Hava Tahmin Yönetimi',
         'icon': '⚡',
         'pages': [
-            'Tüm Hava ve Üretim Tahmin Analizleri'
+            '⚡ Türbin Mikro-Üretim Tahmini',
+            '❄️ Buzlanma & İSG Emniyeti [Deneysel Model]',
+            '🎯 Tahmin vs. Gerçekleşen Doğrulama',
         ]
     }
 }
@@ -166,7 +168,7 @@ def get_default_permissions():
         'operations': ['📝 İşlem Kaydı [Test Aşamasında]', '🛑 Majör Duruş Listesi', '⚡ Şalt Arıza Bakım ve Duruş Listesi', '⏱️ Periyodik Muayene & Termin Takibi [Test Aşamasında]'],
         'analysis': ['📈 Performans ve Güç Eğrisi', '💨 Rüzgar Analizi'],
         'inventory': _inventory_view_pages(),
-        'forecast': ['Tüm Hava ve Üretim Tahmin Analizleri']
+        'forecast': ALL_MODULES['forecast']['pages'][:]
     }
     defaults['Şef Teknisyen'] = {
         'modules': ['operations', 'inventory', 'turbine', 'forecast'],
@@ -201,7 +203,7 @@ def get_default_permissions():
         ],
         'analysis': [],
         'inventory': _inventory_view_pages(),
-        'forecast': ['Tüm Hava ve Üretim Tahmin Analizleri']
+        'forecast': ALL_MODULES['forecast']['pages'][:]
     }
     defaults['Operatör'] = {
         'modules': ['operations', 'turbine', 'forecast'],
@@ -226,6 +228,25 @@ def _normalize_legacy_inventory_pages(data: dict) -> dict:
             inv_p = (val.get('pages') or {}).get('inventory', [])
             if 'Tüm Depo ve Varlık İşlemleri' in inv_p:
                 val.setdefault('pages', {})['inventory'] = view_pages[:]
+    return data
+
+
+def _normalize_legacy_forecast_pages(data: dict) -> dict:
+    """Eski 'Tüm Hava ve Üretim Tahmin Analizleri' yetkisini gerçek 3 tahmin sayfasına dönüştürür."""
+    real_pages = ALL_MODULES['forecast']['pages'][:]
+    for key, val in list(data.items()):
+        if key == 'Sistem Yöneticisi' or not isinstance(val, dict):
+            continue
+        if key == '_user_overrides':
+            for _u, ucfg in val.items():
+                if isinstance(ucfg, dict):
+                    fc_p = (ucfg.get('pages') or {}).get('forecast', [])
+                    if 'Tüm Hava ve Üretim Tahmin Analizleri' in fc_p:
+                        ucfg.setdefault('pages', {})['forecast'] = real_pages[:]
+        else:
+            fc_p = (val.get('pages') or {}).get('forecast', [])
+            if 'Tüm Hava ve Üretim Tahmin Analizleri' in fc_p:
+                val.setdefault('pages', {})['forecast'] = real_pages[:]
     return data
 
 
@@ -264,6 +285,7 @@ def load_role_permissions():
                 data = json.load(f)
                 if isinstance(data, dict) and data:
                     data = _normalize_legacy_inventory_pages(data)
+                    data = _normalize_legacy_forecast_pages(data)
                     data = _ensure_universal_operations_pages(data)
                     data['Sistem Yöneticisi'] = {
                         'modules': list(ALL_MODULES.keys()),
