@@ -211,7 +211,16 @@ def render_major_filters_and_charts(df_all: pd.DataFrame, now_dt: datetime.datet
     if df_all.empty:
         return df_all
 
+    try:
+        from utils.role_manager import filter_df_by_authorized_plants as _fdf_charts, has_all_plants_access as _haa_charts
+        df_all = _fdf_charts(df_all, "plant_id")
+        _charts_see_all = bool(_haa_charts())
+    except Exception:
+        _charts_see_all = True
+
     df_enr = enrich_major_downtimes_df(df_all, now_dt=now_dt)
+    if df_enr.empty:
+        return df_enr
     _, _, model_fleet_counts, oem_fleet_counts = _load_turbine_model_lookup()
 
     # ---------- 1. YÖNETİCİ FİLTRE ŞERİDİ ----------
@@ -222,13 +231,23 @@ def render_major_filters_and_charts(df_all: pd.DataFrame, now_dt: datetime.datet
 
     f1, f2, f3 = st.columns([1.2, 1.2, 1.3])
     with f1:
-        sel_plants = st.multiselect(
-            "🏭 Santral Filtresi:",
-            options=plants_avail,
-            default=[],
-            placeholder="Tüm Santraller",
-            key="md_an_flt_plants",
-        )
+        if not _charts_see_all and len(plants_avail) <= 1:
+            sel_plants = list(plants_avail)
+            st.selectbox(
+                "🏭 Santral Filtresi:",
+                options=plants_avail if plants_avail else ["—"],
+                index=0,
+                disabled=True,
+                key="md_an_flt_plants_locked",
+            )
+        else:
+            sel_plants = st.multiselect(
+                "🏭 Santral Filtresi:",
+                options=plants_avail,
+                default=[],
+                placeholder="Tüm Santraller",
+                key="md_an_flt_plants",
+            )
     with f2:
         sel_models = st.multiselect(
             "🌀 Türbin Modeli:",

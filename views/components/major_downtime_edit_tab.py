@@ -357,17 +357,34 @@ def _bulk_refresh_losses(selected_ids, curr_user, now_dt):
 
     _ov = st.empty()
     try:
+        from utils.role_manager import is_plant_authorized as _ipa_ref
+
+        _recs = []
+        for _rid in selected_ids:
+            _fr = get_major_downtime(int(_rid))
+            if _fr:
+                _recs.append(_fr)
+        _blocked_ref = sorted({str(r.get("plant_id") or "") for r in _recs if not _ipa_ref(r.get("plant_id"))})
+        if _blocked_ref:
+            from views.components.upload_overlay import set_action_result_modal as _set_modal_blocked2
+
+            _set_modal_blocked2(
+                "_major_modal_result",
+                "error",
+                "Yetkisiz Santral Kaydı",
+                detail=f"Şu santraller için yetkiniz yok, hiçbir kayıt yenilenmedi: {', '.join(_blocked_ref)}",
+            )
+            st.rerun()
+            return
         _ruo(
             _ov,
             "⏳ Üretim Kaybı Hesaplanıyor...",
-            f"{len(selected_ids)} kayıt 4 kademeli motorla yenileniyor (SCADA → Komşu → Open-Meteo → Arşiv)...",
+            f"{len(_recs)} kayıt 4 kademeli motorla yenileniyor (SCADA → Komşu → Open-Meteo → Arşiv)...",
         )
         _tot = 0.0
         _ok = []
-        for _rid in selected_ids:
-            fresh = get_major_downtime(int(_rid))
-            if not fresh:
-                continue
+        for fresh in _recs:
+            _rid = int(fresh["id"])
             _s = pd.to_datetime(fresh["start_ts"])
             _e = resolve_effective_end(fresh, now_dt=datetime.datetime.now())
             _der = str(fresh.get("event_type") or "Tam Duruş").strip() != "Tam Duruş"
@@ -385,7 +402,7 @@ def _bulk_refresh_losses(selected_ids, curr_user, now_dt):
                 fresh["loss_source"] = str(_calc["source"])
             upsert_major_downtime(fresh, preserve_audit=True)
             _tot += float(_calc["lost_kwh"]) / 1000.0
-            _ok.append(int(_rid))
+            _ok.append(int(fresh["id"]))
         st.session_state.pop("df_event", None)
         _set_modal(
             "_major_modal_result",
@@ -418,9 +435,16 @@ def _bulk_delete_records(selected_ids, curr_user):
     if not can_delete_major_downtime():
         st.error("⛔ Bu işlem için yetkiniz yok (yalnızca owner).")
         return
+    try:
+        from utils.role_manager import is_plant_authorized as _ipa_del
+    except Exception:
+        _ipa_del = lambda _p: False
     ok_ids = []
     for _rid in selected_ids:
         try:
+            _chk = get_major_downtime(int(_rid))
+            if _chk is not None and not _ipa_del(_chk.get("plant_id")):
+                continue
             if delete_major_downtime(int(_rid)):
                 ok_ids.append(int(_rid))
         except Exception:
@@ -482,6 +506,20 @@ def _save_inline_changes(changes, curr_user, now_dt):
 
     _ov = st.empty()
     try:
+        from utils.role_manager import is_plant_authorized as _ipa_save
+
+        _blocked = sorted({str(ch.get("plant") or "") for ch in changes if not _ipa_save(ch.get("plant"))})
+        if _blocked:
+            from views.components.upload_overlay import set_action_result_modal as _set_modal_blocked
+
+            _set_modal_blocked(
+                "_major_modal_result",
+                "error",
+                "Yetkisiz Santral Kaydı",
+                detail=f"Şu santraller için yetkiniz yok, hiçbir kayıt güncellenmedi: {', '.join(_blocked)}",
+            )
+            st.rerun()
+            return
         _need = [c for c in changes if c.get("recalc")]
         if _need:
             _ruo(
@@ -576,103 +614,13 @@ def render_major_edit_tab(
     if _noop_msg:
         st.info(_noop_msg)
 
-    # ---------- Üst filtreler ----------
-    f1, f2, f3, f4 = st.columns([1.4, 1.2, 1.2, 1.0])
-    with f1:
-        f_plants = ["Tümü"] + list(all_plants or [])
-        f_plant = st.selectbox(
-            "Santral (Saha)",
-            f_plants,
-            index=f_plants.index(default_plant) if default_plant in f_plants else 0,
-            key="md_edit_f_plant",
-        )
-    _turb_pool = _edit_plant_turbines(f_plant) if f_plant != "Tümü" else []
-    with f2:
-        _turb_opts = ["Tümü"] + _turb_pool
-        f_turb = st.selectbox("Ekipman (Türbin)", _turb_opts, index=0, key="md_edit_f_turb")
-    with f3:
-        f_comp = st.text_input("Komponent içerir", value="", placeholder="örn: Gearbox", key="md_edit_f_comp")
-    with f4:
-        f_status = st.selectbox("Durum", ["Tümü", "Devam Eden", "Tamamlandı"], index=0, key="md_edit_f_status")
+    try:
+        from utils.role_manager import has_all_plants_access as _haa_edit
+        can_see_all = bool(_haa_edit())
+    except Exception:
+        can_see_all = True
 
-    df_raw = list_major_downtimes(
-        plant_id=None if f_plant == "Tümü" else f_plant,
-        include_archived=False,
-    )
-    if not df_raw.empty:
-        if f_turb != "Tümü":
-            df_raw = df_raw[df_raw["turbine"].astype(str) == f_turb]
-        if f_comp.strip():
-            df_raw = df_raw[df_raw["component"].astype(str).str.contains(f_comp.strip(), case=False, na=False)]
-        if f_status != "Tümü":
-            want_open = 1 if f_status == "Devam Eden" else 0
-            df_raw = df_raw[pd.to_numeric(df_raw["is_ongoing"], errors="coerce").fillna(0).astype(int) == want_open]
-
-    _years = sorted(
-        {pd.to_datetime(v, errors="coerce").year for v in (df_raw["start_ts"].tolist() if (not df_raw.empty and "start_ts" in df_raw.columns) else []) if pd.notna(pd.to_datetime(v, errors="coerce"))},
-        reverse=True,
-    )
-    f_year = st.selectbox(
-        "Yıl", ["Tümü"] + [str(y) for y in _years], index=0, key="md_edit_f_year",
-        help="Başlangıç tarihinin yılına göre filtreler.",
-    )
-    if f_year != "Tümü" and not df_raw.empty:
-        df_raw = df_raw[pd.to_datetime(df_raw["start_ts"], errors="coerce").dt.year == int(f_year)]
-
-    if df_raw.empty and not active_ids:
-        st.info("Seçili kriterlere uygun majör duruş kaydı bulunmuyor.")
-        return
-
-    disp_rows = build_major_display_rows(df_raw, now_dt)
-    df_disp = pd.DataFrame(disp_rows)
-
-    if not active_ids:
-        # ---------- A) Seçim Modu (salt-okunur, çoklu seçim) ----------
-        st.dataframe(
-            df_disp,
-            on_select="rerun",
-            selection_mode="multi-row",
-            hide_index=True,
-            width="stretch",
-            key="md_edit_table",
-        )
-        sel_state = st.session_state.get("md_edit_table", {}) or {}
-        sel_rows = ((sel_state.get("selection") or {}).get("rows")) or []
-        if not sel_rows:
-            st.caption("👆 Düzenlemek veya işlem yapmak için tablodan bir ya da birden fazla satır seçin.")
-            return
-        try:
-            selected_ids = [int(df_disp.iloc[int(i)]["ID"]) for i in sel_rows]
-        except Exception:
-            st.warning("Seçim okunamadı; tabloyu yeniden seçin.")
-            return
-        n_sel = len(selected_ids)
-        edit_label = "✏️ Seçili Kaydı Düzenle" if n_sel == 1 else f"✏️ Seçili {n_sel} Kaydı Düzenle"
-        _can_del = can_delete_major_downtime()
-        _cols = st.columns(3 if _can_del else 2)
-        with _cols[0]:
-            if st.button(edit_label, type="primary", width="stretch", key="md_edit_start"):
-                st.session_state["_md_edit_active_ids"] = selected_ids
-                st.rerun()
-        with _cols[1]:
-            if st.button("🔄 Kayıp MWh'yi Güncel Rüzgara Göre Yenile", width="stretch", key="md_edit_bulk_recalc"):
-                _bulk_refresh_losses(selected_ids, curr_user, now_dt)
-        if _can_del:
-            with _cols[2]:
-                _confirm = st.checkbox(
-                    "Kaydın/Kayıtların silineceğini onaylıyorum",
-                    value=False,
-                    key="md_edit_del_confirm",
-                )
-                if st.button(
-                    "🗑️ Seçili Kaydı/Kayıtları Sil (Orijinal Eventler Geri Gelir)",
-                    type="primary",
-                    width="stretch",
-                    disabled=not _confirm,
-                    key="md_edit_del",
-                ):
-                    _bulk_delete_records(selected_ids, curr_user)
-    else:
+    if active_ids:
         # ---------- B) Tablo İçi Düzenleme Modu ----------
         st.info(
             f"✏️ **Düzenleme Modu — {len(active_ids)} kayıt:** "
@@ -681,13 +629,24 @@ def render_major_edit_tab(
             "kaydı **🔴 Devam Ediyor** yapar."
         )
         records = []
+        skipped_ids = []
+        try:
+            from utils.role_manager import is_plant_authorized as _ipa_rec
+        except Exception:
+            _ipa_rec = lambda _p: True
         for _rid in active_ids:
             try:
                 _r = get_major_downtime(int(_rid))
             except Exception:
                 _r = None
-            if _r is not None:
-                records.append(_r)
+            if _r is None:
+                continue
+            if not _ipa_rec(_r.get("plant_id")):
+                skipped_ids.append(str(_rid))
+                continue
+            records.append(_r)
+        if skipped_ids:
+            st.warning(f"⛔ Yetkisiz santral kayıtları açılmaz: {', '.join('#' + s for s in skipped_ids)}.")
         if not records:
             st.warning("Seçili kayıtlar bulunamadı (silinmiş olabilir).")
             if st.button("⬅️ Listeye Dön", key="md_edit_back_empty"):
@@ -738,6 +697,119 @@ def render_major_edit_tab(
                 else:
                     _save_inline_changes(changes, curr_user, now_dt)
 
+    else:
+        # ---------- Üst filtreler (yalnızca Seçim Modu'nda) ----------
+        try:
+            from utils.role_manager import filter_authorized_plants as _fap_flt
+            _auth_plants = [p for p in _fap_flt(list(all_plants or [])) if str(p).strip()]
+        except Exception:
+            _auth_plants = list(all_plants or [])
+        if can_see_all:
+            f_plants = ["Tümü"] + list(all_plants or [])
+        else:
+            f_plants = _auth_plants
+        if not f_plants:
+            st.warning("Yetkili olduğunuz santral bulunamadı.")
+            return
+        f1, f2, f3, f4 = st.columns([1.4, 1.2, 1.2, 1.0])
+        with f1:
+            f_plant = st.selectbox(
+                "Santral (Saha)",
+                f_plants,
+                index=f_plants.index(default_plant) if default_plant in f_plants else 0,
+                disabled=(not can_see_all and len(f_plants) <= 1),
+                key="md_edit_f_plant",
+            )
+        _turb_pool = _edit_plant_turbines(f_plant) if f_plant != "Tümü" else []
+        with f2:
+            _turb_opts = ["Tümü"] + _turb_pool
+            f_turb = st.selectbox("Ekipman (Türbin)", _turb_opts, index=0, key="md_edit_f_turb")
+        with f3:
+            f_comp = st.text_input("Komponent içerir", value="", placeholder="örn: Gearbox", key="md_edit_f_comp")
+        with f4:
+            f_status = st.selectbox("Durum", ["Tümü", "Devam Eden", "Tamamlandı"], index=0, key="md_edit_f_status")
+
+        df_raw = list_major_downtimes(
+            plant_id=None if (can_see_all and f_plant == "Tümü") else f_plant,
+            include_archived=False,
+        )
+        try:
+            from utils.role_manager import filter_df_by_authorized_plants as _fdf_edit
+            df_raw = _fdf_edit(df_raw, "plant_id")
+        except Exception:
+            pass
+        if not df_raw.empty:
+            if f_turb != "Tümü":
+                df_raw = df_raw[df_raw["turbine"].astype(str) == f_turb]
+            if f_comp.strip():
+                df_raw = df_raw[df_raw["component"].astype(str).str.contains(f_comp.strip(), case=False, na=False)]
+            if f_status != "Tümü":
+                want_open = 1 if f_status == "Devam Eden" else 0
+                df_raw = df_raw[pd.to_numeric(df_raw["is_ongoing"], errors="coerce").fillna(0).astype(int) == want_open]
+
+        _years = sorted(
+            {pd.to_datetime(v, errors="coerce").year for v in (df_raw["start_ts"].tolist() if (not df_raw.empty and "start_ts" in df_raw.columns) else []) if pd.notna(pd.to_datetime(v, errors="coerce"))},
+            reverse=True,
+        )
+        f_year = st.selectbox(
+            "Yıl", ["Tümü"] + [str(y) for y in _years], index=0, key="md_edit_f_year",
+            help="Başlangıç tarihinin yılına göre filtreler.",
+        )
+        if f_year != "Tümü" and not df_raw.empty:
+            df_raw = df_raw[pd.to_datetime(df_raw["start_ts"], errors="coerce").dt.year == int(f_year)]
+
+        if df_raw.empty:
+            st.info("Seçili kriterlere uygun majör duruş kaydı bulunmuyor.")
+            return
+
+        disp_rows = build_major_display_rows(df_raw, now_dt)
+        df_disp = pd.DataFrame(disp_rows)
+
+        # ---------- A) Seçim Modu (salt-okunur, çoklu seçim) ----------
+        st.dataframe(
+            df_disp,
+            on_select="rerun",
+            selection_mode="multi-row",
+            hide_index=True,
+            width="stretch",
+            key="md_edit_table",
+        )
+        sel_state = st.session_state.get("md_edit_table", {}) or {}
+        sel_rows = ((sel_state.get("selection") or {}).get("rows")) or []
+        if not sel_rows:
+            st.caption("👆 Düzenlemek veya işlem yapmak için tablodan bir ya da birden fazla satır seçin.")
+            return
+        try:
+            selected_ids = [int(df_disp.iloc[int(i)]["ID"]) for i in sel_rows]
+        except Exception:
+            st.warning("Seçim okunamadı; tabloyu yeniden seçin.")
+            return
+        n_sel = len(selected_ids)
+        edit_label = "✏️ Seçili Kaydı Düzenle" if n_sel == 1 else f"✏️ Seçili {n_sel} Kaydı Düzenle"
+        _can_del = can_delete_major_downtime()
+        _cols = st.columns(3 if _can_del else 2)
+        with _cols[0]:
+            if st.button(edit_label, type="primary", width="stretch", key="md_edit_start"):
+                st.session_state["_md_edit_active_ids"] = selected_ids
+                st.rerun()
+        with _cols[1]:
+            if st.button("🔄 Kayıp MWh'yi Güncel Rüzgara Göre Yenile", width="stretch", key="md_edit_bulk_recalc"):
+                _bulk_refresh_losses(selected_ids, curr_user, now_dt)
+        if _can_del:
+            with _cols[2]:
+                _confirm = st.checkbox(
+                    "Kaydın/Kayıtların silineceğini onaylıyorum",
+                    value=False,
+                    key="md_edit_del_confirm",
+                )
+                if st.button(
+                    "🗑️ Seçili Kaydı/Kayıtları Sil (Orijinal Eventler Geri Gelir)",
+                    type="primary",
+                    width="stretch",
+                    disabled=not _confirm,
+                    key="md_edit_del",
+                ):
+                    _bulk_delete_records(selected_ids, curr_user)
     # ---------- Toplu işlemler ----------
     with st.expander("🔧 Toplu İşlemler", expanded=False):
         if st.button(
@@ -759,18 +831,32 @@ def render_major_edit_tab(
                     "⏳ Üretim Kaybı Hesaplanıyor...",
                     "4 kademeli motor çalışıyor: SCADA → Komşu → Open-Meteo → ERA5 arşiv tamamlaması...",
                 )
-                res_ref = refresh_major_downtimes_for_plant(plant_id=None, force_all=True, allow_remote_fetch=True)
-                st.session_state.pop("df_event", None)
-                _set_modal_bulk(
-                    "_major_modal_result",
-                    "success",
-                    "Toplu Yenileme Tamamlandı",
-                    detail=(
-                        f"**Taranan kayıt:** {res_ref['checked']}\n\n"
-                        f"**Güncellenen kayıt:** {res_ref['updated']}\n\n"
-                        f"**Gerçek SCADA'ya yükseltilen:** {res_ref['upgraded_to_scada']}"
-                    ),
-                )
+                try:
+                    from utils.role_manager import filter_authorized_plants as _fap_bulk
+
+                    _bulk_targets = [None] if can_see_all else [p for p in _fap_bulk(list(all_plants or [])) if str(p).strip()]
+                except Exception:
+                    _bulk_targets = [None] if can_see_all else []
+                if not _bulk_targets:
+                    st.warning("Yetkili olduğunuz santral bulunamadı.")
+                else:
+                    _agg = {"checked": 0, "updated": 0, "upgraded_to_scada": 0}
+                    for _tp in _bulk_targets:
+                        _r = refresh_major_downtimes_for_plant(plant_id=_tp, force_all=True, allow_remote_fetch=True)
+                        for _kk in _agg:
+                            _agg[_kk] += int(_r.get(_kk) or 0)
+                    res_ref = _agg
+                    st.session_state.pop("df_event", None)
+                    _set_modal_bulk(
+                        "_major_modal_result",
+                        "success",
+                        "Toplu Yenileme Tamamlandı",
+                        detail=(
+                            f"**Taranan kayıt:** {res_ref['checked']}\n\n"
+                            f"**Güncellenen kayıt:** {res_ref['updated']}\n\n"
+                            f"**Gerçek SCADA'ya yükseltilen:** {res_ref['upgraded_to_scada']}"
+                        ),
+                    )
             except Exception as ex:
                 from views.components.upload_overlay import set_action_result_modal as _set_modal_bulk_err
 

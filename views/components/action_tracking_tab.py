@@ -144,16 +144,31 @@ def render_action_tracking_tab(
     col_fl1, col_fl2, col_fl3, col_fl4 = st.columns([2, 2, 2, 3])
 
     plants_in_acts = sorted(list({a.get('plant', '') for a in actions if a.get('plant')}))
+    try:
+        from utils.role_manager import has_all_plants_access as _haa_trk
+        _trk_see_all = bool(_haa_trk())
+    except Exception:
+        _trk_see_all = True
     if active_plant and active_plant not in plants_in_acts:
         plants_in_acts = sorted(plants_in_acts + [active_plant])
-    _plant_opts = ["Tümü"] + plants_in_acts
     with col_fl1:
-        filter_plant = st.selectbox(
-            "🏭 Santral:",
-            _plant_opts,
-            index=_plant_opts.index(active_plant) if active_plant in _plant_opts else 0,
-            key="act_filter_plant",
-        )
+        if _trk_see_all:
+            _plant_opts_trk = ["Tümü"] + plants_in_acts
+            filter_plant = st.selectbox(
+                "🏭 Santral:",
+                _plant_opts_trk,
+                index=_plant_opts_trk.index(active_plant) if active_plant in _plant_opts_trk else 0,
+                key="act_filter_plant",
+            )
+        else:
+            _plant_opts_trk = plants_in_acts if plants_in_acts else ([active_plant] if active_plant else ["—"])
+            filter_plant = st.selectbox(
+                "🏭 Santral:",
+                _plant_opts_trk,
+                index=_plant_opts_trk.index(active_plant) if active_plant in _plant_opts_trk else 0,
+                disabled=len(_plant_opts_trk) <= 1,
+                key="act_filter_plant",
+            )
 
     all_companies = sorted(list({a.get('target_company', '') for a in actions if a.get('target_company')}))
     with col_fl2:

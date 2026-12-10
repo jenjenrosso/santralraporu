@@ -330,7 +330,10 @@ def test_build_upsert_payload_matches_extract_output():
 
 def test_edit_mode_not_blocked_by_empty_filter():
     src = open("views/components/major_downtime_edit_tab.py", encoding="utf-8").read()
-    assert "if df_raw.empty and not active_ids:" in src
+    assert "if df_raw.empty:\n" in src
+    assert "if df_raw.empty and not active_ids" not in src
+    assert src.index("if active_ids:") < src.index('selection_mode="multi-row"')
+    assert src.count("build_major_display_rows(df_raw, now_dt)") == 1
 
 
 def test_st_app_smoke_data_editor_form_cancel():

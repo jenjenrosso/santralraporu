@@ -59,7 +59,19 @@ def render() -> None:
         unsafe_allow_html=True,
     )
 
-    df_raw = list_substation_outages(plant_id=None)
+    try:
+        from utils.role_manager import (
+            filter_df_by_authorized_plants as _s_fdf,
+            has_all_plants_access as _s_haa,
+            is_plant_authorized as _s_ipa,
+        )
+        _sub_can_see_all = bool(_s_haa())
+    except Exception:
+        _sub_can_see_all = True
+        _s_fdf = lambda df, col: df
+        _s_ipa = lambda _p: True
+
+    df_raw = _s_fdf(list_substation_outages(plant_id=None), "plant_id")
     now_dt = datetime.datetime.now()
     df_enr = enrich_substation_df(df_raw, now_dt=now_dt)
 
@@ -101,7 +113,17 @@ def render() -> None:
 
             f1, f2, f3 = st.columns([1.2, 1.3, 1.1])
             with f1:
-                sel_plants = st.multiselect("🏭 Santral:", plants_avail, default=[], placeholder="Tüm Santraller", key="sub_flt_plant")
+                if not _sub_can_see_all and len(plants_avail) <= 1:
+                    sel_plants = list(plants_avail)
+                    st.selectbox(
+                        "🏭 Santral:",
+                        options=plants_avail if plants_avail else ["—"],
+                        index=0,
+                        disabled=True,
+                        key="sub_flt_plant_locked",
+                    )
+                else:
+                    sel_plants = st.multiselect("🏭 Santral:", plants_avail, default=[], placeholder="Tüm Santraller", key="sub_flt_plant")
             with f2:
                 sel_cats = st.multiselect("🏷️ Kategori:", cats_avail, default=[], placeholder="Tüm Kategoriler", key="sub_flt_cat")
             with f3:
@@ -220,6 +242,9 @@ def render() -> None:
                 key="sub_edit_sel",
             )
             rec = get_substation_outage(int(sel_eid))
+            if rec is not None and not _s_ipa(rec.get("plant_id")):
+                st.error("Bu santral için kayıt yetkiniz yok.")
+                rec = None
             if rec:
                 e1, e2, e3 = st.columns(3)
                 with e1:
@@ -261,6 +286,9 @@ def render() -> None:
                 b1, b2 = st.columns([2, 1])
                 with b1:
                     if st.button("💾 Değişiklikleri Kaydet", type="primary", width="stretch", key=f"sub_e_save_{sel_eid}"):
+                        if not _s_ipa(rec.get("plant_id")):
+                            st.error("Bu santral için kayıt yetkiniz yok.")
+                            st.stop()
                         s_comb = datetime.datetime.combine(ns_date, ns_time)
                         e_comb = datetime.datetime.combine(ne_date, ne_time)
                         if not n_ongoing and e_comb < s_comb:
@@ -280,6 +308,9 @@ def render() -> None:
                             st.rerun()
                 with b2:
                     if st.button("🗑️ Kaydı Sil", width="stretch", key=f"sub_e_del_{sel_eid}"):
+                        if not _s_ipa(rec.get("plant_id")):
+                            st.error("Bu santral için kayıt yetkiniz yok.")
+                            st.stop()
                         if delete_substation_outage(int(sel_eid)):
                             st.session_state.pop("sub_edit_record_id", None)
                             st.success(f"Kayıt #{sel_eid} silindi.")

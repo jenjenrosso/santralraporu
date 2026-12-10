@@ -184,14 +184,19 @@ def render_plan_tab(df_certs: pd.DataFrame, cert_data: list, plan_data: list) ->
 
             try:
                 from config.plant_registry import list_plant_ids as _plan_pids
-                saha_list = ["-- Saha Seçiniz --"] + _plan_pids() + ["Tümü / Merkez"]
+                from utils.role_manager import filter_authorized_plants as _fap_plan, has_all_plants_access as _haa_plan
+                _plan_all = [s for s in _plan_pids() if str(s).strip()]
+                if bool(_haa_plan()):
+                    saha_list = ["-- Saha Seçiniz --"] + _plan_all + ["Tümü / Merkez"]
+                else:
+                    saha_list = [s for s in _fap_plan(_plan_all) if str(s).strip()] or ["—"]
             except Exception:
                 saha_list = ["-- Saha Seçiniz --", "Tümü / Merkez"]
             if pers_plant_val and pers_plant_val in saha_list:
                 saha_idx = saha_list.index(pers_plant_val)
             else:
                 saha_idx = 0
-            plan_saha = st.selectbox("🏭 Saha / Santral:", saha_list, index=saha_idx, key="new_plan_saha_sel")
+            plan_saha = st.selectbox("🏭 Saha / Santral:", saha_list, index=saha_idx, disabled=(len(saha_list) == 1 and saha_list[0] not in ("-- Saha Seçiniz --", "Tümü / Merkez")), key="new_plan_saha_sel")
 
             selected_cert_item = None
             if pers_crit_certs:
@@ -225,8 +230,15 @@ def render_plan_tab(df_certs: pd.DataFrame, cert_data: list, plan_data: list) ->
         st.markdown("<br>", unsafe_allow_html=True)
         sub_plan = st.button("💾 Yeni Eğitim Planını Kaydet ve Onayla", type="primary", width="stretch", key="save_new_plan_action_btn")
         if sub_plan:
+            try:
+                from utils.role_manager import is_plant_authorized as _ipa_plan
+                _plan_saha_ok = bool(_ipa_plan(plan_saha))
+            except Exception:
+                _plan_saha_ok = True
             if not plan_pers or plan_pers in ["-- Personel Seçiniz --", "-- Yaklaşan Eğitimi Olan Personel Yok --", "-- Kayıtlı Personel Yok --"]:
                 st.error("Lütfen listeden eğitimi planlanacak bir personel seçiniz.")
+            elif not _plan_saha_ok:
+                st.error("Bu saha için kayıt yetkiniz yok.")
             elif plan_saha == "-- Saha Seçiniz --":
                 st.error("Lütfen bir Saha / Santral seçiniz.")
             elif plan_cat == "-- Kategori Seçiniz --":

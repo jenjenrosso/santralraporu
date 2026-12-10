@@ -54,7 +54,16 @@ render_page_header_with_plant(
 )
 
 active_plant = st.session_state.get('selected_plant') or get_default_plant_id()
-show_all_plants = st.checkbox("🌐 Tüm sahaların aksiyonlarını göster", value=False, key="act_show_all_plants")
+try:
+    from utils.role_manager import has_all_plants_access as _haa_act, is_plant_authorized as _ipa_act
+    can_see_all = bool(_haa_act())
+except Exception:
+    can_see_all = True
+    _ipa_act = lambda _p: True
+if can_see_all:
+    show_all_plants = st.checkbox("🌐 Tüm sahaların aksiyonlarını göster", value=False, key="act_show_all_plants")
+else:
+    show_all_plants = False
 
 # Saha değişince eski filtre/seçim state'lerini sıfırla (başka sahanın ekranı kalmasın)
 if st.session_state.get('_act_scope_plant') != (active_plant, show_all_plants):
@@ -64,10 +73,17 @@ if st.session_state.get('_act_scope_plant') != (active_plant, show_all_plants):
         st.session_state.pop(_k, None)
 
 all_actions = load_actions()
-if show_all_plants:
+if show_all_plants and can_see_all:
     actions = all_actions
+elif not can_see_all:
+    if not _ipa_act(active_plant):
+        from utils.role_manager import get_session_user_scope as _gscope_act
+
+        _, _my_plants = _gscope_act()
+        active_plant = _my_plants[0] if _my_plants else active_plant
+    actions = [a for a in all_actions if _ipa_act(a.get("plant") or "")]
 else:
-    actions = [a for a in all_actions if a.get('plant') == active_plant]
+    actions = [a for a in all_actions if (a.get("plant") or "") == active_plant]
 
 from theme import render_horizontal_tabs
 

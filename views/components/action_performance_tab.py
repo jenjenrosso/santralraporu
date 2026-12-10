@@ -39,10 +39,19 @@ def render_action_performance_tab(actions, plants_in_acts=None, all_companies=No
     col_p_ctl1, col_p_ctl2, col_p_ctl3 = st.columns([2, 2, 2])
     with col_p_ctl1:
         sla_target_days = st.slider("🎯 Hedef Çözüm Süresi (Gün):", min_value=3, max_value=30, value=7, step=1, help="Aksiyonların bu gün sayısının altında çözülmesi hedeflenir.")
-    with col_p_ctl2:
+    try:
+        from utils.role_manager import has_all_plants_access as _haa_perf
+        _perf_see_all = bool(_haa_perf())
+    except Exception:
+        _perf_see_all = True
+    if _perf_see_all:
         _p_opts = ["Tümü"] + plants_in_acts
+    else:
+        _p_opts = plants_in_acts if plants_in_acts else ([active_plant] if active_plant else ["—"])
+    with col_p_ctl2:
         perf_plant_filter = st.selectbox("🏭 Santral Kapsamı:", _p_opts,
                                          index=_p_opts.index(active_plant) if active_plant in _p_opts else 0,
+                                         disabled=(not _perf_see_all and len(_p_opts) <= 1),
                                          key="perf_plant_sel")
     with col_p_ctl3:
         perf_comp_filter = st.selectbox("🏢 Firma Filtresi:", ["Tüm Firmalar"] + all_companies, key="perf_comp_sel")

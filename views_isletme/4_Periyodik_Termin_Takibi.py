@@ -48,7 +48,11 @@ def render(*args, **kwargs):
     user_name = logged_user.get('name', 'Mehmet Sait Karaoğlu')
     user_role = logged_user.get('role', 'Sistem Yöneticisi')
     user_plant = logged_user.get('plant', 'Tümü')
-    is_multi_plant_user = (user_plant in ["Tümü", "", None]) or ("müdür" in user_role.lower()) or ("yönetici" in user_role.lower() and user_plant == "Tümü")
+    try:
+        from utils.role_manager import has_all_plants_access
+        is_multi_plant_user = bool(has_all_plants_access(user_role, user_plant))
+    except Exception:
+        is_multi_plant_user = True
     def find_plant_representative(plant_name, representative_role):
         """
         Belirli bir santraldeki ilgili temsilciyi (İSG, Çevre, IT vb.) users_db üzerinden bulur.
@@ -86,9 +90,13 @@ def render(*args, **kwargs):
             
         df_t['durum'] = df_t['kalan_gun'].apply(calc_termin_status)
     
-        # Kullanıcı yetki kısıtı
-        if not is_multi_plant_user:
-            df_t = df_t[df_t['santral'] == user_plant]
+        # Yetki kapsamı: yalnızca yetkili sahalar (SSOT; virgüllü çoklu saha dahil).
+        try:
+            from utils.role_manager import filter_df_by_authorized_plants as _fdf_term
+            df_t = _fdf_term(df_t, "santral", user_role, user_plant)
+        except Exception:
+            if not is_multi_plant_user:
+                df_t = df_t[df_t['santral'] == user_plant]
     else:
         df_t = pd.DataFrame()
     if not df_t.empty:
@@ -114,6 +122,11 @@ def render(*args, **kwargs):
             plant_options = _t_pids() or [user_plant]
         except Exception:
             plant_options = [user_plant]
+        try:
+            from utils.role_manager import filter_authorized_plants as _fap_term
+            plant_options = [p for p in _fap_term(plant_options, user_role, user_plant) if str(p).strip()] or plant_options
+        except Exception:
+            pass
     
         f_c1, f_c2 = st.columns(2)
         with f_c1:

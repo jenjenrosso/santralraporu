@@ -28,6 +28,12 @@ def render(*args, **kwargs) -> None:
     cert_data = load_certificates()
     plan_data = load_training_plans()
 
+    try:
+        from utils.role_manager import filter_df_by_authorized_plants as _fdf_tr, is_plant_authorized as _ipa_tr
+        plan_data = [p for p in (plan_data or []) if isinstance(p, dict) and _ipa_tr(p.get("saha"))]
+    except Exception:
+        pass
+
     planned_keys = set()
     for p in plan_data:
         if p.get("durum") == "📅 Planlandı":
@@ -58,6 +64,12 @@ def render(*args, **kwargs) -> None:
         df_certs["planlandi"] = df_certs.apply(check_is_planned, axis=1)
     else:
         df_certs = pd.DataFrame()
+
+    try:
+        from utils.role_manager import filter_df_by_authorized_plants as _fdf_tr2
+        df_certs = _fdf_tr2(df_certs, "saha")
+    except Exception:
+        pass
 
     yetkinlik_tab_options = [
         "📋 Personel Yetkinlik & Sertifika Takibi",

@@ -1,6 +1,8 @@
 import os
 import json
 import logging
+import re
+from typing import Dict, List, Optional, Tuple
 logger = logging.getLogger(__name__)
 
 try:
@@ -426,34 +428,127 @@ ALL_PLANTS_ROLES = {
 }
 
 
+def _read_session_user() -> Dict[str, str]:
+    """Oturumdaki kullanıcı sözlüğü (yoksa / runtime yoksa boş sözlük)."""
+    try:
+        import streamlit as _st_rbac
+
+        _u = _st_rbac.session_state.get("user") or {}
+        if isinstance(_u, dict):
+            return _u
+    except Exception:
+        pass
+    return {}
+
+
 def has_all_plants_access(role: str = None, user_plant: str = None) -> bool:
     """Kullanıcının tüm santralleri seçip görüntüleyebilme yetkisi.
     - Üst yönetim ve Sistem Yöneticisi rolleri, plant alanı ne olursa olsun her zaman tüm santralleri görür.
     - Diğer rollerde plant alanı 'Tümü' (veya boş) ise tüm santralleri görür.
+    - Argümansız çağrıda oturumdaki `user` kaydından role/plant okunur
+      (oturum yoksa non-streamlit uyumluluk için boş değerlerle değerlendirilir).
     """
+    if role is None and user_plant is None:
+        _u = _read_session_user()
+        role = _u.get("role", "")
+        user_plant = _u.get("plant", "")
     if (role or '').strip() in ALL_PLANTS_ROLES:
         return True
     p = (user_plant or '').strip()
     return p in ('', 'Tümü')
 
 
+def _plant_core_token(val: str) -> str:
+    """Saha adını karşılaştırılabilir çekirdeğe indirger.
+
+    Baştaki "N - " öneki, sondaki santral tipi (WPP/RES/GES/HES/SPP/HPP) ve
+    Türkçe karakter duyarlılığı temizlenir:
+    "9 - Saros WPP" / "Saros WPP" / "Saros RES" / "Saros" -> "saros".
+    """
+    s = str(val or "").strip()
+    s = re.sub(r"^\s*\d+\s*-\s*", "", s)
+    s = re.sub(r"\s*\b(wpp|res|ges|hes|spp|hpp)\b\s*$", "", s, flags=re.IGNORECASE)
+    s = s.lower()
+    for _a, _b in (("ı", "i"), ("ş", "s"), ("ğ", "g"), ("ü", "u"), ("ö", "o"), ("ç", "c")):
+        s = s.replace(_a, _b)
+    s = re.sub(r"[^a-z0-9 ]+", "", s)
+    return re.sub(r"\s+", " ", s).strip()
+
+
+def get_session_user_scope(role: str = None, user_plant: str = None) -> Tuple[bool, List[str]]:
+    """Oturumdaki (veya verilen) kullanıcı için `(tum_sahalar_mi, yetkili_ham_sahalar)` döndürür."""
+    if role is None and user_plant is None:
+        _u = _read_session_user()
+        role = _u.get("role", "")
+        user_plant = _u.get("plant", "")
+    has_all = has_all_plants_access(role, user_plant)
+    raw = [x.strip() for x in str(user_plant or "").split(",") if x.strip()]
+    return has_all, raw
+
+
+def is_plant_authorized(plant_id: str, role: str = None, user_plant: str = None) -> bool:
+    """Tek saha için yetki denetimi (fail-closed).
+
+    Tüm sahalara erişimi varsa True. Aksi halde boş/"Tümü"/"Tüm Santraller"
+    her zaman False; yalnızca kullanıcının virgülle ayrılmış yetkili sahalarından
+    biriyle tam eşleşme (case-insensitive) veya boş-olmayan çekirdek-token
+    eşitliği varsa True.
+    """
+    if role is None and user_plant is None:
+        _u = _read_session_user()
+        role = _u.get("role", "")
+        user_plant = _u.get("plant", "")
+    if has_all_plants_access(role, user_plant):
+        return True
+    p = str(plant_id or "").strip()
+    if not p or p in ("Tümü", "Tüm Santraller"):
+        return False
+    allowed = [x.strip() for x in str(user_plant or "").split(",") if x.strip()]
+    if not allowed:
+        return False
+    pl = p.lower()
+    for a in allowed:
+        if pl == a.strip().lower():
+            return True
+    tok = _plant_core_token(p)
+    if tok:
+        for a in allowed:
+            if _plant_core_token(a) == tok:
+                return True
+    return False
+
+
 def filter_authorized_plants(plants, role: str = None, user_plant: str = None):
-    """Çoklu-santral sayfalarında kullanıcının yalnızca yetkili olduğu santralleri döndürür."""
+    """Çoklu-santral sayfalarında kullanıcının yalnızca yetkili olduğu santralleri döndürür.
+
+    Eşleşme yoksa BOŞ liste döner (asla tüm santraller açılmaz).
+    """
     if not plants:
         return []
     if role is None and user_plant is None:
-        try:
-            import streamlit as _st_rbac
-            _u = _st_rbac.session_state.get("user") or {}
-            role = _u.get("role", "")
-            user_plant = _u.get("plant", "")
-        except Exception:
-            return list(plants)
+        _u = _read_session_user()
+        role = _u.get("role", "")
+        user_plant = _u.get("plant", "")
     if has_all_plants_access(role, user_plant):
         return list(plants)
-    allowed = {x.strip().lower() for x in str(user_plant or "").split(",") if x.strip()}
-    if not allowed:
-        return list(plants)
-    filtered = [p for p in plants if str(p).strip().lower() in allowed or any(a in str(p).strip().lower() for a in allowed)]
-    return filtered
+    return [p for p in plants if is_plant_authorized(p, role=role, user_plant=user_plant)]
+
+
+def filter_df_by_authorized_plants(df, plant_col: str, role: str = None, user_plant: str = None):
+    """Veri çerçevesini yetkili sahalara süzer (satır bazında fail-closed)."""
+    import pandas as _pd
+
+    if df is None or getattr(df, "empty", True) or plant_col not in getattr(df, "columns", []):
+        return df
+    if role is None and user_plant is None:
+        _u = _read_session_user()
+        role = _u.get("role", "")
+        user_plant = _u.get("plant", "")
+    if has_all_plants_access(role, user_plant):
+        return df
+    mask = df[plant_col].astype(str).map(lambda v: is_plant_authorized(v, role=role, user_plant=user_plant))
+    try:
+        return df[mask.fillna(False).astype(bool)].copy()
+    except Exception:
+        return df[mask.fillna(False).astype(bool)]
 

@@ -52,8 +52,17 @@ def render_cert_tab(df_certs: pd.DataFrame, cert_data: list, plan_data: list) ->
     col_pop_saha, col_pop1, col_pop2, col_pop3 = st.columns(4)
 
     all_plants = sorted(df_certs['saha'].unique().tolist()) if not df_certs.empty else []
+    try:
+        from utils.role_manager import has_all_plants_access as _haa_cert
+        _cert_see_all = bool(_haa_cert())
+    except Exception:
+        _cert_see_all = True
     with col_pop_saha:
-        selected_plant_filter = st.selectbox("🏭 1. Saha / Santral:", ["Tüm Sahalar"] + all_plants, key="t1_saha_sel")
+        if _cert_see_all:
+            selected_plant_filter = st.selectbox("🏭 1. Saha / Santral:", ["Tüm Sahalar"] + all_plants, key="t1_saha_sel")
+        else:
+            _cert_opts = all_plants if all_plants else ["—"]
+            selected_plant_filter = st.selectbox("🏭 1. Saha / Santral:", _cert_opts, index=0, disabled=len(_cert_opts) <= 1, key="t1_saha_sel")
 
     all_categories = sorted(df_certs['egitim_kategori'].unique().tolist()) if not df_certs.empty else []
     with col_pop1:
@@ -176,7 +185,13 @@ def render_cert_tab(df_certs: pd.DataFrame, cert_data: list, plan_data: list) ->
                     saha_list = _cert_pids() + ["Tümü / Merkez"]
                 except Exception:
                     saha_list = ["Tümü / Merkez"]
-                new_saha_choice = st.selectbox("Sorumlu Saha / Santral:", saha_list)
+                try:
+                    from utils.role_manager import filter_authorized_plants as _fap_cert2, has_all_plants_access as _haa_cert2
+                    if not bool(_haa_cert2()):
+                        saha_list = [s for s in _fap_cert2([s for s in saha_list if s != "Tümü / Merkez"]) if str(s).strip()] or ["—"]
+                except Exception:
+                    pass
+                new_saha_choice = st.selectbox("Sorumlu Saha / Santral:", saha_list, disabled=len(saha_list) <= 1)
                 cat_existing = sorted(df_certs['egitim_kategori'].unique().tolist()) if not df_certs.empty else ["GWO Eğitimi", "EKAT Eğitimi", "Temel Elektrik", "İlk Yardım", "Yangın Eğitimi"]
                 cat_choice = st.selectbox("Eğitim Kategorisi:", cat_existing + ["-- Yeni Kategori Ekle --"])
                 new_cat_name = st.text_input("Yeni Kategori Adı:", placeholder="Örn: Yüksekte Çalışma & Kurtarma") if cat_choice == "-- Yeni Kategori Ekle --" else cat_choice
@@ -193,8 +208,15 @@ def render_cert_tab(df_certs: pd.DataFrame, cert_data: list, plan_data: list) ->
 
             submitted = st.form_submit_button("💾 Sertifikayı Sisteme Kaydet", width="stretch", type="primary")
             if submitted:
+                try:
+                    from utils.role_manager import is_plant_authorized as _ipa_cert
+                    _saha_ok = bool(_ipa_cert(new_saha_choice))
+                except Exception:
+                    _saha_ok = True
                 if not new_person_name or not new_person_name.strip() or not new_cert_title or not new_cert_title.strip():
                     st.error("Lütfen zorunlu alanları doldurunuz.")
+                elif not _saha_ok:
+                    st.error("Bu saha için kayıt yetkiniz yok.")
                 else:
                     saved_doc_rel = ""
                     if cert_doc_file is not None:

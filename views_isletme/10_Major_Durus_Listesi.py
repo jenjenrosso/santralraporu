@@ -129,7 +129,18 @@ def render() -> None:
     )
 
     all_plants = _get_all_plants()
-    default_plant = st.session_state.get("selected_plant") or (all_plants[0] if all_plants else "2 - Bandirma WPP")
+    try:
+        from utils.role_manager import filter_authorized_plants, has_all_plants_access
+    except Exception:
+        def filter_authorized_plants(plants, role=None, user_plant=None):
+            return list(plants or [])
+
+        def has_all_plants_access(role=None, user_plant=None):
+            return True
+    all_plants = filter_authorized_plants(all_plants)
+    can_see_all = has_all_plants_access()
+    _sel_plant = st.session_state.get("selected_plant")
+    default_plant = _sel_plant if _sel_plant in all_plants else (all_plants[0] if all_plants else "2 - Bandirma WPP")
     user_role = (st.session_state.get("user") or {}).get("role", "")
     curr_user = st.session_state.get("username") or (st.session_state.get("user") or {}).get("name", "")
 
@@ -147,6 +158,14 @@ def render() -> None:
     )
 
     df_all = list_major_downtimes(plant_id=None, include_archived=False)
+    try:
+        from utils.role_manager import filter_df_by_authorized_plants
+        df_all = filter_df_by_authorized_plants(df_all, "plant_id")
+    except Exception:
+        pass
+    if not all_plants:
+        st.warning("Yetkili olduğunuz santral bulunamadı.")
+        st.stop()
     now_dt = datetime.datetime.now()
 
     # 1. Üst Özet KPI Şeridi (Majör Duruş ve Majör Kısıtlama ayrı)
@@ -259,6 +278,7 @@ def render() -> None:
                 "Santral*",
                 all_plants,
                 index=all_plants.index(p_default) if p_default in all_plants else 0,
+                disabled=len(all_plants) <= 1,
                 key="md_form_plant",
             )
         plant_turbs = _get_plant_turbines(sel_plant)
@@ -397,7 +417,15 @@ def render() -> None:
             st.warning("⚠️ Bitiş tarih/saati başlangıçtan büyük olmalıdır.")
 
         if st.button("💾 Majör Duruş Kaydını Kaydet", type="primary", width="stretch", key="md_btn_save"):
-            if end_ts <= start_ts:
+            try:
+                from utils.role_manager import is_plant_authorized
+                _allowed_save = bool(is_plant_authorized(sel_plant))
+            except Exception:
+                _allowed_save = False
+            if not _allowed_save:
+                st.error("Bu santral için kayıt yetkiniz yok.")
+                st.stop()
+            elif end_ts <= start_ts:
                 st.error("Bitiş zamanı başlangıçtan sonra olmalıdır.")
             elif sel_comp == "Diğer Majör Komponent" and not custom_comp_desc.strip():
                 st.error("Lütfen 'Diğer Majör Komponent' için komponent açıklamasını giriniz.")
