@@ -147,6 +147,406 @@ def _edit_plant_turbines(plant_id: str) -> List[str]:
     return [f"WTG{i:02d}" for i in range(1, 30)]
 
 
+def can_delete_major_downtime(username=None) -> bool:
+    """Majör duruş silme yetkisi: yalnızca owner (`mskaraoglu`).
+
+    SSOT: `utils.role_manager.is_owner_user` (kullanıcı adı hardcode edilmez).
+    """
+    try:
+        from utils.role_manager import is_owner_user
+
+        return bool(is_owner_user(username))
+    except Exception:
+        return False
+
+
+_INLINE_LOCKED_COLS = [
+    "ID", "Santral", "Türbin", "Durum", "Süre (Saat)", "Kayıp (MWh)", "Hesap Kaynağı",
+]
+
+
+def build_inline_edit_df(records, now_dt):
+    """Seçili kayıtları DB'den taze okunmuş halleriyle düzenlenebilir tabloya çevirir.
+
+    Döner: (edit_df, meta). `meta["locked"]` kilitli sütunlar; `*_options`
+    listeleri mevcut özel değerleri koruyacak şekilde genişletilmiştir.
+    Kayıp/MWh hesap alanları tabloya girmez.
+    """
+    comp_options = list(MAJOR_COMPONENTS)
+    action_options = list(MAJOR_ACTION_TYPES)
+    cat_options = list(MAJOR_CATEGORIES)
+    rows = []
+    for rec in records or []:
+        if not isinstance(rec, dict):
+            continue
+        ongoing = bool(int(rec.get("is_ongoing") or 0)) or not str(rec.get("end_ts") or "").strip()
+        start = pd.to_datetime(rec.get("start_ts"), errors="coerce")
+        end_raw = pd.to_datetime(rec.get("end_ts"), errors="coerce")
+        end = None if (ongoing or pd.isna(end_raw)) else end_raw
+        comp_raw = str(rec.get("component") or "").strip() or MAJOR_COMPONENTS[0]
+        if comp_raw not in comp_options:
+            comp_options.append(comp_raw)
+        act = str(rec.get("action_type") or "Komponent Değişimi").strip() or "Komponent Değişimi"
+        if act not in action_options:
+            action_options.append(act)
+        cat = str(rec.get("category") or MAJOR_CATEGORIES[0]).strip() or MAJOR_CATEGORIES[0]
+        if cat not in cat_options:
+            cat_options.append(cat)
+        etype = str(rec.get("event_type") or "Tam Duruş").strip() or "Tam Duruş"
+        lim = _as_float_or_none(rec.get("power_limit_kw"))
+        man = _as_float_or_none(rec.get("manual_lost_kwh"))
+        try:
+            comp_mwh = float(rec.get("computed_lost_kwh") or 0.0)
+        except (TypeError, ValueError):
+            comp_mwh = 0.0
+        loss_src = str(rec.get("loss_source") or ("Manuel Giriş" if man is not None else "") or "").strip() or "—"
+        if pd.notna(start) and (ongoing or pd.notna(end)):
+            _end_eff = pd.Timestamp(now_dt).floor("min") if ongoing else end
+            _hrs = max(0.0, (_end_eff - start).total_seconds() / 3600.0)
+        else:
+            _hrs = None
+        rows.append({
+            "ID": int(rec.get("id")),
+            "Santral": str(rec.get("plant_id") or ""),
+            "Türbin": str(rec.get("turbine") or ""),
+            "Durum": "🔴 Devam Ediyor" if ongoing else "Tamamlandı",
+            "Süre (Saat)": round(_hrs, 1) if _hrs is not None else None,
+            "Kayıp (MWh)": round((man if man is not None else comp_mwh) / 1000.0, 1),
+            "Hesap Kaynağı": loss_src,
+            "Başlangıç": start if pd.notna(start) else pd.NaT,
+            "Bitiş (Boş=Devam)": end if end is not None else pd.NaT,
+            "Majör Komponent": comp_raw,
+            "Müdahale Türü": act,
+            "Raporlama Kategorisi": cat,
+            "Kayıt Tipi": etype if etype in MAJOR_EVENT_TYPES else "Tam Duruş",
+            "Güç Limiti (kW)": lim,
+            "Hasar / Duruş Nedeni": str(rec.get("damage_reason") or ""),
+            "Operasyon Notları": str(rec.get("notes") or ""),
+        })
+    df = pd.DataFrame(rows, columns=[
+        "ID", "Santral", "Türbin", "Durum", "Süre (Saat)", "Kayıp (MWh)", "Hesap Kaynağı",
+        "Başlangıç", "Bitiş (Boş=Devam)", "Majör Komponent", "Müdahale Türü",
+        "Raporlama Kategorisi", "Kayıt Tipi", "Güç Limiti (kW)",
+        "Hasar / Duruş Nedeni", "Operasyon Notları",
+    ])
+    meta = {
+        "locked": list(_INLINE_LOCKED_COLS),
+        "comp_options": comp_options,
+        "action_options": action_options,
+        "cat_options": cat_options,
+        "etype_options": list(MAJOR_EVENT_TYPES),
+    }
+    return df, meta
+
+
+def extract_inline_edit_changes(orig_by_id, edited_df, now_dt):
+    """Satır diff + validasyon (saf fonksiyon; DB/IO yok).
+
+    Döner: (changes, errors). `changes` girdileri:
+    {id, new_vals (needs_loss_recalc girdisi), payload (upsert girdisi),
+     recalc (bool), hours (float)}.
+    Hata listesi boş değilse hiçbir satır döndürülmez (kısmi kayıt yok).
+    """
+    changes = []
+    errors = []
+    if edited_df is None or getattr(edited_df, "empty", True):
+        return changes, errors
+    for _, row in edited_df.iterrows():
+        try:
+            rid = int(row.get("ID"))
+        except (TypeError, ValueError):
+            errors.append("ID okunamayan bir satır atlandı.")
+            continue
+        old = (orig_by_id or {}).get(rid)
+        if not isinstance(old, dict):
+            errors.append(f"#{rid}: orijinal kayıt bulunamadı.")
+            continue
+        start = pd.to_datetime(row.get("Başlangıç"), errors="coerce")
+        if pd.isna(start):
+            errors.append(f"#{rid}: Başlangıç tarihi geçersiz.")
+            continue
+        end_raw = row.get("Bitiş (Boş=Devam)")
+        end = pd.to_datetime(end_raw, errors="coerce") if pd.notna(end_raw) else pd.NaT
+        ongoing = bool(pd.isna(end))
+        if not ongoing and end <= start:
+            errors.append(f"#{rid}: Bitiş zamanı başlangıçtan sonra olmalıdır.")
+            continue
+        reason = str(row.get("Hasar / Duruş Nedeni") or "").strip()
+        if not reason:
+            errors.append(f"#{rid}: Hasar / Duruş Nedeni boş olamaz.")
+            continue
+        etype = str(row.get("Kayıt Tipi") or "Tam Duruş").strip() or "Tam Duruş"
+        lim = _as_float_or_none(row.get("Güç Limiti (kW)"))
+        if etype != "Tam Duruş" and (lim is None or lim < 0):
+            errors.append(f"#{rid}: Güç Kısıtı için geçerli Güç Limiti (kW) girin.")
+            continue
+        if etype == "Tam Duruş":
+            lim = None
+        comp = str(row.get("Majör Komponent") or "").strip()
+        act = str(row.get("Müdahale Türü") or "Komponent Değişimi").strip() or "Komponent Değişimi"
+        cat = str(row.get("Raporlama Kategorisi") or MAJOR_CATEGORIES[0]).strip() or MAJOR_CATEGORIES[0]
+        notes = str(row.get("Operasyon Notları") or "")
+        new_vals = {
+            "plant_id": str(old.get("plant_id") or ""),
+            "turbine": str(old.get("turbine") or ""),
+            "event_type": etype,
+            "power_limit_kw": lim,
+            "is_ongoing": ongoing,
+            "start_ts": pd.Timestamp(start),
+            "end_ts": None if ongoing else pd.Timestamp(end),
+        }
+        old_norm = {
+            "plant_id": str(old.get("plant_id") or ""),
+            "turbine": str(old.get("turbine") or ""),
+            "event_type": str(old.get("event_type") or "Tam Duruş"),
+            "power_limit_kw": _as_float_or_none(old.get("power_limit_kw")),
+            "is_ongoing": bool(int(old.get("is_ongoing") or 0)) or not str(old.get("end_ts") or "").strip(),
+            "start_ts": _as_ts(old.get("start_ts")),
+            "end_ts": None if (bool(int(old.get("is_ongoing") or 0)) or not str(old.get("end_ts") or "").strip()) else _as_ts(old.get("end_ts")),
+        }
+        changed = (
+            (new_vals["event_type"] != (old_norm["event_type"] or "Tam Duruş"))
+            or (new_vals["power_limit_kw"] != old_norm["power_limit_kw"])
+            or (bool(new_vals["is_ongoing"]) != bool(old_norm["is_ongoing"]))
+            or (pd.Timestamp(new_vals["start_ts"]) != (old_norm["start_ts"] if old_norm["start_ts"] is not None else pd.Timestamp(new_vals["start_ts"])))
+            or ((new_vals["end_ts"] is None) != (old_norm["end_ts"] is None))
+            or (new_vals["end_ts"] is not None and old_norm["end_ts"] is not None and pd.Timestamp(new_vals["end_ts"]) != pd.Timestamp(old_norm["end_ts"]))
+            or (comp != str(old.get("component") or ""))
+            or (act != str(old.get("action_type") or ""))
+            or (cat != str(old.get("category") or ""))
+            or (reason != str(old.get("damage_reason") or "").strip())
+            or (notes != str(old.get("notes") or ""))
+        )
+        if not changed:
+            continue
+        _end_eff = pd.Timestamp(now_dt).floor("min") if ongoing else pd.Timestamp(end)
+        hours = max(0.0, (_end_eff - pd.Timestamp(start)).total_seconds() / 3600.0)
+        man = _as_float_or_none(old.get("manual_lost_kwh"))
+        changes.append({
+            "id": rid,
+            "plant": str(old.get("plant_id") or ""),
+            "turbine": str(old.get("turbine") or ""),
+            "component": comp,
+            "category": cat,
+            "event_type": etype,
+            "action_type": act,
+            "power_limit_kw": lim,
+            "damage_reason": reason,
+            "notes": notes,
+            "start": pd.Timestamp(start),
+            "end_eff": _end_eff,
+            "db_end": None if ongoing else pd.Timestamp(end).strftime("%Y-%m-%d %H:%M:%S"),
+            "is_ongoing": ongoing,
+            "manual": man,
+            "old_computed": float(old.get("computed_lost_kwh") or 0.0),
+            "old_source": str(old.get("loss_source") or ("Manuel Giriş" if man is not None else "")),
+            "recalc": bool(needs_loss_recalc(old, new_vals)),
+            "hours": hours,
+        })
+    if errors:
+        return [], errors
+    return changes, []
+
+
+def _bulk_refresh_losses(selected_ids, curr_user, now_dt):
+    """Seçili kayıtları 4 kademeli motorla yeniler (preserve_audit=True)."""
+    from views.components.upload_overlay import (
+        render_upload_overlay as _ruo,
+        set_action_result_modal as _set_modal,
+    )
+
+    _ov = st.empty()
+    try:
+        _ruo(
+            _ov,
+            "⏳ Üretim Kaybı Hesaplanıyor...",
+            f"{len(selected_ids)} kayıt 4 kademeli motorla yenileniyor (SCADA → Komşu → Open-Meteo → Arşiv)...",
+        )
+        _tot = 0.0
+        _ok = []
+        for _rid in selected_ids:
+            fresh = get_major_downtime(int(_rid))
+            if not fresh:
+                continue
+            _s = pd.to_datetime(fresh["start_ts"])
+            _e = resolve_effective_end(fresh, now_dt=datetime.datetime.now())
+            _der = str(fresh.get("event_type") or "Tam Duruş").strip() != "Tam Duruş"
+            _lim = fresh.get("power_limit_kw") if _der else None
+            try:
+                _lim = float(_lim) if (_lim is not None and pd.notna(_lim)) else None
+            except (TypeError, ValueError):
+                _lim = None
+            _calc = compute_major_downtime_loss(
+                fresh["plant_id"], fresh["turbine"], _s, _e,
+                power_limit_kw=_lim, allow_remote_fetch=True,
+            )
+            fresh["computed_lost_kwh"] = float(_calc["lost_kwh"])
+            if fresh.get("manual_lost_kwh") is None or (isinstance(fresh.get("manual_lost_kwh"), float) and pd.isna(fresh.get("manual_lost_kwh"))):
+                fresh["loss_source"] = str(_calc["source"])
+            upsert_major_downtime(fresh, preserve_audit=True)
+            _tot += float(_calc["lost_kwh"]) / 1000.0
+            _ok.append(int(_rid))
+        st.session_state.pop("df_event", None)
+        _set_modal(
+            "_major_modal_result",
+            "success",
+            f"{len(_ok)} Kayıt Yenilendi",
+            detail=f"**Kayıtlar:** {', '.join('#' + str(i) for i in _ok)}\n\n**Toplam Hesaplanan Kayıp:** {_tot:,.1f} MWh",
+        )
+    except Exception as ex:
+        from views.components.upload_overlay import set_action_result_modal as _set_modal_err
+
+        _set_modal_err(
+            "_major_modal_result",
+            "error",
+            "Kayıp Yenileme Başarısız",
+            detail=f"Hata detayı: `{ex}`",
+        )
+    finally:
+        _ov.empty()
+    st.rerun()
+
+
+def _bulk_delete_records(selected_ids, curr_user):
+    """Seçili kayıtları siler (çift katmanlı owner koruması)."""
+    from views.components.upload_overlay import set_action_result_modal as _set_modal
+
+    if not can_delete_major_downtime(curr_user):
+        st.error("⛔ Bu işlem için yetkiniz yok (yalnızca owner).")
+        return
+    ok_ids = []
+    for _rid in selected_ids:
+        try:
+            if delete_major_downtime(int(_rid)):
+                ok_ids.append(int(_rid))
+        except Exception:
+            continue
+    st.session_state.pop("df_event", None)
+    st.session_state.pop("md_edit_table", None)
+    try:
+        from audit_logger import log_activity
+        log_activity(
+            modul="Santral İşletme & Operasyon",
+            menu="Majör Komponent Duruş Listesi",
+            sekme="Kayıt Silme",
+            islem_tipi="🗑️ Silme",
+            detay=f"Majör duruş silindi: {', '.join('#' + str(i) for i in ok_ids)}",
+            saha="",
+            etkilenen_alan="Majör Duruş",
+        )
+    except Exception:
+        pass
+    _set_modal(
+        "_major_modal_result",
+        "success" if ok_ids else "error",
+        f"{len(ok_ids)} Kayıt Silindi" if ok_ids else "Silme Başarısız",
+        detail=f"**Silinen kayıtlar:** {', '.join('#' + str(i) for i in ok_ids)}\n\nBu aralıktaki ham event loglar tekrar aktif hale getirildi." if ok_ids else "Hiçbir kayıt silinemedi.",
+    )
+    st.rerun()
+
+
+def _save_inline_changes(changes, curr_user, now_dt):
+    """Değişen satırları akıllı yeniden hesap + upsert + audit + modal ile kaydeder."""
+    from views.components.upload_overlay import (
+        render_upload_overlay as _ruo,
+        set_action_result_modal as _set_modal,
+    )
+
+    _ov = st.empty()
+    try:
+        _need = [c for c in changes if c.get("recalc")]
+        if _need:
+            _ruo(
+                _ov,
+                "⏳ Üretim Kaybı Hesaplanıyor...",
+                f"{len(_need)} kayıt 4 kademeli motorla hesaplanıyor (SCADA → Komşu → Open-Meteo → Arşiv)...",
+            )
+        else:
+            _ruo(
+                _ov,
+                "⏳ Kayıtlar Güncelleniyor...",
+                "Yalnızca açıklama alanları değişti; mevcut hesaplanan değerler korunuyor.",
+            )
+        _tot_mwh = 0.0
+        _tot_h = 0.0
+        _ids = []
+        for ch in changes:
+            if ch.get("recalc"):
+                _calc = compute_major_downtime_loss(
+                    ch["plant"], ch["turbine"], ch["start"], ch["end_eff"],
+                    power_limit_kw=ch["power_limit_kw"], allow_remote_fetch=True,
+                )
+                new_computed = float(_calc["lost_kwh"])
+                new_source = "Manuel Giriş" if ch["manual"] is not None else str(_calc["source"])
+            else:
+                new_computed = float(ch.get("old_computed") or 0.0)
+                new_source = ch.get("old_source") or ""
+            upsert_major_downtime(
+                {
+                    "id": ch["id"],
+                    "plant_id": ch["plant"],
+                    "turbine": ch["turbine"],
+                    "component": ch["component"],
+                    "category": ch["category"],
+                    "event_type": ch["event_type"],
+                    "action_type": ch["action"],
+                    "power_limit_kw": ch["power_limit_kw"],
+                    "damage_reason": ch["damage_reason"],
+                    "start_ts": ch["start"].strftime("%Y-%m-%d %H:%M:%S"),
+                    "end_ts": ch["db_end"],
+                    "is_ongoing": ch["is_ongoing"],
+                    "manual_lost_kwh": ch["manual"],
+                    "computed_lost_kwh": new_computed,
+                    "loss_source": new_source,
+                    "notes": ch["notes"],
+                    "status": "Aktif" if ch["is_ongoing"] else "Tamamlandı",
+                    "updated_by": str(curr_user),
+                }
+            )
+            _tot_mwh += new_computed / 1000.0
+            _tot_h += float(ch.get("hours") or 0.0)
+            _ids.append(ch["id"])
+        st.session_state.pop("df_event", None)
+        st.session_state.pop("_md_edit_active_ids", None)
+        try:
+            from audit_logger import log_activity
+            log_activity(
+                modul="Santral İşletme & Operasyon",
+                menu="Majör Komponent Duruş Listesi",
+                sekme="Kayıt Düzenleme",
+                islem_tipi="✏️ Güncelleme",
+                detay=f"Majör duruşlar güncellendi ({len(_ids)} kayıt): {', '.join('#' + str(i) for i in _ids)}",
+                saha="",
+                etkilenen_alan="Majör Duruş",
+            )
+        except Exception:
+            pass
+        _set_modal(
+            "_major_modal_result",
+            "success",
+            f"{len(_ids)} Kayıt Başarıyla Güncellendi",
+            detail=(
+                f"**Kayıtlar:** {', '.join('#' + str(i) for i in _ids)}\n\n"
+                f"**Toplam Süre:** {_tot_h:,.1f} saat\n\n"
+                f"**Toplam Hesaplanan Kayıp:** {_tot_mwh:,.1f} MWh"
+            ),
+        )
+    except Exception as ex:
+        from views.components.upload_overlay import set_action_result_modal as _set_modal_err
+
+        _set_modal_err(
+            "_major_modal_result",
+            "error",
+            "Kayıtlar Güncellenemedi",
+            detail=f"Hata detayı: `{ex}`",
+        )
+    finally:
+        _ov.empty()
+    st.rerun()
+
+
+
+
 def render_major_edit_tab(
     all_plants: List[str],
     default_plant: str,
@@ -207,353 +607,126 @@ def render_major_edit_tab(
 
     disp_rows = build_major_display_rows(df_raw, now_dt)
     df_disp = pd.DataFrame(disp_rows)
-    st.dataframe(
-        df_disp,
-        on_select="rerun",
-        selection_mode="single-row",
-        hide_index=True,
-        width="stretch",
-        key="md_edit_table",
-    )
-
-    sel_state = st.session_state.get("md_edit_table", {}) or {}
-    sel_rows = ((sel_state.get("selection") or {}).get("rows")) or []
-    if not sel_rows:
-        st.caption("👆 Düzenlemek için tablodan tek satır seçin.")
-        return
     try:
-        rec_id = int(df_disp.iloc[int(sel_rows[0])]["ID"])
-    except Exception:
-        st.warning("Seçim okunamadı; tabloyu yeniden seçin.")
-        return
+        active_ids = [int(x) for x in (st.session_state.get("_md_edit_active_ids") or [])]
+    except (TypeError, ValueError):
+        active_ids = []
 
-    rec = get_major_downtime(rec_id)
-    if not rec:
-        st.warning(f"Kayıt #{rec_id} bulunamadı (silinmiş olabilir).")
-        return
+    _noop_msg = st.session_state.pop("_md_edit_info", None)
+    if _noop_msg:
+        st.info(_noop_msg)
 
-    # ---------- Salt-okunur özet şeridi ----------
-    _drow = next((r for r in disp_rows if r.get("ID") == rec_id), None) or {}
-    s1, s2, s3, s4 = st.columns(4)
-    s1.metric("🆔 Kayıt ID", f"#{rec_id}")
-    s2.metric("⏱️ Süre", f"{_drow.get('Süre (Saat)', '—')} sa ({_drow.get('Süre (Gün)', '—')} gün)")
-    s3.metric("📉 Hesaplanan Kayıp", f"{_drow.get('Kayıp (MWh)', '—')} MWh")
-    s4.metric("🧮 Hesap Kaynağı", str(_drow.get("Hesap Kaynağı", "—")))
-
-    # ---------- Kontrollü düzenleme formu ----------
-    _K = f"_{rec_id}"
-    e_plants = list(all_plants or [])
-    e_plant = st.selectbox(
-        "Santral*",
-        e_plants,
-        index=e_plants.index(rec["plant_id"]) if rec["plant_id"] in e_plants else 0,
-        key=f"md_edit_plant{_K}",
-    )
-    e_turbs = _edit_plant_turbines(e_plant)
-    if rec["turbine"] not in e_turbs:
-        e_turbs = [rec["turbine"]] + e_turbs
-    e_turbine = st.selectbox(
-        "Türbin*",
-        e_turbs,
-        index=e_turbs.index(rec["turbine"]) if rec["turbine"] in e_turbs else 0,
-        key=f"md_edit_turbine{_K}_{e_plant}",
-    )
-
-    ec1, ec2, ec3, ec4 = st.columns([1.3, 1.1, 1.0, 1.1])
-    with ec1:
-        _raw_comp = str(rec.get("component") or "").strip()
-        if _raw_comp in MAJOR_COMPONENTS:
-            _comp_def, _custom_def = _raw_comp, ""
-        elif _raw_comp:
-            _comp_def = "Diğer Majör Komponent"
-            _custom_def = _raw_comp.split(":", 1)[1].strip() if _raw_comp.startswith("Diğer Majör Komponent:") else _raw_comp
-        else:
-            _comp_def, _custom_def = MAJOR_COMPONENTS[0], ""
-        e_comp = st.selectbox(
-            "Majör Komponent*", MAJOR_COMPONENTS,
-            index=MAJOR_COMPONENTS.index(_comp_def), key=f"md_edit_comp{_K}",
+    if not active_ids:
+        # ---------- A) Seçim Modu (salt-okunur, çoklu seçim) ----------
+        st.dataframe(
+            df_disp,
+            on_select="rerun",
+            selection_mode="multi-row",
+            hide_index=True,
+            width="stretch",
+            key="md_edit_table",
         )
-    with ec2:
-        _act = rec.get("action_type") or "Komponent Değişimi"
-        if _act not in MAJOR_ACTION_TYPES:
-            _act = MAJOR_ACTION_TYPES[0]
-        e_action = st.selectbox(
-            "Müdahale Türü*", MAJOR_ACTION_TYPES,
-            index=MAJOR_ACTION_TYPES.index(_act), key=f"md_edit_atype{_K}",
-        )
-    with ec3:
-        _cat = rec.get("category") if rec.get("category") in MAJOR_CATEGORIES else MAJOR_CATEGORIES[0]
-        e_cat = st.selectbox(
-            "Raporlama Kategorisi*", MAJOR_CATEGORIES,
-            index=MAJOR_CATEGORIES.index(_cat), key=f"md_edit_cat{_K}",
-        )
-    with ec4:
-        _et = rec.get("event_type") or "Tam Duruş"
-        if _et not in MAJOR_EVENT_TYPES:
-            _et = MAJOR_EVENT_TYPES[0]
-        e_etype = st.selectbox(
-            "Kayıt Tipi*", MAJOR_EVENT_TYPES,
-            index=MAJOR_EVENT_TYPES.index(_et), key=f"md_edit_etype{_K}",
-        )
-
-    e_custom_desc = ""
-    if e_comp == "Diğer Majör Komponent":
-        e_custom_desc = st.text_input(
-            "Diğer Majör Komponent Açıklaması*",
-            value=_custom_def,
-            placeholder="Örn: Hidrolik güç ünitesi, slip ring, soğutma pompası vb.",
-            key=f"md_edit_custom{_K}",
-        )
-
-    e_derate = e_etype != "Tam Duruş"
-    e_plimit = None
-    if e_derate:
+        sel_state = st.session_state.get("md_edit_table", {}) or {}
+        sel_rows = ((sel_state.get("selection") or {}).get("rows")) or []
+        if not sel_rows:
+            st.caption("👆 Düzenlemek veya işlem yapmak için tablodan bir ya da birden fazla satır seçin.")
+            return
         try:
-            _lim_def = float(rec.get("power_limit_kw")) if rec.get("power_limit_kw") is not None and pd.notna(rec.get("power_limit_kw")) else 2750.0
-        except (TypeError, ValueError):
-            _lim_def = 2750.0
-        e_plimit = st.number_input(
-            "⚡ Güç Kısıtı Limiti (kW)*",
-            min_value=0.0, max_value=15000.0, value=_lim_def, step=50.0,
-            key=f"md_edit_plimit{_K}",
-        )
-
-    _def_start = pd.to_datetime(rec.get("start_ts"), errors="coerce")
-    if pd.isna(_def_start):
-        _def_start = pd.Timestamp(now_dt) - pd.Timedelta(days=3)
-    _def_end_raw = pd.to_datetime(rec.get("end_ts"), errors="coerce")
-    _def_end = _def_end_raw if pd.notna(_def_end_raw) else pd.Timestamp(now_dt)
-    _rec_ongoing = bool(int(rec.get("is_ongoing") or 0)) or not str(rec.get("end_ts") or "").strip()
-    _def_end_date = None if _rec_ongoing else _def_end.date()
-    _def_end_time = _def_end.time().replace(second=0, microsecond=0)
-    _edate_key = f"md_edit_edate{_K}"
-    if _edate_key not in st.session_state:
-        st.session_state[_edate_key] = _def_end_date
-    d1, d2 = st.columns(2)
-    with d1:
-        e_sdate = st.date_input("Başlangıç Tarihi*", value=_def_start.date(), format="DD.MM.YYYY", key=f"md_edit_sdate{_K}")
-        e_stime = st.time_input("Başlangıç Saati*", value=_def_start.time().replace(second=0, microsecond=0), key=f"md_edit_stime{_K}")
-    with d2:
-        _ed_col, _clr_col = st.columns([4, 1], vertical_alignment="bottom")
-        with _ed_col:
-            e_edate = st.date_input("Bitiş Tarihi (Boş = Devam Ediyor)", value=None, format="DD.MM.YYYY", key=_edate_key)
-        with _clr_col:
-            st.button(
-                "✖️ Temizle",
-                key=f"md_edit_cleardate{_K}",
-                disabled=(st.session_state.get(_edate_key) is None),
-                on_click=_clear_date_key,
-                args=(_edate_key,),
-                width="stretch",
-                help="Bitiş tarihini temizler; kayıt 'Devam Ediyor' durumuna geçer.",
-            )
-        e_etime = st.time_input("Bitiş Saati", value=_def_end_time, disabled=e_edate is None, key=f"md_edit_etime{_K}")
-        if e_edate is None:
-            st.caption("Bitiş tarihi boş bırakıldığında kayıt tabloda **🔴 Devam Ediyor (Güncel)** olarak görünür.")
-
-    e_reason = st.text_input(
-        "Hasar / Duruş Nedeni*",
-        value=str(rec.get("damage_reason") or ""),
-        key=f"md_edit_reason{_K}",
-    )
-    e_notes = st.text_area(
-        "Operasyon Notları (Opsiyonel)",
-        value=str(rec.get("notes") or ""),
-        height=80,
-        key=f"md_edit_notes{_K}",
-    )
-
-    e_start_ts = pd.Timestamp(datetime.datetime.combine(e_sdate, e_stime))
-    e_ongoing, e_end_ts, e_db_end = resolve_end_from_inputs(e_edate, e_etime, now_dt)
-
-    if st.button("💾 Değişiklikleri Kaydet", type="primary", width="stretch", key=f"md_edit_save{_K}"):
-        if e_end_ts <= e_start_ts:
-            st.error("Bitiş zamanı başlangıçtan sonra olmalıdır.")
-        elif e_comp == "Diğer Majör Komponent" and not e_custom_desc.strip():
-            st.error("Lütfen 'Diğer Majör Komponent' için komponent açıklamasını giriniz.")
-        elif not e_reason.strip():
-            st.error("Lütfen hasar / duruş nedenini giriniz.")
-        else:
-            final_comp = f"Diğer Majör Komponent: {e_custom_desc.strip()}" if e_comp == "Diğer Majör Komponent" else e_comp
-            new_vals = {
-                "plant_id": e_plant,
-                "turbine": e_turbine,
-                "event_type": e_etype,
-                "power_limit_kw": float(e_plimit) if e_derate else None,
-                "is_ongoing": e_ongoing,
-                "start_ts": e_start_ts,
-                "end_ts": None if e_ongoing else e_end_ts,
-            }
-            old_manual = rec.get("manual_lost_kwh")
-            old_manual = None if (old_manual is None or (isinstance(old_manual, float) and pd.isna(old_manual))) else float(old_manual)
-            _recalc_needed = needs_loss_recalc(rec, new_vals)
-            overlay_slot = st.empty()
-            try:
-                if _recalc_needed:
-                    from views.components.upload_overlay import render_upload_overlay as _ruo_edit
-
-                    _ruo_edit(
-                        overlay_slot,
-                        "⏳ Üretim Kaybı Hesaplanıyor...",
-                        f"#{rec_id} ({e_plant} / {e_turbine}) — SCADA → Komşu → Open-Meteo → Arşiv 4 kademeli motor çalışıyor...",
-                    )
-                    calc = compute_major_downtime_loss(
-                        e_plant, e_turbine, e_start_ts, e_end_ts,
-                        power_limit_kw=float(e_plimit) if e_derate else None,
-                        allow_remote_fetch=True,
-                    )
-                    new_computed = float(calc["lost_kwh"])
-                    new_source = "Manuel Giriş" if old_manual is not None else str(calc["source"])
-                    _cov = calc.get("coverage_pct")
-                else:
-                    from views.components.upload_overlay import render_upload_overlay as _ruo_edit2
-
-                    _ruo_edit2(
-                        overlay_slot,
-                        "⏳ Kayıt Güncelleniyor...",
-                        "Yalnızca açıklama alanları değişti; mevcut hesaplanan değer korunuyor.",
-                    )
-                    new_computed = float(rec.get("computed_lost_kwh") or 0.0)
-                    new_source = str(rec.get("loss_source") or ("Manuel Giriş" if old_manual is not None else ""))
-                    _cov = None
-                saved_id = upsert_major_downtime(
-                {
-                    "id": rec_id,
-                    "plant_id": e_plant,
-                    "turbine": e_turbine,
-                    "component": final_comp,
-                    "category": e_cat,
-                    "event_type": e_etype,
-                    "action_type": e_action,
-                    "power_limit_kw": float(e_plimit) if e_derate else None,
-                    "damage_reason": e_reason.strip(),
-                    "start_ts": e_start_ts.strftime("%Y-%m-%d %H:%M:%S"),
-                    "end_ts": e_db_end,
-                    "is_ongoing": e_ongoing,
-                    "manual_lost_kwh": old_manual,
-                    "computed_lost_kwh": new_computed,
-                    "loss_source": new_source,
-                    "notes": e_notes.strip(),
-                    "status": "Aktif" if e_ongoing else "Tamamlandı",
-                    "updated_by": str(curr_user),
-                }
-                )
-                st.session_state.pop("df_event", None)
-                st.session_state.pop(_edate_key, None)
-                try:
-                    from audit_logger import log_activity
-                    log_activity(
-                        modul="Santral İşletme & Operasyon",
-                        menu="Majör Komponent Duruş Listesi",
-                        sekme="Kayıt Düzenleme",
-                        islem_tipi="✏️ Güncelleme",
-                        detay=f"Majör duruş #{saved_id} düzenlendi: {e_turbine} / {final_comp} — {e_reason.strip()}",
-                        saha=e_plant,
-                        etkilenen_alan=f"Majör Duruş ({e_turbine})",
-                    )
-                except Exception:
-                    pass
-                _cov_txt = f", Kapsama %{_cov:.0f}" if _cov is not None else ""
-                _hrs = max(0.0, (e_end_ts - e_start_ts).total_seconds() / 3600.0)
-                from views.components.upload_overlay import set_action_result_modal as _set_modal
-
-                _set_modal(
-                "_major_modal_result",
-                "success",
-                f"Kayıt #{saved_id} Başarıyla Güncellendi",
-                detail=(
-                    f"**Santral / Türbin:** {e_plant} / {e_turbine}\n\n"
-                    f"**Durum / Tarih:** {'🔴 Devam Ediyor' if e_ongoing else 'Tamamlandı'} "
-                    f"({e_start_ts:%d.%m.%Y %H:%M} → {'Güncel' if e_ongoing else e_end_ts.strftime('%d.%m.%Y %H:%M')})\n\n"
-                    f"**Süre:** {_hrs:,.1f} saat\n\n"
-                    f"**Hesaplanan Kayıp:** {new_computed/1000.0:,.1f} MWh "
-                    f"(`{new_source}`{_cov_txt})"
-                ),
-                )
-            except Exception as ex:
-                from views.components.upload_overlay import set_action_result_modal as _set_modal_err
-
-                _set_modal_err(
-                    "_major_modal_result",
-                    "error",
-                    f"Kayıt #{rec_id} Güncellenemedi",
-                    detail=f"Hata detayı: `{ex}`",
-                )
-            finally:
-                overlay_slot.empty()
-            st.rerun()
-
-    # ---------- Seçili satır aksiyonları ----------
-    st.markdown("#### ⚙️ Seçili Kayıt Aksiyonları")
-    ac1, ac2 = st.columns(2)
-    with ac1:
-        if st.button("🔄 Kayıp MWh'yi Güncel Rüzgara Göre Yenile", width="stretch", key=f"md_edit_recalc{_K}"):
-            from views.components.upload_overlay import (
-                render_upload_overlay as _ruo_recalc,
-                set_action_result_modal as _set_modal_recalc,
-            )
-
-            _ov = st.empty()
-            try:
-                _ruo_recalc(
-                    _ov,
-                    "⏳ Üretim Kaybı Hesaplanıyor...",
-                    f"#{rec_id} — güncel rüzgarla yeniden hesaplama (SCADA → Komşu → Open-Meteo → Arşiv)...",
-                )
-                fresh = get_major_downtime(rec_id)
-                if not fresh:
-                    raise ValueError(f"Kayıt #{rec_id} bulunamadı.")
-                _s = pd.to_datetime(fresh["start_ts"])
-                _e = resolve_effective_end(fresh, now_dt=datetime.datetime.now())
-                _is_der = str(fresh.get("event_type") or "Tam Duruş").strip() != "Tam Duruş"
-                _lim = fresh.get("power_limit_kw") if _is_der else None
-                try:
-                    _lim = float(_lim) if (_lim is not None and pd.notna(_lim)) else None
-                except (TypeError, ValueError):
-                    _lim = None
-                _calc = compute_major_downtime_loss(
-                    fresh["plant_id"], fresh["turbine"], _s, _e,
-                    power_limit_kw=_lim, allow_remote_fetch=True,
-                )
-                fresh["computed_lost_kwh"] = float(_calc["lost_kwh"])
-                if fresh.get("manual_lost_kwh") is None or (isinstance(fresh.get("manual_lost_kwh"), float) and pd.isna(fresh.get("manual_lost_kwh"))):
-                    fresh["loss_source"] = str(_calc["source"])
-                # Sistem yenilemesi: insan düzenleme izi korunur.
-                upsert_major_downtime(fresh, preserve_audit=True)
-                st.session_state.pop("df_event", None)
-                _set_modal_recalc(
-                    "_major_modal_result",
-                    "success",
-                    f"Kayıt #{rec_id} Yenilendi",
-                    detail=(
-                        f"**Hesaplanan Kayıp:** {_calc['lost_kwh']/1000.0:,.1f} MWh "
-                        f"(`{_calc['source']}`)"
-                    ),
-                )
-            except Exception as ex:
-                from views.components.upload_overlay import set_action_result_modal as _set_modal_recalc_err
-
-                _set_modal_recalc_err(
-                    "_major_modal_result",
-                    "error",
-                    f"Kayıt #{rec_id} Yenilenemedi",
-                    detail=f"Hata detayı: `{ex}`",
-                )
-            finally:
-                _ov.empty()
-            st.rerun()
-    with ac2:
-        _confirm = st.checkbox(
-            "Kaydın silineceğini onaylıyorum",
-            value=False,
-            key=f"md_edit_del_confirm{_K}",
-        )
-        if st.button("🗑️ Kaydı Sil (Orijinal Eventler Geri Gelir)", type="primary", width="stretch", disabled=not _confirm, key=f"md_edit_del{_K}"):
-            if delete_major_downtime(rec_id):
-                st.session_state.pop("df_event", None)
-                st.session_state.pop("md_edit_table", None)
-                st.success(f"Kayıt #{rec_id} silindi; bu aralıktaki ham event loglar tekrar aktif hale getirildi.")
+            selected_ids = [int(df_disp.iloc[int(i)]["ID"]) for i in sel_rows]
+        except Exception:
+            st.warning("Seçim okunamadı; tabloyu yeniden seçin.")
+            return
+        n_sel = len(selected_ids)
+        edit_label = "✏️ Seçili Kaydı Düzenle" if n_sel == 1 else f"✏️ Seçili {n_sel} Kaydı Düzenle"
+        _can_del = can_delete_major_downtime(curr_user)
+        _cols = st.columns(3 if _can_del else 2)
+        with _cols[0]:
+            if st.button(edit_label, type="primary", width="stretch", key="md_edit_start"):
+                st.session_state["_md_edit_active_ids"] = selected_ids
                 st.rerun()
+        with _cols[1]:
+            if st.button("🔄 Kayıp MWh'yi Güncel Rüzgara Göre Yenile", width="stretch", key="md_edit_bulk_recalc"):
+                _bulk_refresh_losses(selected_ids, curr_user, now_dt)
+        if _can_del:
+            with _cols[2]:
+                _confirm = st.checkbox(
+                    "Kaydın/Kayıtların silineceğini onaylıyorum",
+                    value=False,
+                    key="md_edit_del_confirm",
+                )
+                if st.button(
+                    "🗑️ Seçili Kaydı/Kayıtları Sil (Orijinal Eventler Geri Gelir)",
+                    type="primary",
+                    width="stretch",
+                    disabled=not _confirm,
+                    key="md_edit_del",
+                ):
+                    _bulk_delete_records(selected_ids, curr_user)
+    else:
+        # ---------- B) Tablo İçi Düzenleme Modu ----------
+        st.info(
+            f"✏️ **Düzenleme Modu — {len(active_ids)} kayıt:** "
+            "`ID`, `Santral`, `Türbin`, `Durum`, `Süre (Saat)`, `Kayıp (MWh)`, `Hesap Kaynağı` kilitlidir; "
+            "diğer hücreler doğrudan tabloda düzenlenir. `Bitiş (Boş=Devam)` hücresini boş bırakmak "
+            "kaydı **🔴 Devam Ediyor** yapar."
+        )
+        records = []
+        for _rid in active_ids:
+            try:
+                _r = get_major_downtime(int(_rid))
+            except Exception:
+                _r = None
+            if _r is not None:
+                records.append(_r)
+        if not records:
+            st.warning("Seçili kayıtlar bulunamadı (silinmiş olabilir).")
+            if st.button("⬅️ Listeye Dön", key="md_edit_back_empty"):
+                st.session_state.pop("_md_edit_active_ids", None)
+                st.rerun()
+        else:
+            edit_df, _meta = build_inline_edit_df(records, now_dt)
+            _sig = "_".join(str(int(r["id"])) for r in records)
+            _col_cfg = {
+                "Başlangıç": st.column_config.DatetimeColumn("Başlangıç*", format="DD.MM.YYYY HH:mm", required=True),
+                "Bitiş (Boş=Devam)": st.column_config.DatetimeColumn("Bitiş (Boş=Devam)", format="DD.MM.YYYY HH:mm", required=False),
+                "Majör Komponent": st.column_config.SelectboxColumn("Majör Komponent*", options=_meta["comp_options"], required=True),
+                "Müdahale Türü": st.column_config.SelectboxColumn("Müdahale Türü*", options=_meta["action_options"], required=True),
+                "Raporlama Kategorisi": st.column_config.SelectboxColumn("Raporlama Kategorisi*", options=_meta["cat_options"], required=True),
+                "Kayıt Tipi": st.column_config.SelectboxColumn("Kayıt Tipi*", options=list(MAJOR_EVENT_TYPES), required=True),
+                "Güç Limiti (kW)": st.column_config.NumberColumn("Güç Limiti (kW)", min_value=0.0, max_value=15000.0, step=50.0),
+                "Hasar / Duruş Nedeni": st.column_config.TextColumn("Hasar / Duruş Nedeni*", required=True),
+                "Operasyon Notları": st.column_config.TextColumn("Operasyon Notları"),
+            }
+            with st.form(key=f"md_inline_form_{_sig}", clear_on_submit=False):
+                edited = st.data_editor(
+                    edit_df,
+                    column_config=_col_cfg,
+                    disabled=_meta["locked"],
+                    hide_index=True,
+                    num_rows="fixed",
+                    width="stretch",
+                    key=f"md_inline_editor_{_sig}",
+                )
+                _sc1, _sc2 = st.columns(2)
+                with _sc1:
+                    do_save = st.form_submit_button("💾 Değişiklikleri Kaydet", type="primary", use_container_width=True)
+                with _sc2:
+                    do_cancel = st.form_submit_button("❌ İptal Et", type="secondary", use_container_width=True)
+            if do_cancel:
+                st.session_state.pop("_md_edit_active_ids", None)
+                st.rerun()
+            if do_save:
+                orig_by_id = {int(r["id"]): r for r in records}
+                changes, errors = extract_inline_edit_changes(orig_by_id, edited, now_dt)
+                if errors:
+                    for _e in errors:
+                        st.error(_e)
+                elif not changes:
+                    st.session_state["_md_edit_info"] = "ℹ️ Değişiklik yok — kayıtlar aynen bırakıldı."
+                    st.session_state.pop("_md_edit_active_ids", None)
+                    st.rerun()
+                else:
+                    _save_inline_changes(changes, curr_user, now_dt)
 
     # ---------- Toplu işlemler ----------
     with st.expander("🔧 Toplu İşlemler", expanded=False):

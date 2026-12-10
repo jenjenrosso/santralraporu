@@ -6,7 +6,14 @@ duzenlemede akilli yeniden-hesaplama karari. data/'ya yazilmaz (tmp_path).
 import pandas as pd
 
 import repositories.major_downtime_repo as repo
-from views.components.major_downtime_edit_tab import needs_loss_recalc, resolve_end_from_inputs, _clear_date_key
+from views.components.major_downtime_edit_tab import (
+    needs_loss_recalc,
+    resolve_end_from_inputs,
+    _clear_date_key,
+    can_delete_major_downtime,
+    build_inline_edit_df,
+    extract_inline_edit_changes,
+)
 from views.components.upload_overlay import render_upload_overlay, set_action_result_modal
 from views.components.major_downtime_export import (
     build_major_downtime_excel_bytes,
@@ -205,16 +212,151 @@ def test_clear_date_key_empties_and_stays_ongoing():
     assert eff == pd.Timestamp("2026-11-10 12:00:00")
 
 
-def test_clear_date_pattern_wired_in_both_tabs():
-    for p in (
-        "views/components/major_downtime_edit_tab.py",
-        "views_isletme/10_Major_Durus_Listesi.py",
-    ):
-        src = open(p, encoding="utf-8").read()
-        assert "✖️ Temizle" in src, p
-        assert "on_click=_clear_date_key" in src or "on_click=_clear_add_date" in src, p
-        assert 'value=None, format="DD.MM.YYYY"' in src, p
-        assert "Duruş Halen Devam Ediyor" not in src, p
+def test_clear_date_pattern_wired_in_tab2():
+    src = open("views_isletme/10_Major_Durus_Listesi.py", encoding="utf-8").read()
+    assert "✖️ Temizle" in src
+    assert "on_click=_clear_add_date" in src
+    assert 'value=None, format="DD.MM.YYYY"' in src
+    assert "Duruş Halen Devam Ediyor" not in src
+
+
+def test_can_delete_major_downtime_only_owner():
+    assert can_delete_major_downtime("mskaraoglu") is True
+    assert can_delete_major_downtime("MSKaraoglu") is True
+    assert can_delete_major_downtime("MSKARAOĞLU") is False
+    assert can_delete_major_downtime("admin") is False
+    assert can_delete_major_downtime("operator_a") is False
+    assert can_delete_major_downtime("") is False
+    assert can_delete_major_downtime(None) is False
+
+
+def _sample_rec(**kw):
+    base = {
+        "id": 7,
+        "plant_id": "2 - Bandirma WPP",
+        "turbine": "WTG01",
+        "component": "Diğer Majör Komponent: Hidrolik ünite",
+        "category": "Majör Komponent Hasarı",
+        "event_type": "Tam Duruş",
+        "action_type": "Komponent Değişimi",
+        "power_limit_kw": None,
+        "damage_reason": "Rulman hasarı",
+        "notes": "Not",
+        "start_ts": "2026-10-10 10:00:00",
+        "end_ts": "2026-10-12 10:00:00",
+        "is_ongoing": 0,
+        "manual_lost_kwh": None,
+        "computed_lost_kwh": 5000.0,
+        "loss_source": "SCADA",
+    }
+    base.update(kw)
+    return base
+
+
+def test_build_inline_edit_df_preserves_custom_component_and_nat():
+    import datetime as _dt
+
+    rec_done = _sample_rec()
+    rec_open = _sample_rec(id=9, end_ts=None, is_ongoing=1)
+    df, meta = build_inline_edit_df([rec_done, rec_open], pd.Timestamp("2026-11-10 12:00:00"))
+    assert "Diğer Majör Komponent: Hidrolik ünite" in meta["comp_options"]
+    r_open = df[df["ID"] == 9].iloc[0]
+    assert pd.isna(r_open["Bitiş (Boş=Devam)"])
+    r_done = df[df["ID"] == 7].iloc[0]
+    assert pd.Timestamp(r_done["Bitiş (Boş=Devam)"]) == pd.Timestamp("2026-10-12 10:00:00")
+    assert set(meta["locked"]) >= {"ID", "Santral", "Türbin", "Hesap Kaynağı"}
+
+
+def _edited_row(df, rid, **kw):
+    row = df[df["ID"] == rid].iloc[0].to_dict()
+    row.update(kw)
+    return row
+
+
+def test_extract_inline_edit_changes_diff_and_recalc_flag():
+    import datetime as _dt
+
+    old = {7: _sample_rec()}
+    df, _meta = build_inline_edit_df([_sample_rec()], pd.Timestamp("2026-11-10 12:00:00"))
+    # 1) değişmeyen satır atlanır
+    edited_same = pd.DataFrame([_edited_row(df, 7)])
+    ch, err = extract_inline_edit_changes(old, edited_same, pd.Timestamp("2026-11-10 12:00:00"))
+    assert err == [] and ch == []
+    # 2) sadece açıklama değişti -> recalc False
+    edited_note = pd.DataFrame([_edited_row(df, 7, **{"Operasyon Notları": "yeni not"})])
+    ch, err = extract_inline_edit_changes(old, edited_note, pd.Timestamp("2026-11-10 12:00:00"))
+    assert err == [] and len(ch) == 1 and ch[0]["recalc"] is False
+    # 3) bitiş değişti -> recalc True
+    edited_end = pd.DataFrame([_edited_row(df, 7, **{"Bitiş (Boş=Devam)": pd.Timestamp("2026-10-13 10:00:00")})])
+    ch, err = extract_inline_edit_changes(old, edited_end, pd.Timestamp("2026-11-10 12:00:00"))
+    assert err == [] and len(ch) == 1 and ch[0]["recalc"] is True
+    # 4) bitiş silindi (NaT) -> ongoing True
+    edited_nat = pd.DataFrame([_edited_row(df, 7, **{"Bitiş (Boş=Devam)": pd.NaT})])
+    ch, err = extract_inline_edit_changes(old, edited_nat, pd.Timestamp("2026-11-10 12:00:00"))
+    assert err == [] and len(ch) == 1 and ch[0]["is_ongoing"] is True
+    # 5) bitis <= baslangic -> hata, kayit yok
+    edited_bad = pd.DataFrame([_edited_row(df, 7, **{"Bitiş (Boş=Devam)": pd.Timestamp("2026-10-09 10:00:00")})])
+    ch, err = extract_inline_edit_changes(old, edited_bad, pd.Timestamp("2026-11-10 12:00:00"))
+    assert ch == [] and any("Bitiş" in e for e in err)
+    # 6) boş neden -> hata
+    edited_noreason = pd.DataFrame([_edited_row(df, 7, **{"Hasar / Duruş Nedeni": "  "})])
+    ch, err = extract_inline_edit_changes(old, edited_noreason, pd.Timestamp("2026-11-10 12:00:00"))
+    assert ch == [] and any("Nedeni" in e for e in err)
+    # 7) derate tip + eksik limit -> hata; derate + limit -> recalc True
+    et_col = "Kayıt Tipi"
+    edited_derate_nolim = pd.DataFrame([_edited_row(df, 7, **{et_col: "Güç Kısıtı (Derate)", "Güç Limiti (kW)": None})])
+    ch, err = extract_inline_edit_changes(old, edited_derate_nolim, pd.Timestamp("2026-11-10 12:00:00"))
+    assert ch == [] and any("Güç Limiti" in e for e in err)
+
+
+def test_st_app_smoke_data_editor_form_cancel():
+    from streamlit.testing.v1 import AppTest
+
+    script = (
+        "import datetime\n"
+        "import pandas as pd\n"
+        "import streamlit as st\n"
+        "df = pd.DataFrame({\n"
+        '    "ID": [1],\n'
+        '    "Başlangıç": [pd.Timestamp("2026-10-10 10:00:00")],\n'
+        '    "Bitiş (Boş=Devam)": [pd.NaT],\n'
+        "})\n"
+        'with st.form(key="probe_form", clear_on_submit=False):\n'
+        "    edited = st.data_editor(\n"
+        "        df,\n"
+        "        column_config={\n"
+        '            "Başlangıç": st.column_config.DatetimeColumn("Başlangıç", format="DD.MM.YYYY HH:mm"),\n'
+        '            "Bitiş (Boş=Devam)": st.column_config.DatetimeColumn("Bitiş (Boş=Devam)", format="DD.MM.YYYY HH:mm"),\n'
+        "        },\n"
+        '        num_rows="fixed",\n'
+        '        key="probe_editor",\n'
+        "    )\n"
+        "    c1, c2 = st.columns(2)\n"
+        "    with c1:\n"
+        '        do_save = st.form_submit_button("Kaydet")\n'
+        "    with c2:\n"
+        '        do_cancel = st.form_submit_button("İptal")\n'
+        "if do_cancel:\n"
+        '    st.session_state["_probe_cancelled"] = True\n'
+    )
+    at = AppTest.from_string(script)
+    at.run()
+    assert not at.exception
+    cancel_btn = [b for b in at.button if b.label == "İptal"]
+    assert cancel_btn, "İptal butonu bulunamadı"
+    cancel_btn[0].click().run()
+    assert not at.exception
+    assert at.session_state["_probe_cancelled"] is True
+
+
+def test_inline_edit_wiring_in_tab3():
+    src = open("views/components/major_downtime_edit_tab.py", encoding="utf-8").read()
+    assert "st.dataframe" in src and "selection_mode" in src and "multi-row" in src
+    assert "st.data_editor" in src and "num_rows" in src and '"fixed"' in src
+    assert "💾 Değişiklikleri Kaydet" in src
+    assert "❌ İptal Et" in src
+    assert "can_delete_major_downtime" in src
+    assert "Duruş Halen Devam Ediyor" not in src
 
 
 class _FakePlaceholder:
