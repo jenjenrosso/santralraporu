@@ -134,6 +134,19 @@ def main():
                 f"ve Emre Amadelik (türbin-saat ağırlıklı) her santralin kendi gerçek gün sayısıyla "
                 f"hesaplanmıştır; toplam MWh değerleri mevcut verilerin toplamıdır."
             )
+            # Dinamik eksik-veri bildirimi: kapsama tam olmayan her santral isimle listelenir
+            # (örn. Pelit 154/334 gün). Tam-kayıp santraller yukarıdaki info satırında zaten ayrıca belirtilir.
+            from services.kpi_engine import flag_incomplete_plant_coverage as _flag_cov
+            _lagging = _flag_cov(cov.get("per_plant_ranges"), total_days)
+            if _lagging:
+                _lag_txt = ", ".join(
+                    f"{f['plant_short']} ({f['covered_days']}/{f['requested_days']} gün, %{f['coverage_pct']:.0f})"
+                    for f in _lagging
+                )
+                st.warning(
+                    f"⚠️ **Eksik Verili Santraller:** Seçili aralıkta verisi tam olmayan santraller: {_lag_txt}. "
+                    f"Bu santrallerin KPI'ları kendi gerçek gün sayılarıyla hesaplanmıştır."
+                )
             _btn_cols = st.columns([2.2, 2.2, 5.6])
             if c_s and c_e and (c_s != start_date or c_e != end_date):
                 with _btn_cols[0]:

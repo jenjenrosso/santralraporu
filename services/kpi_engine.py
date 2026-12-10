@@ -993,6 +993,45 @@ def _short_plant_label(plant_id: str) -> str:
     return _re.sub(r"\s*(WPP|RES|HPP|HES)$", "", s, flags=_re.IGNORECASE).strip() or str(plant_id)
 
 
+def flag_incomplete_plant_coverage(
+    per_plant_ranges: Optional[List[Dict[str, Any]]],
+    requested_days: Optional[int],
+) -> List[Dict[str, Any]]:
+    """Seçili aralıkta eksik günlü santralleri bayraklar (dinamik filo bildirimi).
+
+    `compute_fleet_kpis` çıktısındaki `per_plant_ranges` girdisini alır; tam
+    kapsamlı santralleri atlayıp eksikleri kapsama yüzdesine göre sıralı döndürür.
+    Saf fonksiyondur (hesap değiştirmez, yalnızca raporlar).
+    """
+    try:
+        req = int(requested_days or 0)
+    except (TypeError, ValueError):
+        req = 0
+    if req <= 0:
+        return []
+    flags: List[Dict[str, Any]] = []
+    for r in per_plant_ranges or []:
+        if not isinstance(r, dict):
+            continue
+        try:
+            cov = int(r.get("covered_days") or 0)
+        except (TypeError, ValueError):
+            continue
+        if cov >= req:
+            continue
+        missing = req - cov
+        flags.append({
+            "plant_id": r.get("plant_id"),
+            "plant_short": r.get("plant_short") or r.get("plant_id"),
+            "covered_days": cov,
+            "requested_days": req,
+            "missing_days": missing,
+            "coverage_pct": round((cov / req) * 100.0, 1),
+        })
+    flags.sort(key=lambda f: (f["coverage_pct"], str(f["plant_short"] or "")))
+    return flags
+
+
 def compute_fleet_kpis(
     plant_daily_map: Dict[str, pd.DataFrame],
     requested_days: Optional[int] = None,
