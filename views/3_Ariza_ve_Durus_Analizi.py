@@ -863,10 +863,12 @@ def main():
             except Exception:
                 _per_single = 0.0
             if _per_single > 0:
+                # YAT toggle senkronu: açıkken Utility (varsayılan), kapalıyken YAT-hariç.
                 _tav, _ = compute_hybrid_turbine_availability(
                     df_daily_sub,
                     _df_scada if (_df_scada is not None and not _df_scada.empty) else pd.DataFrame(),
-                    float(_per_single), plant_name=active_plant)
+                    float(_per_single), plant_name=active_plant,
+                    include_yat_as_downtime=bool(include_external_grid))
                 if _tav is not None and not _tav.empty:
                     ssot_avail_map_single = {str(r["Turbine"]): float(r["Availability_Pct"])
                                              for _, r in _tav.iterrows()}

@@ -11,7 +11,9 @@ Standart Kurallar:
 2. Üretim & CF: Her yerde Net Üretim (`Prod_MWh`) ve verisi bulunan gerçek gün sayısı (`covered_days * 24`).
    Eksik gün varsa `covered_days / requested_days` kapsam bilgisi birlikte döner.
 3. Emre Amadelik: Her yerde tek motor — `compute_hybrid_turbine_availability()`
-   (Vestas sayaçlı türbinler `Run_Hours`, diğer OEM'ler `1 - Down_Hours / period_hours`).
+   UTILITY tanımı (YAT/TEİAŞ/harici şebeke dahil TÜM duruşlar düşürür):
+   sayaçlıda `Run_Hours / period_hours`, sayaçsızda satır-bazı 24sa-tavanlı
+   `(Down_Hours + External_Grid_Hours)` toplamı.
 4. Kayıp Enerji: Yalnızca fiziksel hesaplanan sütunlar (`Down_Loss_MWh_IEC/Standart`,
    `Curtail_Loss_MWh_IEC`, `Calculated Lost kWh (Selected/IEC/Standart)`).
    Ham OEM `Lost kWh` veya boş `Lost_MWh` kesinlikle kullanılmaz.
@@ -350,12 +352,19 @@ def strip_boundary_tail_days(
     return cleaned, dropped_info
 
 
-def compute_hybrid_turbine_availability(df_daily_sub, df_scada, period_hours_single, run_col=None, plant_name=None):
+def compute_hybrid_turbine_availability(df_daily_sub, df_scada, period_hours_single, run_col=None, plant_name=None,
+                                         include_yat_as_downtime: bool = True):
     """
     Her türbin için gerçek çalışma sayacı (`Has_Run_Counter`) olup olmadığına göre
-    hibrit emre amadelik (Availability %) hesaplar.
+    hibrit emre amadelik (Availability %) hesaplar — UTILITY tanımı (varsayılan):
+    YAT / TEİAŞ / harici şebeke dahil TÜM duruşlar emreamadeliği düşürür.
     - Sayaçlı türbinler (örn. Vestas): `Run_Hours / period_hours_t * 100`
-    - Sayaçsız türbinler (örn. Gamesa, Siemens, Nordex): `(1 - Down_Hours / period_hours_t) * 100`
+      (`External_Grid_Hours` sayaca EKLENMEZ).
+    - Sayaçsız türbinler (örn. Gamesa, Siemens, Nordex): satır bazında
+      `min(24, Down_Hours + External_Grid_Hours)` toplanıp
+      `(1 - toplam / period_hours_t) * 100` (günlük çakışma taşması 24 sa tavanlıdır).
+    `include_yat_as_downtime=False` geçilirse eski davranış (YAT hariç: sayaçlıda
+    `Run_Hours + External_Grid_Hours`, sayaçsızda yalnızca `Down_Hours`) çalışır.
     Karma OEM'li sahalarda (örn. Kıyıköy: Gamesa + Vestas) tek türbin sayaç kuralını
     tüm sahaya yayarak Gamesa rüzgarsız saatlerini duruş sayma hatasını önler.
     """
@@ -453,15 +462,31 @@ def compute_hybrid_turbine_availability(df_daily_sub, df_scada, period_hours_sin
     t_df['Uses_Counter'] = uses_counter
 
     if p_hrs_fallback > 0:
+        run_hrs = pd.to_numeric(t_df['Run_Hours'], errors='coerce').fillna(0.0)
         ext_grid_hrs = (
             pd.to_numeric(t_df['External_Grid_Hours'], errors='coerce').fillna(0.0)
             if 'External_Grid_Hours' in t_df.columns
             else 0.0
         )
-        run_hrs_eff = pd.to_numeric(t_df['Run_Hours'], errors='coerce').fillna(0.0) + ext_grid_hrs
         p_vec = np.maximum(1e-6, t_period_arr)
-        avail_from_counter = np.clip((run_hrs_eff / p_vec) * 100.0, 0.0, 100.0)
-        avail_from_event = np.clip((1.0 - (pd.to_numeric(t_df['Down_Hours'], errors='coerce').fillna(0.0) / p_vec)) * 100.0, 0.0, 100.0)
+        if include_yat_as_downtime:
+            # UTILITY: harici şebeke/YAT duruş sayılır (sayaca eklenmez, olaya eklenir).
+            avail_from_counter = np.clip((run_hrs / p_vec) * 100.0, 0.0, 100.0)
+            if 'Turbine' in df_daily_sub.columns:
+                # Günlük çakışma taşmasını önlemek için satır bazında 24 sa tavan.
+                _down_r = pd.to_numeric(df_daily_sub['Down_Hours'], errors='coerce').fillna(0.0) if 'Down_Hours' in df_daily_sub.columns else pd.Series(0.0, index=df_daily_sub.index)
+                _ext_r = pd.to_numeric(df_daily_sub['External_Grid_Hours'], errors='coerce').fillna(0.0) if 'External_Grid_Hours' in df_daily_sub.columns else pd.Series(0.0, index=df_daily_sub.index)
+                _eff_r = np.minimum(24.0, _down_r.to_numpy(dtype=float) + _ext_r.to_numpy(dtype=float))
+                _eff_t = pd.Series(_eff_r, index=df_daily_sub.index).groupby(df_daily_sub['Turbine'].astype(str)).sum()
+                _eff_down_sum = t_df['Turbine'].astype(str).map(_eff_t).fillna(0.0).to_numpy(dtype=float)
+            else:
+                _ext_arr = np.full(len(t_df), float(ext_grid_hrs)) if isinstance(ext_grid_hrs, float) else ext_grid_hrs.to_numpy(dtype=float)
+                _eff_down_sum = (pd.to_numeric(t_df['Down_Hours'], errors='coerce').fillna(0.0).to_numpy(dtype=float) + _ext_arr) if 'Down_Hours' in t_df.columns else _ext_arr
+            avail_from_event = np.clip((1.0 - _eff_down_sum / p_vec) * 100.0, 0.0, 100.0)
+        else:
+            run_hrs_eff = run_hrs + ext_grid_hrs
+            avail_from_counter = np.clip((run_hrs_eff / p_vec) * 100.0, 0.0, 100.0)
+            avail_from_event = np.clip((1.0 - (pd.to_numeric(t_df['Down_Hours'], errors='coerce').fillna(0.0) / p_vec)) * 100.0, 0.0, 100.0)
         t_df['Availability_Pct'] = np.where(t_df['Uses_Counter'], avail_from_counter, avail_from_event)
         t_df['Effective_Avail_Hours'] = (t_df['Availability_Pct'] / 100.0) * p_vec
     else:

@@ -226,11 +226,15 @@ def binned_median(x, y, bin_width=0.5, x_min=0.0, x_max=25.0, min_count=3):
     return centers, medians, counts
 
 
-def daily_kpis(df_days, capacity_mw):
+def daily_kpis(df_days, capacity_mw, include_yat_as_downtime: bool = True):
     """Günlük satırlara availability (%) ve CF (%) kolonları ekler.
 
-    availability = (Run_Hours + External_Grid_Hours) / 24 (SSOT hibrit payla
-    hizalı; şebeke saati sütunu yoksa yalnızca Run_Hours).
+    UTILITY tanımı (varsayılan): YAT/TEİAŞ/harici şebeke dahil tüm duruşlar düşürür.
+    - Sayaçlı satır (`Has_Run_Counter` true, yoksa `Run_Hours > 0`): `Run_Hours / 24`
+      (`External_Grid_Hours` sayaca EKLENMEZ).
+    - Sayaçsız satır: `1 - min(24, Down_Hours + External_Grid_Hours) / 24`.
+    `include_yat_as_downtime=False` ise eski davranış (sayaçlıda `Run + External`,
+    sayaçsızda yalnızca `Down_Hours`).
     CF = Prod / (kapasite × 24); Kayıp CF = kayıp kolonları toplamı / (kapasite × 24).
     Girdi değişmez (kopya üzerinde çalışır).
     """
@@ -240,11 +244,24 @@ def daily_kpis(df_days, capacity_mw):
     except (TypeError, ValueError):
         cap = 0.0
     hours = 24.0
-    _run = pd.to_numeric(out["Run_Hours"], errors="coerce").fillna(0.0) if "Run_Hours" in out.columns else 0.0
-    if "External_Grid_Hours" in out.columns:
-        _run = _run + pd.to_numeric(out["External_Grid_Hours"], errors="coerce").fillna(0.0)
-    if "Run_Hours" in out.columns or "External_Grid_Hours" in out.columns:
-        out["Availability"] = (_run / hours * 100.0).clip(lower=0.0, upper=100.0).round(1)
+    _run = pd.to_numeric(out["Run_Hours"], errors="coerce").fillna(0.0) if "Run_Hours" in out.columns else pd.Series(0.0, index=out.index)
+    _ext = pd.to_numeric(out["External_Grid_Hours"], errors="coerce").fillna(0.0) if "External_Grid_Hours" in out.columns else pd.Series(0.0, index=out.index)
+    _down = pd.to_numeric(out["Down_Hours"], errors="coerce").fillna(0.0) if "Down_Hours" in out.columns else pd.Series(0.0, index=out.index)
+    if "Has_Run_Counter" in out.columns:
+        _use_counter = out["Has_Run_Counter"].fillna(False).astype(bool)
+    elif "Run_Hours" in out.columns:
+        _use_counter = _run > 0
+    else:
+        _use_counter = pd.Series(False, index=out.index)
+    if include_yat_as_downtime:
+        _avail_c = (_run / hours * 100.0).clip(lower=0.0, upper=100.0)
+        _eff_down = pd.concat([_down, _ext], axis=1).sum(axis=1).clip(upper=hours)
+        _avail_e = ((1.0 - _eff_down / hours) * 100.0).clip(lower=0.0, upper=100.0)
+    else:
+        _avail_c = ((_run + _ext) / hours * 100.0).clip(lower=0.0, upper=100.0)
+        _avail_e = ((1.0 - _down / hours) * 100.0).clip(lower=0.0, upper=100.0)
+    if "Run_Hours" in out.columns or "Down_Hours" in out.columns:
+        out["Availability"] = pd.Series(np.where(_use_counter, _avail_c, _avail_e), index=out.index).round(1)
     else:
         out["Availability"] = 100.0
     if cap > 0 and "Prod_MWh" in out.columns:

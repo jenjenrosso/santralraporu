@@ -44,7 +44,9 @@ def test_daily_kpis_sebeke_saatini_katar():
                        "Prod_MWh": [48.0, 24.0], "Run_Hours": [24.0, 12.0],
                        "External_Grid_Hours": [0.0, 12.0]})
     out = daily_kpis(df, 2.0)
-    assert out["Availability"].tolist() == [100.0, 100.0]
+    # UTILITY tanımı (P-Utility): harici şebeke saati sayaca eklenmez.
+    # 1. gün Run=24 -> %100; 2. gün Run=12 -> %50 (eski teknik tanımda %100'dü).
+    assert out["Availability"].tolist() == [100.0, 50.0]
 
 
 def test_rapor_brut_net_etiketi_ve_density_parametresi():
