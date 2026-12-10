@@ -13,6 +13,7 @@ from views.components.major_downtime_edit_tab import (
     can_delete_major_downtime,
     build_inline_edit_df,
     extract_inline_edit_changes,
+    build_upsert_payload,
 )
 from views.components.upload_overlay import render_upload_overlay, set_action_result_modal
 from views.components.major_downtime_export import (
@@ -307,6 +308,29 @@ def test_extract_inline_edit_changes_diff_and_recalc_flag():
     edited_derate_nolim = pd.DataFrame([_edited_row(df, 7, **{et_col: "Güç Kısıtı (Derate)", "Güç Limiti (kW)": None})])
     ch, err = extract_inline_edit_changes(old, edited_derate_nolim, pd.Timestamp("2026-11-10 12:00:00"))
     assert ch == [] and any("Güç Limiti" in e for e in err)
+
+
+def test_build_upsert_payload_matches_extract_output():
+    old = {7: _sample_rec()}
+    df, _meta = build_inline_edit_df([_sample_rec()], pd.Timestamp("2026-11-10 12:00:00"))
+    edited = pd.DataFrame([_edited_row(df, 7, **{"Bitiş (Boş=Devam)": pd.Timestamp("2026-10-13 10:00:00")})])
+    ch, err = extract_inline_edit_changes(old, edited, pd.Timestamp("2026-11-10 12:00:00"))
+    assert err == [] and len(ch) == 1
+    p = build_upsert_payload(ch[0], "mskaraoglu", 1234.5, "SCADA")
+    for k in ("id", "plant_id", "turbine", "component", "category", "event_type",
+              "action_type", "power_limit_kw", "damage_reason", "start_ts", "end_ts",
+              "is_ongoing", "manual_lost_kwh", "computed_lost_kwh", "loss_source",
+              "notes", "status", "updated_by"):
+        assert k in p, k
+    assert p["action_type"] == "Komponent Değişimi"
+    assert p["event_type"] == "Tam Duruş"
+    assert p["updated_by"] == "mskaraoglu"
+    assert p["computed_lost_kwh"] == 1234.5
+
+
+def test_edit_mode_not_blocked_by_empty_filter():
+    src = open("views/components/major_downtime_edit_tab.py", encoding="utf-8").read()
+    assert "if df_raw.empty and not active_ids:" in src
 
 
 def test_st_app_smoke_data_editor_form_cancel():

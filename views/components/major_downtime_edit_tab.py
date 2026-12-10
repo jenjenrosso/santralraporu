@@ -408,10 +408,14 @@ def _bulk_refresh_losses(selected_ids, curr_user, now_dt):
 
 
 def _bulk_delete_records(selected_ids, curr_user):
-    """Seçili kayıtları siler (çift katmanlı owner koruması)."""
+    """Seçili kayıtları siler (çift katmanlı owner koruması).
+
+    Yetki, oturumdaki giriş kullanıcı adına (`st.session_state["username"]`)
+    bakılarak doğrulanır; ekran adı değişkeni (`curr_user`) yetki kararı vermez.
+    """
     from views.components.upload_overlay import set_action_result_modal as _set_modal
 
-    if not can_delete_major_downtime(curr_user):
+    if not can_delete_major_downtime():
         st.error("⛔ Bu işlem için yetkiniz yok (yalnızca owner).")
         return
     ok_ids = []
@@ -443,6 +447,30 @@ def _bulk_delete_records(selected_ids, curr_user):
         detail=f"**Silinen kayıtlar:** {', '.join('#' + str(i) for i in ok_ids)}\n\nBu aralıktaki ham event loglar tekrar aktif hale getirildi." if ok_ids else "Hiçbir kayıt silinemedi.",
     )
     st.rerun()
+
+
+def build_upsert_payload(ch: Dict[str, Any], curr_user: Any, new_computed: float, new_source: str) -> Dict[str, Any]:
+    """Değişiklik kaydından upsert payload'u kurar (saf fonksiyon; anahtar sözleşmesi testli)."""
+    return {
+        "id": ch["id"],
+        "plant_id": ch["plant"],
+        "turbine": ch["turbine"],
+        "component": ch["component"],
+        "category": ch["category"],
+        "event_type": ch["event_type"],
+        "action_type": ch["action_type"],
+        "power_limit_kw": ch["power_limit_kw"],
+        "damage_reason": ch["damage_reason"],
+        "start_ts": ch["start"].strftime("%Y-%m-%d %H:%M:%S"),
+        "end_ts": ch["db_end"],
+        "is_ongoing": ch["is_ongoing"],
+        "manual_lost_kwh": ch["manual"],
+        "computed_lost_kwh": float(new_computed),
+        "loss_source": str(new_source),
+        "notes": ch["notes"],
+        "status": "Aktif" if ch["is_ongoing"] else "Tamamlandı",
+        "updated_by": str(curr_user),
+    }
 
 
 def _save_inline_changes(changes, curr_user, now_dt):
@@ -481,28 +509,7 @@ def _save_inline_changes(changes, curr_user, now_dt):
             else:
                 new_computed = float(ch.get("old_computed") or 0.0)
                 new_source = ch.get("old_source") or ""
-            upsert_major_downtime(
-                {
-                    "id": ch["id"],
-                    "plant_id": ch["plant"],
-                    "turbine": ch["turbine"],
-                    "component": ch["component"],
-                    "category": ch["category"],
-                    "event_type": ch["event_type"],
-                    "action_type": ch["action"],
-                    "power_limit_kw": ch["power_limit_kw"],
-                    "damage_reason": ch["damage_reason"],
-                    "start_ts": ch["start"].strftime("%Y-%m-%d %H:%M:%S"),
-                    "end_ts": ch["db_end"],
-                    "is_ongoing": ch["is_ongoing"],
-                    "manual_lost_kwh": ch["manual"],
-                    "computed_lost_kwh": new_computed,
-                    "loss_source": new_source,
-                    "notes": ch["notes"],
-                    "status": "Aktif" if ch["is_ongoing"] else "Tamamlandı",
-                    "updated_by": str(curr_user),
-                }
-            )
+            upsert_major_downtime(build_upsert_payload(ch, curr_user, new_computed, new_source))
             _tot_mwh += new_computed / 1000.0
             _tot_h += float(ch.get("hours") or 0.0)
             _ids.append(ch["id"])
@@ -558,6 +565,17 @@ def render_major_edit_tab(
         "Üretim kaybı (MWh) uygulamanın hesapladığı değerdir ve formda yer almaz."
     )
 
+    # Düzenleme Modu kararı filtrelerden ÖNCE verilir: filtre boş sonuç verse bile
+    # İptal/Geri butonlarına ulaşılabilir (filtre kilitlenmesi olmaz).
+    try:
+        active_ids = [int(x) for x in (st.session_state.get("_md_edit_active_ids") or [])]
+    except (TypeError, ValueError):
+        active_ids = []
+
+    _noop_msg = st.session_state.pop("_md_edit_info", None)
+    if _noop_msg:
+        st.info(_noop_msg)
+
     # ---------- Üst filtreler ----------
     f1, f2, f3, f4 = st.columns([1.4, 1.2, 1.2, 1.0])
     with f1:
@@ -601,20 +619,12 @@ def render_major_edit_tab(
     if f_year != "Tümü" and not df_raw.empty:
         df_raw = df_raw[pd.to_datetime(df_raw["start_ts"], errors="coerce").dt.year == int(f_year)]
 
-    if df_raw.empty:
+    if df_raw.empty and not active_ids:
         st.info("Seçili kriterlere uygun majör duruş kaydı bulunmuyor.")
         return
 
     disp_rows = build_major_display_rows(df_raw, now_dt)
     df_disp = pd.DataFrame(disp_rows)
-    try:
-        active_ids = [int(x) for x in (st.session_state.get("_md_edit_active_ids") or [])]
-    except (TypeError, ValueError):
-        active_ids = []
-
-    _noop_msg = st.session_state.pop("_md_edit_info", None)
-    if _noop_msg:
-        st.info(_noop_msg)
 
     if not active_ids:
         # ---------- A) Seçim Modu (salt-okunur, çoklu seçim) ----------
@@ -638,7 +648,7 @@ def render_major_edit_tab(
             return
         n_sel = len(selected_ids)
         edit_label = "✏️ Seçili Kaydı Düzenle" if n_sel == 1 else f"✏️ Seçili {n_sel} Kaydı Düzenle"
-        _can_del = can_delete_major_downtime(curr_user)
+        _can_del = can_delete_major_downtime()
         _cols = st.columns(3 if _can_del else 2)
         with _cols[0]:
             if st.button(edit_label, type="primary", width="stretch", key="md_edit_start"):
@@ -709,9 +719,9 @@ def render_major_edit_tab(
                 )
                 _sc1, _sc2 = st.columns(2)
                 with _sc1:
-                    do_save = st.form_submit_button("💾 Değişiklikleri Kaydet", type="primary", use_container_width=True)
+                    do_save = st.form_submit_button("💾 Değişiklikleri Kaydet", type="primary", width="stretch")
                 with _sc2:
-                    do_cancel = st.form_submit_button("❌ İptal Et", type="secondary", use_container_width=True)
+                    do_cancel = st.form_submit_button("❌ İptal Et", type="secondary", width="stretch")
             if do_cancel:
                 st.session_state.pop("_md_edit_active_ids", None)
                 st.rerun()
