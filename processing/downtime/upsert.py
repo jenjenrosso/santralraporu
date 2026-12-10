@@ -50,7 +50,14 @@ def _compute_overlap_mask(
     t_from = pd.to_datetime(df_old["Time from"], errors="coerce")
     t_to = pd.to_datetime(df_old["Time to"], errors="coerce")
 
-    return t_col.isin(scoped_turbines) & (t_from >= time_min) & (t_to <= time_max)
+    in_scope = t_col.isin(scoped_turbines)
+    # Normal: iki ucu da aralık içinde.
+    normal = in_scope & (t_from >= time_min) & (t_to <= time_max)
+    # Zombi NaT temizliği: tek ucu NaT olan satırlardan geçerli ucu aralığa
+    # düşenler de kapsama girer (iki ucu birden NaT olanlara dokunulmaz).
+    zombie_from = in_scope & t_from.isna() & t_to.notna() & (t_to >= time_min) & (t_to <= time_max)
+    zombie_to = in_scope & t_to.isna() & t_from.notna() & (t_from >= time_min) & (t_from <= time_max)
+    return normal | zombie_from | zombie_to
 
 
 def _format_hhmmss(t_from: pd.Timestamp, t_to: pd.Timestamp) -> str:
@@ -91,7 +98,18 @@ def _filter_already_stitched_boundary_rows(
         is_end_open = bool(v_end) if not pd.isna(v_end) else False
 
         drop_row = False
-        if is_start_open and pd.notna(s_new) and pd.notna(e_new):
+        tol = pd.Timedelta(seconds=tol_sec)
+        if is_start_open and is_end_open and pd.notna(s_new) and pd.notna(e_new):
+            # Tam-dönem orta ay köprüsü (örn. Mayıs+Haziran+Temmuz birleşmişken yalnızca
+            # Haziran tekrar yüklenir): kapsayıcı kayıt zaten varsa yeni köprü satırı elenir.
+            dup_mid = (
+                (ret_t == t_norm)
+                & (ret_s <= (s_new + tol))
+                & (ret_e >= (e_new - tol))
+            )
+            if bool(dup_mid.any()):
+                drop_row = True
+        elif is_start_open and pd.notna(s_new) and pd.notna(e_new):
             dup_s = (
                 (ret_t == t_norm)
                 & (ret_s < s_new)

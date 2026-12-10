@@ -316,6 +316,8 @@ def render_downtime_engine_tab(
             "⚠️ Güç eğrisi veya metadata eksik olduğu için kayıp hesaplanamayan türbinler (0 yazılmadı): "
             f"{', '.join(bundle['missing_curve_turbines'])}"
         )
+    for qw in bundle.get("quality_warnings") or []:
+        st.warning(f"⚠️ {qw}")
 
     # İndirme ve PDF önizleme
     c_dl1, c_dl2 = st.columns(2)

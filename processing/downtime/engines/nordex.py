@@ -157,8 +157,27 @@ def _format_duration_hhmmss(t_from: Any, t_to: Any) -> str:
     return f"{secs // 3600:02d}:{(secs % 3600) // 60:02d}:{secs % 60:02d}"
 
 
+_MANUAL_STOP_CODES = frozenset({"FM6", "FE6", "FM7", "FE7"})
+
+
+def _is_real_fault_code(code: str, custom_map: Optional[Dict[str, str]] = None) -> bool:
+    """Tam-dönem duruş kanıtı sayılabilecek gerçek arıza kodu mu?
+
+    Manuel duruş kodları (FM6/FE6/FM7/FE7) bilerek hariçtir: yalnızca manuel
+    stop alarmıyla tüm döneme duruş uydurulmaz (sabunlama yasağı).
+    Bilinmeyen FE* kodları arıza ailesinden sayılır; FM* için kategori
+    eşleşmesi aranır.
+    """
+    c = str(code or "").strip().upper()
+    if not c or c in _MANUAL_STOP_CODES:
+        return False
+    merged = {**NORDEX_ALARM_CATEGORIES, **(custom_map or {})}
+    if c in merged:
+        return True
+    return c.startswith("FE")
+
+
 def _resolve_category(code: str, custom_map: Optional[Dict[str, str]] = None) -> str:
-    """Alarm kodunu (FE/FM eşdeğeri dahil) kategoriye eşler."""
     c = str(code or "").strip().upper()
     merged = {**NORDEX_ALARM_CATEGORIES, **(custom_map or {})}
     if c in merged and merged[c] not in ("", "0", "nan", "None"):
@@ -301,6 +320,8 @@ def process_nordex_downtimes(
     custom_categories: Optional[Dict[str, str]] = None,
     pre_trigger_window_seconds: int = 10,
     plant_name: Optional[str] = None,
+    report_start: Optional[pd.Timestamp] = None,
+    report_end: Optional[pd.Timestamp] = None,
 ) -> Tuple[pd.DataFrame, Dict[str, Any]]:
     """
     FM0 ('WTG System ok') OFF -> ON pencereleri kurarak her duruş için ilk tetikleyici
@@ -314,21 +335,23 @@ def process_nordex_downtimes(
     df["_norm_turb"] = df["index"].apply(lambda x: normalize_nordex_turbine(x, serial_map=serial_map))
     min_ts = df["date"].min()
     max_ts = df["date"].max()
-    if pd.notna(min_ts):
-        report_start = (
-            min_ts.replace(hour=0, minute=0, second=0, microsecond=0)
-            if min_ts.day == 1
-            else min_ts
-        )
-    else:
-        report_start = pd.NaT
+    if report_start is None:
+        if pd.notna(min_ts):
+            report_start = (
+                min_ts.replace(hour=0, minute=0, second=0, microsecond=0)
+                if min_ts.day == 1
+                else min_ts
+            )
+        else:
+            report_start = pd.NaT
 
-    if pd.notna(max_ts):
-        month_end = (max_ts + pd.offsets.MonthBegin(1)).normalize() - pd.Timedelta(seconds=1)
-        is_completed_month_tail = (month_end < pd.Timestamp.now()) and ((month_end - max_ts).total_seconds() <= 48 * 3600)
-        report_end = month_end if is_completed_month_tail else max_ts
-    else:
-        report_end = pd.NaT
+    if report_end is None:
+        if pd.notna(max_ts):
+            month_end = (max_ts + pd.offsets.MonthBegin(1)).normalize() - pd.Timedelta(seconds=1)
+            is_completed_month_tail = (month_end < pd.Timestamp.now()) and ((month_end - max_ts).total_seconds() <= 48 * 3600)
+            report_end = month_end if is_completed_month_tail else max_ts
+        else:
+            report_end = pd.NaT
 
     # Sıralama: önce tarih, aynı saniyede FM0 OFF -> alarmlar -> FM0 ON
     df["_order_rank"] = 1
@@ -337,6 +360,7 @@ def process_nordex_downtimes(
 
     records: List[Dict[str, Any]] = []
     fm0_only_count = 0
+    full_period_outage_turbines: List[str] = []
 
     for turb, grp in df.groupby("_norm_turb", sort=True):
         g = grp.sort_values(["date", "_order_rank"], kind="mergesort").reset_index(drop=True)
@@ -344,12 +368,16 @@ def process_nordex_downtimes(
         open_win: Optional[Dict[str, Any]] = None
         last_closed_end: Optional[pd.Timestamp] = None
         recent_alarms: List[Tuple[pd.Timestamp, str, str]] = []
+        saw_fm0 = False
+        all_alarms: List[Tuple[pd.Timestamp, str, str]] = []
 
         for row in g.itertuples(index=False):
             ts: pd.Timestamp = row.date
             code: str = row.name
             msg: str = row.message
             st_val: str = row.status
+            if code == "FM0":
+                saw_fm0 = True
 
             if code == "FM0" and st_val == "OFF":
                 if open_win is not None:
@@ -380,7 +408,7 @@ def process_nordex_downtimes(
 
             elif code == "FM0" and st_val == "ON":
                 if open_win is None:
-                    # Başlangıcı olmayan FM0 ON (yalnızca türbinde henüz hiç kapalı/açık pencere görülmemişse ay başından başlat)
+                    # Başlangıcı olmayan FM0 ON (yalnızca türbinde henüz hiç kapalı/açık pencere görülmemişse dönem başından başlat)
                     if last_closed_end is None and pd.notna(report_start) and ts >= report_start:
                         ev_code = recent_alarms[0][1] if recent_alarms else "FM0"
                         ev_text = recent_alarms[0][2] if recent_alarms else (msg or "WTG System ok")
@@ -425,6 +453,7 @@ def process_nordex_downtimes(
 
             else:
                 # FE* / FM* alarm kaydı (kök neden veya kaskad)
+                all_alarms.append((ts, code, msg or code))
                 if open_win is not None:
                     if not open_win["Event"]:
                         open_win["Event"] = code
@@ -455,6 +484,34 @@ def process_nordex_downtimes(
                 }
             )
 
+        # Tam-dönem 0-FM0 kör noktası koruması: türbinde hiç FM0 kaydı yoksa ve
+        # gerçek bir arıza alarmı varsa, tüm dönemi tek duruş say (sessiz kayıp olmasın).
+        # Alarmı olmayan veya yalnızca tanımsız/manuel kayıtlı türbine ASLA duruş uydurulmaz.
+        if open_win is None and last_closed_end is None and not saw_fm0:
+            if pd.notna(report_start) and pd.notna(report_end) and report_end > report_start:
+                _fault_alarms = [
+                    (a_ts, a_code, a_msg) for (a_ts, a_code, a_msg) in all_alarms
+                    if _is_real_fault_code(a_code, custom_categories) and pd.notna(a_ts)
+                ]
+                if _fault_alarms:
+                    _fault_alarms.sort(key=lambda a: a[0])
+                    ev_ts, ev_code, ev_msg = _fault_alarms[0]
+                    records.append(
+                        {
+                            "Turbine": turb,
+                            "Category": _resolve_category(ev_code, custom_categories),
+                            "Event": ev_code,
+                            "Event text": ev_msg,
+                            "Time from": report_start,
+                            "Time to": report_end,
+                            "Duration": _format_duration_hhmmss(report_start, report_end),
+                            "Lost kWh": 0.0,
+                            "open_at_start": True,
+                            "open_at_end": True,
+                        }
+                    )
+                    full_period_outage_turbines.append(str(turb))
+
     df_out = pd.DataFrame(records)
     if not df_out.empty:
         df_out = df_out.sort_values(["Turbine", "Time from", "Time to"], na_position="last").reset_index(drop=True)
@@ -463,6 +520,9 @@ def process_nordex_downtimes(
         "raw_rows": int(len(df_raw)),
         "windows_total": int(len(df_out)),
         "fm0_only_windows": int(fm0_only_count),
+        "report_start": report_start,
+        "report_end": report_end,
+        "full_period_outage_turbines": list(full_period_outage_turbines),
     }
     return df_out, audit_info
 
@@ -471,7 +531,7 @@ class NordexEngine:
     """Nordex WindSCADA Ham Alarm Logu Duruş Elleçleme Motoru."""
 
     oem: str = "Nordex"
-    version: str = "1.0.0"
+    version: str = "1.1.0"
     ready: bool = True
 
     def required_inputs(self) -> List[InputSpec]:
@@ -530,11 +590,15 @@ class NordexEngine:
             else pd.DataFrame(columns=REQUIRED_COLUMNS)
         )
         pre_win = int(options.get("pre_trigger_window_seconds", 10))
+        _opt_start = options.get("report_start")
+        _opt_end = options.get("report_end")
         df_out, audit_stats = process_nordex_downtimes(
             df_raw,
             custom_categories=custom_cats,
             pre_trigger_window_seconds=pre_win,
             plant_name=plant_name,
+            report_start=pd.to_datetime(_opt_start) if _opt_start is not None else None,
+            report_end=pd.to_datetime(_opt_end) if _opt_end is not None else None,
         )
 
         if df_out.empty:
@@ -558,17 +622,32 @@ class NordexEngine:
         n_unclosed = int(df_out["open_at_end"].fillna(False).sum()) if "open_at_end" in df_out.columns else int(df_out["Time to"].isna().sum())
         n_orphan_end = int(df_out["open_at_start"].fillna(False).sum()) if "open_at_start" in df_out.columns else int(df_out["Time from"].isna().sum())
         n_fm0_only = int(audit_stats.get("fm0_only_windows", 0))
+        _rep_start = pd.to_datetime(audit_stats.get("report_start"), errors="coerce")
         if n_unclosed > 0:
             warnings_list.append(
                 f"{n_unclosed} adet dosya sonunda kapanmamış duruş (FM0 ON yok) son zaman damgasına kadar kapatıldı."
             )
         if n_orphan_end > 0:
+            _rs_txt = _rep_start.strftime("%d.%m.%Y %H:%M") if pd.notna(_rep_start) else "dönem başı"
             warnings_list.append(
-                f"{n_orphan_end} adet başlangıcı önceki dönemden devreden duruş ay başından (00:00) başlatıldı."
+                f"{n_orphan_end} adet başlangıcı önceki dönemden devreden duruş {_rs_txt} itibarıyla başlatıldı."
             )
+            if pd.notna(_rep_start) and (
+                _rep_start.day != 1 or (_rep_start.hour, _rep_start.minute, _rep_start.second) != (0, 0, 0)
+            ):
+                warnings_list.append(
+                    "Dosyanın ilk kaydı ay başından sonra başladığı için önceki dönemden devreden "
+                    "duruşun başı kırpılmış olabilir; santraldeki tüm türbin CSV'lerini birlikte yükleyin."
+                )
         if n_fm0_only > 0:
             warnings_list.append(
                 f"{n_fm0_only} adet pencerede ara alarm kodu bulunmadığı için kök neden 'FM0' olarak bırakıldı."
+            )
+        _full_period = audit_stats.get("full_period_outage_turbines") or []
+        if _full_period:
+            warnings_list.append(
+                f"{len(_full_period)} türbin ({', '.join(_full_period)}) tüm dönem boyunca "
+                "FM0 kaydı olmadan arıza alarmı verdiği için tam-dönem duruş olarak işlendi."
             )
 
         return EngineResult(

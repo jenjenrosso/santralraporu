@@ -554,7 +554,15 @@ def process_ge_state_machine(
                     win["has_fault"] = True
 
         if win is not None and win["has_fault"]:
-            end_ts = report_end if (report_end is not None and report_end >= win["start"]) else pd.NaT
+            if report_end is not None and report_end >= win["start"]:
+                end_ts = report_end
+            else:
+                # report_end yoksa sessiz NaT bırakma: dosyanın son zaman damgasına kırp.
+                _max_ts = max(col_ts) if col_ts else pd.NaT
+                if pd.notna(_max_ts) and _max_ts >= win["start"]:
+                    end_ts = _max_ts
+                else:
+                    end_ts = pd.NaT
             if pd.notna(end_ts):
                 clipped_end_count += 1
             if (
@@ -686,7 +694,7 @@ class GEEngine:
     """GE WindSCADA (Saros) alarm/arıza logları için duruş elleçleme motoru."""
 
     oem: str = "GE"
-    version: str = "2.0.0-ge-state-machine"
+    version: str = "2.0.1-ge-state-machine"
     ready: bool = True
 
     def required_inputs(self) -> List[InputSpec]:
@@ -819,6 +827,11 @@ class GEEngine:
         if clipped_end_count > 0 and report_end is not None:
             warnings_list.append(
                 f"{clipped_end_count} adet ay sonuna kadar devam eden duruş rapor bitiş tarihine ({report_end}) kırpıldı."
+            )
+        elif clipped_end_count > 0:
+            warnings_list.append(
+                f"{clipped_end_count} adet kapanmamış duruş dosyanın son zaman damgasına kırpıldı "
+                "(rapor sonu okunamadığı için Time to boş bırakılmadı)."
             )
         if n_unclosed > 0:
             warnings_list.append(
