@@ -27,7 +27,7 @@ MONTH_NAMES = {
 from views.yonetici_ozeti.kpi_and_context import _format_month_labels
 from services.kpi_engine import compute_hybrid_turbine_availability
 
-def render_energy_waterfall(metrics):
+def render_energy_waterfall(metrics, df_daily_sub=None, start_date=None, end_date=None):
     """Enerji Denge Eşitliğini ve Waterfall (Şelale) Grafiğini çizer."""
     render_section_header("🌊 Enerji Dengesi ve Kayıp Ayrıştırma Köprüsü (Waterfall)")
 
@@ -121,6 +121,23 @@ def render_energy_waterfall(metrics):
 
     y_values = [round(float(v), 1) for v in y_values]
 
+    _wf_hover = "<b>%{x}</b><br>Etki: <b>%{customdata} MWh</b><extra></extra>"
+    _wf_custom = hover_texts
+    try:
+        from utils.role_manager import can_view_financial_ptf as _cv_wf
+
+        if bool(_cv_wf()):
+            from services.ptf_service import load_ptf_hourly as _lp_wf
+
+            _dfp_wf = _lp_wf()
+            if _dfp_wf is not None and not getattr(_dfp_wf, "empty", True):
+                _avg_wf = float(_dfp_wf["price_usd"].mean())
+                _wf_pairs = [[_ht, (f"${abs(float(_yv)) * _avg_wf:,.0f}" if abs(float(_yv)) > 0.05 else "—")] for _ht, _yv in zip(hover_texts, y_values)]
+                _wf_custom = _wf_pairs
+                _wf_hover = "<b>%{x}</b><br>Etki: <b>%{customdata[0]} MWh</b><br>PTF Karşılığı: <b>%{customdata[1]}</b><extra></extra>"
+    except Exception:
+        pass
+
     fig_wf = go.Figure(go.Waterfall(
         name="Enerji Ayrıştırması",
         orientation="v",
@@ -129,12 +146,12 @@ def render_energy_waterfall(metrics):
         textposition="outside",
         text=text_values,
         y=y_values,
-        customdata=hover_texts,
+        customdata=_wf_custom,
         connector={"line": {"color": "#94a3b8", "width": 1.5, "dash": "dot"}},
         decreasing={"marker": {"color": "#ef4444"}},
         increasing={"marker": {"color": "#16a34a"}},
         totals={"marker": {"color": "#007BC0"}},
-        hovertemplate="<b>%{x}</b><br>Etki: <b>%{customdata} MWh</b><extra></extra>"
+        hovertemplate=_wf_hover
     ))
 
     max_y = max(theo, gross_prod) * 1.15
@@ -331,6 +348,29 @@ def render_loss_breakdown(df_t_loss):
             "Performans Kaybı: %{customdata[5]:,.1f} MWh<br>"
             "Santral Kaybındaki Payı: <b>%%{customdata[6]:.1f}</b><extra></extra>"
         )
+        try:
+            from utils.role_manager import can_view_financial_ptf as _cv_tb
+
+            if bool(_cv_tb()):
+                from services.ptf_service import load_ptf_hourly as _lp_tb
+
+                _dfp_tb = _lp_tb()
+                if _dfp_tb is not None and not getattr(_dfp_tb, "empty", True):
+                    _avg_tb = float(_dfp_tb["price_usd"].mean())
+                    _usd_tb = total_vals * _avg_tb
+                    _custom_stack = np.column_stack([_custom_stack, _usd_tb])
+                    _hover_tpl = (
+                        "<b>Türbin: %{x}</b><br>"
+                        "Toplam Kayıp: <b>%{customdata[0]:,.1f} MWh</b><br>"
+                        "Majör Komponent Hasarı: <b>%{customdata[1]:,.1f} MWh</b><br>"
+                        "Türbin Arızası (Majör Hariç): %{customdata[2]:,.1f} MWh<br>"
+                        "YAT / Curtailment Kaybı: %{customdata[3]:,.1f} MWh<br>"
+                        "Dahili Kısıntı (Derate): %{customdata[4]:,.1f} MWh<br>"
+                        "Performans Kaybı: %{customdata[5]:,.1f} MWh<br>"
+                        "Santral Kaybındaki Payı: <b>%%{customdata[6]:.1f}</b><br>PTF Karşılığı: <b>$%{customdata[7]:,.0f}</b><extra></extra>"
+                    )
+        except Exception:
+            pass
 
         # Kırmızı (#dc2626) ve mavi (#0284c7) arasında net görsel ayrım sağlanan yüksek kontrastlı palet
         loss_series_specs = [
@@ -503,6 +543,22 @@ def render_loss_breakdown(df_t_loss):
         ]
         bar_texts_u = [f"<b>{m:,.0f}</b> MWh<br>(%{d:.1f})" for m, d in zip(df_t_loss_sorted['Underperf_MWh'], df_t_loss_sorted['Dev_Pct'])]
 
+        _up_hover = "<b>Türbin: %{x}</b><br>Underperformance Loss: <b>%{y:,.1f} MWh</b><br>Performans Sapma Oranı: <b>%%{customdata[0]:.1f}</b><br>Santral Kaybındaki Payı: <b>%%{customdata[1]:.1f}</b><br>Fiili Üretim: %{customdata[2]:,.1f} MWh<extra></extra>"
+        _up_custom = np.stack((df_t_loss_sorted['Dev_Pct'], df_t_loss_sorted['Loss_Share_Pct'], df_t_loss_sorted['Prod_MWh']), axis=-1)
+        try:
+            from utils.role_manager import can_view_financial_ptf as _cv_up
+
+            if bool(_cv_up()):
+                from services.ptf_service import load_ptf_hourly as _lp_up
+
+                _dfp_up = _lp_up()
+                if _dfp_up is not None and not getattr(_dfp_up, "empty", True):
+                    _avg_up = float(_dfp_up["price_usd"].mean())
+                    _usd_up = df_t_loss_sorted['Underperf_MWh'].to_numpy(dtype=float) * _avg_up
+                    _up_custom = np.column_stack([_up_custom, _usd_up])
+                    _up_hover = "<b>Türbin: %{x}</b><br>Underperformance Loss: <b>%{y:,.1f} MWh</b><br>Performans Sapma Oranı: <b>%%{customdata[0]:.1f}</b><br>Santral Kaybındaki Payı: <b>%%{customdata[1]:.1f}</b><br>Fiili Üretim: %{customdata[2]:,.1f} MWh<br>PTF Karşılığı: <b>$%{customdata[3]:,.0f}</b><extra></extra>"
+        except Exception:
+            pass
         fig_loss_bar = go.Figure(go.Bar(
             x=df_t_loss_sorted['Turbine'],
             y=df_t_loss_sorted['Underperf_MWh'],
@@ -510,8 +566,8 @@ def render_loss_breakdown(df_t_loss):
             text=bar_texts_u,
             textposition="outside",
             textfont=dict(size=9.5),
-            customdata=np.stack((df_t_loss_sorted['Dev_Pct'], df_t_loss_sorted['Loss_Share_Pct'], df_t_loss_sorted['Prod_MWh']), axis=-1),
-            hovertemplate="<b>Türbin: %{x}</b><br>Underperformance Loss: <b>%{y:,.1f} MWh</b><br>Performans Sapma Oranı: <b>%%{customdata[0]:.1f}</b><br>Santral Kaybındaki Payı: <b>%%{customdata[1]:.1f}</b><br>Fiili Üretim: %{customdata[2]:,.1f} MWh<extra></extra>"
+            customdata=_up_custom,
+            hovertemplate=_up_hover
         ))
         max_loss_val = df_t_loss_sorted['Underperf_MWh'].max() if not df_t_loss_sorted.empty else 500
         fig_loss_bar.update_layout(
@@ -543,6 +599,19 @@ def render_loss_breakdown(df_t_loss):
             marker=dict(colors=['#dc2626', '#ea580c', '#d97706', '#ca8a04', '#65a30d', '#16a34a', '#0891b2', '#94a3b8']),
             hovertemplate="<b>%{label}</b><br>Performans Kaybı: %{value:,.1f} MWh<br>Pay: %{percent}<extra></extra>"
         ))
+        try:
+            from utils.role_manager import can_view_financial_ptf as _cv_upp
+
+            if bool(_cv_upp()):
+                from services.ptf_service import load_ptf_hourly as _lp_upp
+
+                _dfp_upp = _lp_upp()
+                if _dfp_upp is not None and not getattr(_dfp_upp, "empty", True):
+                    _avg_upp = float(_dfp_upp["price_usd"].mean())
+                    _usd_upp = [float(v) * _avg_upp for v in pie_values_u]
+                    fig_pie.update_traces(customdata=_usd_upp, hovertemplate="<b>%{label}</b><br>Performans Kaybı: %{value:,.1f} MWh<br>Pay: %{percent}<br>PTF Karşılığı: <b>$%{customdata:,.0f}</b><extra></extra>")
+        except Exception:
+            pass
         fig_pie.update_layout(
             title="<b>Santral Performans Kaybının Türbinlere Oransal Dağılımı (Pay %)</b>",
             height=430,

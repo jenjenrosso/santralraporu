@@ -330,6 +330,46 @@ def render_major_filters_and_charts(df_all: pd.DataFrame, now_dt: datetime.datet
     if df_view.empty:
         return df_view
 
+    # --- PTF (USD) finansal katman (fail-closed, yalnızca yetkili) ---
+    _ptf_major_ok = False
+    _df_major_ptf = None
+    try:
+        from utils.role_manager import can_view_financial_ptf as _cv_mj
+
+        _ptf_major_ok = bool(_cv_mj())
+    except Exception:
+        _ptf_major_ok = False
+    if _ptf_major_ok:
+        try:
+            from services.ptf_service import load_ptf_hourly as _lp_mj
+            from calculators.financial_loss import compute_event_ptf_loss_usd as _ce_mj
+
+            _pdf_mj = _lp_mj()
+            if _pdf_mj is not None and not getattr(_pdf_mj, "empty", True):
+                _tmp_mj = df_view.copy()
+                try:
+                    from services.major_downtime_service import resolve_effective_end as _ree_mj
+                    import datetime as _dt_mj
+
+                    _tmp_mj["_eff_end_mj"] = _tmp_mj.apply(lambda _r: _ree_mj(_r.to_dict(), now_dt=now_dt), axis=1)
+                except Exception:
+                    _tmp_mj["_eff_end_mj"] = _tmp_mj.get("start_ts")
+                _tmp_mj = _ce_mj(_tmp_mj, _pdf_mj, "lost_mwh", start_col="start_ts", end_col="_eff_end_mj")
+                _tmp_mj["PTF_Loss_USD"] = __import__("pandas").to_numeric(_tmp_mj["PTF_Loss_USD"], errors="coerce").fillna(0.0)
+                _df_major_ptf = _tmp_mj
+            else:
+                _ptf_major_ok = False
+        except Exception:
+            _ptf_major_ok = False
+            _df_major_ptf = None
+    def _ptf_sum_by(_col):
+        try:
+            if not _ptf_major_ok or _df_major_ptf is None:
+                return {}
+            return _df_major_ptf.groupby(_col)["PTF_Loss_USD"].sum().to_dict()
+        except Exception:
+            return {}
+
     # ---------- 2. YÖNETİCİ GRAFİK PANOSU (2×2 BAR + 2 DONUT) ----------
     with st.expander("📊 Yönetici Analitik Panosu — Santral, Komponent, Marka/Model & Yıllık Trend", expanded=True):
         ctrl_m1, ctrl_m2 = st.columns([2.2, 1.5])
@@ -371,13 +411,17 @@ def render_major_filters_and_charts(df_all: pd.DataFrame, now_dt: datetime.datet
             if len(unique_plants_view) == 1:
                 only_plant = unique_plants_view[0]
                 piv_turb = _agg_stacked(df_view, "turbine", m_col).sort_values("_total", ascending=False)
+                _usd_turb = _ptf_sum_by("turbine") if _ptf_major_ok else {}
+                _usd_arr_t = [float(_usd_turb.get(str(_ix), 0.0)) for _ix in piv_turb.index.tolist()]
+                _has_usd_t = _ptf_major_ok and any(_v > 0 for _v in _usd_arr_t)
                 fig_p = go.Figure()
                 fig_p.add_trace(go.Bar(
                     x=piv_turb.index.tolist(),
                     y=piv_turb["Tam Duruş"].tolist(),
                     name="Tam Duruş",
                     marker_color="#dc2626",
-                    hovertemplate=f"<b>%{{x}}</b> ({only_plant})<br>Tam Duruş: <b>%{{y:{m_fmt}}} {m_unit}</b><extra></extra>",
+                    customdata=_usd_arr_t if _has_usd_t else None,
+                    hovertemplate=f"<b>%{{x}}</b> ({only_plant})<br>Tam Duruş: <b>%{{y:{m_fmt}}} {m_unit}</b>" + ("<br>PTF Kaybı: <b>$%{customdata:,.0f}</b>" if _has_usd_t else "") + "<extra></extra>",
                 ))
                 if float(piv_turb["Güç Kısıtı (Derate)"].sum()) > 0:
                     fig_p.add_trace(go.Bar(
@@ -385,7 +429,8 @@ def render_major_filters_and_charts(df_all: pd.DataFrame, now_dt: datetime.datet
                         y=piv_turb["Güç Kısıtı (Derate)"].tolist(),
                         name="Güç Kısıtı (Derate)",
                         marker_color="#f59e0b",
-                        hovertemplate=f"<b>%{{x}}</b> ({only_plant})<br>Güç Kısıtı: <b>%{{y:{m_fmt}}} {m_unit}</b><extra></extra>",
+                        customdata=_usd_arr_t if _has_usd_t else None,
+                        hovertemplate=f"<b>%{{x}}</b> ({only_plant})<br>Güç Kısıtı: <b>%{{y:{m_fmt}}} {m_unit}</b>" + ("<br>PTF Kaybı: <b>$%{customdata:,.0f}</b>" if _has_usd_t else "") + "<extra></extra>",
                     ))
                 fig_p.update_layout(
                     title=dict(text=f"<b>🌀 Türbin Bazlı Dağılım — {only_plant} ({m_unit})</b>", font=dict(size=14, color="#0f172a")),
@@ -400,6 +445,9 @@ def render_major_filters_and_charts(df_all: pd.DataFrame, now_dt: datetime.datet
                 )
             else:
                 piv_plant = _agg_stacked(df_view, "plant_id", m_col).sort_values("_total", ascending=True)
+                _usd_pl = _ptf_sum_by("plant_id") if _ptf_major_ok else {}
+                _usd_arr_p = [float(_usd_pl.get(str(_ix), 0.0)) for _ix in piv_plant.index.tolist()]
+                _has_usd_p = _ptf_major_ok and any(_v > 0 for _v in _usd_arr_p)
                 fig_p = go.Figure()
                 fig_p.add_trace(go.Bar(
                     y=piv_plant.index.tolist(),
@@ -407,7 +455,8 @@ def render_major_filters_and_charts(df_all: pd.DataFrame, now_dt: datetime.datet
                     name="Tam Duruş",
                     orientation="h",
                     marker_color="#dc2626",
-                    hovertemplate=f"<b>%{{y}}</b><br>Tam Duruş: <b>%{{x:{m_fmt}}} {m_unit}</b><extra></extra>",
+                    customdata=_usd_arr_p if _has_usd_p else None,
+                    hovertemplate=f"<b>%{{y}}</b><br>Tam Duruş: <b>%{{x:{m_fmt}}} {m_unit}</b>" + ("<br>PTF Kaybı: <b>$%{customdata:,.0f}</b>" if _has_usd_p else "") + "<extra></extra>",
                 ))
                 if float(piv_plant["Güç Kısıtı (Derate)"].sum()) > 0:
                     fig_p.add_trace(go.Bar(
@@ -416,7 +465,8 @@ def render_major_filters_and_charts(df_all: pd.DataFrame, now_dt: datetime.datet
                         name="Güç Kısıtı (Derate)",
                         orientation="h",
                         marker_color="#f59e0b",
-                        hovertemplate=f"<b>%{{y}}</b><br>Güç Kısıtı: <b>%{{x:{m_fmt}}} {m_unit}</b><extra></extra>",
+                        customdata=_usd_arr_p if _has_usd_p else None,
+                        hovertemplate=f"<b>%{{y}}</b><br>Güç Kısıtı: <b>%{{x:{m_fmt}}} {m_unit}</b>" + ("<br>PTF Kaybı: <b>$%{customdata:,.0f}</b>" if _has_usd_p else "") + "<extra></extra>",
                     ))
                 fig_p.update_layout(
                     title=dict(text=f"<b>🏭 Santral Bazlı Dağılım ({m_unit})</b>", font=dict(size=14, color="#0f172a")),
@@ -436,6 +486,9 @@ def render_major_filters_and_charts(df_all: pd.DataFrame, now_dt: datetime.datet
             piv_comp = _agg_stacked(df_view, "component_group", m_col).sort_values("_total", ascending=True)
             tot_comp = float(piv_comp["_total"].sum())
             has_comp_derate = float(piv_comp["Güç Kısıtı (Derate)"].sum()) > 0
+            _usd_cp = _ptf_sum_by("component_group") if _ptf_major_ok else {}
+            _usd_arr_c = [float(_usd_cp.get(str(_ix), 0.0)) for _ix in piv_comp.index.tolist()]
+            _has_usd_c = _ptf_major_ok and any(_v > 0 for _v in _usd_arr_c)
             pct_labels = [
                 f" {val:{m_fmt}} {m_unit} (%{(val / tot_comp * 100.0):.1f})" if tot_comp > 0 else f" {val:{m_fmt}}"
                 for val in piv_comp["_total"].values
@@ -450,7 +503,8 @@ def render_major_filters_and_charts(df_all: pd.DataFrame, now_dt: datetime.datet
                 text=None if has_comp_derate else pct_labels,
                 textposition="outside",
                 textfont=dict(size=10.5, color="#334155"),
-                hovertemplate=f"<b>%{{y}}</b><br>Tam Duruş: <b>%{{x:{m_fmt}}} {m_unit}</b><extra></extra>",
+                customdata=_usd_arr_c if _has_usd_c else None,
+                hovertemplate=f"<b>%{{y}}</b><br>Tam Duruş: <b>%{{x:{m_fmt}}} {m_unit}</b>" + ("<br>PTF Kaybı: <b>$%{customdata:,.0f}</b>" if _has_usd_c else "") + "<extra></extra>",
             ))
             if has_comp_derate:
                 fig_c.add_trace(go.Bar(
@@ -462,7 +516,8 @@ def render_major_filters_and_charts(df_all: pd.DataFrame, now_dt: datetime.datet
                     text=pct_labels,
                     textposition="outside",
                     textfont=dict(size=10.5, color="#334155"),
-                    hovertemplate=f"<b>%{{y}}</b><br>Güç Kısıtı: <b>%{{x:{m_fmt}}} {m_unit}</b><extra></extra>",
+                    customdata=_usd_arr_c if _has_usd_c else None,
+                    hovertemplate=f"<b>%{{y}}</b><br>Güç Kısıtı: <b>%{{x:{m_fmt}}} {m_unit}</b>" + ("<br>PTF Kaybı: <b>$%{customdata:,.0f}</b>" if _has_usd_c else "") + "<extra></extra>",
                 ))
             max_x_c = float(piv_comp["_total"].max()) if not piv_comp.empty else 1.0
             fig_c.update_layout(
@@ -521,6 +576,22 @@ def render_major_filters_and_charts(df_all: pd.DataFrame, now_dt: datetime.datet
                     f"Türbin Başına: <b>%{{customdata[2]:.2f}} {m_unit}/WTG</b><extra></extra>"
                 ),
             ))
+            try:
+                if _ptf_major_ok and _df_major_ptf is not None:
+                    _usd_md = _df_major_ptf.groupby("turbine_model")["PTF_Loss_USD"].sum().to_dict()
+                    _usd_mdl = [float(_usd_md.get(str(_x0), 0.0)) for _x0 in [x[0] for x in mdl_rows]]
+                    if any(_v > 0 for _v in _usd_mdl):
+                        fig_m.update_traces(
+                            customdata=[[x[1], x[2], x[3], _u] for x, _u in zip(mdl_rows, _usd_mdl)],
+                            hovertemplate=(
+                                f"<b>%{{y}}</b><br>"
+                                f"Toplam: <b>%{{customdata[0]:{m_fmt}}} {m_unit}</b><br>"
+                                f"Filodaki Türbin: <b>%{{customdata[1]}} adet</b><br>"
+                                f"Türbin Başına: <b>%{{customdata[2]:.2f}} {m_unit}/WTG</b><br>PTF Kaybı: <b>$%{{customdata[3]:,.0f}}</b><extra></extra>"
+                            ),
+                        )
+            except Exception:
+                pass
             max_x_m = max(x_vals_m) if x_vals_m else 1.0
             fig_m.update_layout(
                 title=dict(text=title_m, font=dict(size=14, color="#0f172a")),
@@ -542,13 +613,23 @@ def render_major_filters_and_charts(df_all: pd.DataFrame, now_dt: datetime.datet
             else:
                 piv_yr = _agg_stacked(df_yr, "year", m_col).sort_index(ascending=True)
                 yr_labels = [str(int(y)) for y in piv_yr.index]
+                _usd_yr = _ptf_sum_by("year") if _ptf_major_ok else {}
+                # year index int olabilir; hem int hem str eşleşmesini dene
+                def _yr_usd(_yl):
+                    try:
+                        return float(_usd_yr.get(int(_yl), _usd_yr.get(str(_yl), 0.0)))
+                    except Exception:
+                        return 0.0
+                _usd_arr_y = [_yr_usd(_yl) for _yl in yr_labels]
+                _has_usd_y = _ptf_major_ok and any(_v > 0 for _v in _usd_arr_y)
                 fig_y = go.Figure()
                 fig_y.add_trace(go.Bar(
                     x=yr_labels,
                     y=piv_yr["Tam Duruş"].tolist(),
                     name="Tam Duruş",
                     marker_color="#dc2626",
-                    hovertemplate=f"<b>%{{x}}</b><br>Tam Duruş: <b>%{{y:{m_fmt}}} {m_unit}</b><extra></extra>",
+                    customdata=_usd_arr_y if _has_usd_y else None,
+                    hovertemplate=f"<b>%{{x}}</b><br>Tam Duruş: <b>%{{y:{m_fmt}}} {m_unit}</b>" + ("<br>PTF Kaybı: <b>$%{customdata:,.0f}</b>" if _has_usd_y else "") + "<extra></extra>",
                 ))
                 if float(piv_yr["Güç Kısıtı (Derate)"].sum()) > 0:
                     fig_y.add_trace(go.Bar(
@@ -556,7 +637,8 @@ def render_major_filters_and_charts(df_all: pd.DataFrame, now_dt: datetime.datet
                         y=piv_yr["Güç Kısıtı (Derate)"].tolist(),
                         name="Güç Kısıtı (Derate)",
                         marker_color="#f59e0b",
-                        hovertemplate=f"<b>%{{x}}</b><br>Güç Kısıtı: <b>%{{y:{m_fmt}}} {m_unit}</b><extra></extra>",
+                        customdata=_usd_arr_y if _has_usd_y else None,
+                        hovertemplate=f"<b>%{{x}}</b><br>Güç Kısıtı: <b>%{{y:{m_fmt}}} {m_unit}</b>" + ("<br>PTF Kaybı: <b>$%{customdata:,.0f}</b>" if _has_usd_y else "") + "<extra></extra>",
                     ))
                 fig_y.update_layout(
                     title=dict(text=f"<b>📈 Yıllık Majör Hasar Trendi ({m_unit})</b>", font=dict(size=14, color="#0f172a")),

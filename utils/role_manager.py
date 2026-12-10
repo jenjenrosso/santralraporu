@@ -553,3 +553,30 @@ def filter_df_by_authorized_plants(df, plant_col: str, role: str = None, user_pl
     except Exception:
         return df[mask.fillna(False).astype(bool)]
 
+
+def can_view_financial_ptf(role: str = None, user_plant: str = None, username: str = None) -> bool:
+    """Finansal PTF (USD) görünürlüğü — fail-closed SSOT.
+
+    - `is_owner_user(username)` True ise True.
+    - `(role or '').strip() in ALL_PLANTS_ROLES` ise True.
+    - Oturumda geçerli bir kullanıcı varken `(user_plant or '').strip() in ("Tümü", "Tüm Santraller")` ise True.
+    - Boş/anonim oturumda (`""`) veya tek sahalı kullanıcıda False.
+    """
+    if role is None and user_plant is None and username is None:
+        _u = _read_session_user()
+        role = _u.get("role", "")
+        user_plant = _u.get("plant", "")
+        try:
+            import streamlit as _st_fin
+
+            username = _st_fin.session_state.get("username") or _u.get("username", "")
+        except Exception:
+            username = _u.get("username", "")
+    if is_owner_user(username):
+        return True
+    if (role or "").strip() in ALL_PLANTS_ROLES:
+        return True
+    if str(user_plant or "").strip() in ("Tümü", "Tüm Santraller") and bool(str(username or "").strip()):
+        return True
+    return False
+

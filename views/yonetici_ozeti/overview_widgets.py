@@ -189,6 +189,22 @@ def render_executive_overview_widgets(metrics, df_daily_sub, df_scada, df_event,
                 values = [item[1] for item in loss_data]
                 colors = [item[2] for item in loss_data]
                 tot_l = sum(values)
+                _pie_hover = '<b>%{label}</b><br>Kayıp: %{value:,.1f} MWh<br>Payı: %{percent}<extra></extra>'
+                _pie_custom = None
+                try:
+                    from utils.role_manager import can_view_financial_ptf as _cv_pie
+
+                    if bool(_cv_pie()):
+                        from services.ptf_service import load_ptf_hourly as _lp_pie
+
+                        _dfp_pie = _lp_pie()
+                        if _dfp_pie is not None and not getattr(_dfp_pie, "empty", True):
+                            _avg_pie = float(_dfp_pie["price_usd"].mean())
+                            _pie_usd = [float(v) * _avg_pie for v in values]
+                            _pie_custom = _pie_usd
+                            _pie_hover = '<b>%{label}</b><br>Kayıp: %{value:,.1f} MWh<br>Payı: %{percent}<br>PTF Karşılığı: <b>$%{customdata:,.0f}</b><extra></extra>'
+                except Exception:
+                    pass
 
                 fig_pie = go.Figure(go.Pie(
                     labels=labels,
@@ -197,9 +213,10 @@ def render_executive_overview_widgets(metrics, df_daily_sub, df_scada, df_event,
                     marker=dict(colors=colors, line=dict(color='#ffffff', width=2)),
                     textinfo='value',
                     texttemplate='%{value:,.0f} MWh',
-                    hovertemplate='<b>%{label}</b><br>Kayıp: %{value:,.1f} MWh<br>Payı: %{percent}<extra></extra>',
+                    hovertemplate=_pie_hover,
                     textposition='inside',
-                    insidetextorientation='radial'
+                    insidetextorientation='radial',
+                    **({"customdata": _pie_custom} if _pie_custom is not None else {})
                 ))
                 fig_pie.update_layout(
                     title=dict(
@@ -309,9 +326,86 @@ def render_executive_overview_widgets(metrics, df_daily_sub, df_scada, df_event,
     st.markdown("<div style='margin-bottom: 14px;'></div>", unsafe_allow_html=True)
 
 
-def render_kpi_cards(metrics):
+def render_kpi_cards(metrics, df_daily_sub=None, df_event=None, start_date=None, end_date=None, use_density=True):
     """Temel KPI gösterge kartlarını responsive ve net hiyerarşik düzende çizer."""
     render_section_header("📈 Temel Performans Göstergeleri (KPI)")
+
+    # --- PTF (USD) finansal katman (fail-closed, yalnızca yetkili) ---
+    _ptf_allowed = False
+    _df_ptf = None
+    try:
+        from utils.role_manager import can_view_financial_ptf as _cv_ptf
+
+        _ptf_allowed = bool(_cv_ptf())
+    except Exception:
+        _ptf_allowed = False
+    if _ptf_allowed:
+        try:
+            from services.ptf_service import load_ptf_hourly as _load_ptf
+
+            _df_ptf = _load_ptf()
+        except Exception:
+            _df_ptf = None
+        try:
+            import pandas as _pd
+
+            _ptf_empty = _df_ptf is None or getattr(_df_ptf, "empty", True)
+        except Exception:
+            _ptf_empty = True
+        if _ptf_empty:
+            try:
+                if st.button("💲 PTF (USD) Verisini Çek", key="kpi_ptf_fetch_btn", help="EPİAŞ saatlik PTF verisini indirir"):
+                    from services.ptf_service import update_ptf_incremental as _upd_ptf
+
+                    _upd_ptf()
+                    st.rerun()
+            except Exception:
+                pass
+
+    def _badge(title, mwh_val, kind="loss"):
+        if not _ptf_allowed or _df_ptf is None or getattr(_df_ptf, "empty", True):
+            return ""
+        try:
+            from calculators.financial_loss import (
+                build_ptf_card_badge_html as _bb,
+                compute_daily_mwh_ptf_usd as _cd,
+                compute_period_ptf_usd as _cp,
+            )
+
+            _is_gain = (kind == "gain")
+            _info = None
+            if df_daily_sub is not None and not getattr(df_daily_sub, "empty", True):
+                _col_map = {
+                    "possible": None, "gross": None, "total": None,
+                    "major": None, "fault": "Down_Loss_MWh", "curt": "Curtail_Loss_MWh",
+                    "derate": "Derate_Loss_MWh", "under": "Underperf_MWh", "over": "Overperf_MWh",
+                }
+                _base = _col_map.get(kind)
+                _use_col = None
+                if _base:
+                    try:
+                        _dcols = list(df_daily_sub.columns)
+                    except Exception:
+                        _dcols = []
+                    for _cand in ([f"{_base}_IEC"] if use_density else []) + [_base, f"{_base}_Standart"]:
+                        if _cand in _dcols:
+                            _use_col = _cand
+                            break
+                if _use_col:
+                    try:
+                        _info = _cd(df_daily_sub, _df_ptf, _use_col, date_col="Date" if "Date" in getattr(df_daily_sub, "columns", []) else list(df_daily_sub.columns)[0])
+                    except Exception:
+                        _info = None
+            if _info is None:
+                try:
+                    _info = _cp(float(mwh_val or 0.0), _df_ptf, start_date, end_date)
+                except Exception:
+                    _info = {"usd": None, "avg_ptf_usd": None, "coverage_pct": 0.0, "mwh_total": float(mwh_val or 0.0), "method": "Dönem Ort. EPİAŞ PTF (USD)"}
+            from calculators.financial_loss import build_ptf_card_badge_html as _bb2
+
+            return _bb2(title, float(mwh_val or 0.0), _info or {}, is_gain=_is_gain)
+        except Exception:
+            return ""
 
     curt_mwh = metrics.get('total_curtail_mwh', 0.0)
     c_down = metrics.get('curtail_down_mwh', 0.0)
@@ -353,17 +447,18 @@ def render_kpi_cards(metrics):
     # 1. Satır: Potansiyel, Net Üretim, Toplam Kayıp, Majör Hasar, Türbin Arızası ve YAT (6 kart)
     cols_row1 = st.columns(6)
     with cols_row1[0]:
-        render_metric_card("Possible Power", f"{val_poss:,.1f}", "MWh", "purple", subtitle="Kayıpsız teorik brüt potansiyel")
+        render_metric_card("Possible Power", f"{val_poss:,.1f}", "MWh", "purple", subtitle="Kayıpsız teorik brüt potansiyel", badge_html=_badge("Possible Power", val_poss, kind="possible"))
     with cols_row1[1]:
         gross_val = metrics.get('total_gross_prod_mwh', metrics['total_production_mwh'])
-        render_metric_card("Toplam Üretim (Brüt)", f"{gross_val:,.1f}", "MWh", "blue", subtitle="Türbin toplam brüt üretimi")
+        render_metric_card("Toplam Üretim (Brüt)", f"{gross_val:,.1f}", "MWh", "blue", subtitle="Türbin toplam brüt üretimi", badge_html=_badge("Toplam Üretim (Brüt)", gross_val, kind="gross"))
     with cols_row1[2]:
         render_metric_card(
             "Toplam Kayıp",
             f"{tot_loss_mwh:,.1f}",
             "MWh",
             "red" if tot_loss_mwh > 0 else "green",
-            subtitle=f"Potansiyelin %{loss_pct:.1f}'i · Net: {net_loss_mwh:,.0f} MWh (Arıza + YAT + Derate + Performans)"
+            subtitle=f"Potansiyelin %{loss_pct:.1f}'i · Net: {net_loss_mwh:,.0f} MWh (Arıza + YAT + Derate + Performans)",
+            badge_html=_badge("Toplam Kayıp", tot_loss_mwh, kind="total")
         )
     with cols_row1[3]:
         sub_maj = f"{maj_cnt} adet · {maj_hrs:,.0f} sa · Majör Komponent" if maj_mwh > 0 else "Dönemde majör hasar kaydı yok"
@@ -372,7 +467,8 @@ def render_kpi_cards(metrics):
             f"{maj_mwh:,.1f}",
             "MWh",
             "red" if maj_mwh > 0 else "green",
-            subtitle=sub_maj
+            subtitle=sub_maj,
+            badge_html=_badge("Majör Hasar Kaybı", maj_mwh, kind="major")
         )
     with cols_row1[4]:
         sub_down = (
@@ -385,7 +481,8 @@ def render_kpi_cards(metrics):
             f"{routine_down_mwh:,.1f}",
             "MWh",
             "red" if routine_down_mwh > 0 else "green",
-            subtitle=sub_down
+            subtitle=sub_down,
+            badge_html=_badge("Arıza Duruş Kaybı", routine_down_mwh, kind="fault")
         )
     with cols_row1[5]:
         sub_text = f"Duruş (RCS): {c_down/1000.0:.2f} GWh · Kısıntı: {c_der/1000.0:.2f} GWh" if curt_mwh > 0 else "Talimat/Şebeke kısıntısı yok"
@@ -395,7 +492,8 @@ def render_kpi_cards(metrics):
             f"{curt_mwh:,.1f}",
             "MWh",
             "orange",
-            subtitle=sub_text
+            subtitle=sub_text,
+            badge_html=_badge("YAT / Curtailment Kaybı", curt_mwh, kind="curt")
         )
 
     # 2. Satır: Derate, Performans, Overperf, Toplam Duruş, Availability, Kapasite Faktörü (6 kart)
@@ -408,7 +506,8 @@ def render_kpi_cards(metrics):
             f"{der_mwh:,.1f}",
             "MWh",
             "orange",
-            subtitle=sub_der
+            subtitle=sub_der,
+            badge_html=_badge("Derate (Kısıntı) Kaybı", der_mwh, kind="derate")
         )
     with cols_row2[1]:
         render_metric_card(
@@ -416,10 +515,11 @@ def render_kpi_cards(metrics):
             f"{metrics['total_underperf_mwh']:,.1f}",
             "MWh",
             "orange" if metrics['total_underperf_mwh'] > 0 else "green",
-            subtitle="Temiz çalışma güç eğrisi sapması · Dilim (SCADA)"
+            subtitle="Temiz çalışma güç eğrisi sapması · Dilim (SCADA)",
+            badge_html=_badge("Performans Kaybı", metrics['total_underperf_mwh'], kind="under")
         )
     with cols_row2[2]:
-        render_metric_card("Overperformance Gain", f"{metrics['total_overperf_mwh']:,.1f}", "MWh", "green", subtitle="Referans eğri üzeri üretim kazancı")
+        render_metric_card("Overperformance Gain", f"{metrics['total_overperf_mwh']:,.1f}", "MWh", "green", subtitle="Referans eğri üzeri üretim kazancı", badge_html=_badge("Overperformance Gain", metrics['total_overperf_mwh'], kind="over"))
     with cols_row2[3]:
         _down_h = float(metrics.get('total_downtime_hours', 0.0) or 0.0)
         _ext_h = float(metrics.get('external_grid_hours', 0.0) or 0.0)

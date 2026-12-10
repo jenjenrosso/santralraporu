@@ -165,6 +165,12 @@ def render():
                 try:
                     res = sync_epias_recent_data(progress_cb=_on_prog)
                     _load_epias_data_cached.clear()
+                    try:
+                        from services.ptf_service import update_ptf_incremental as _upd_ptf_epias
+
+                        _upd_ptf_epias()
+                    except Exception:
+                        pass
                     record_source_sync_timestamp(
                         "epias",
                         {

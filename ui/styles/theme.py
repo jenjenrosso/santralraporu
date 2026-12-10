@@ -107,6 +107,15 @@ def inject_corporate_css():
         logger.debug(f"Tema CSS atlandi: {ex}")
 
     inject_turkish_calendar_locale()
+    st.markdown("""<style>
+    .metric-card { position: relative !important; overflow: visible !important; }
+    .ptf-badge { position: absolute; top: 8px; right: 10px; z-index: 5; }
+    .ptf-badge[open] { z-index: 60; }
+    .ptf-badge-btn { list-style: none; cursor: pointer; width: 22px; height: 22px; border-radius: 50%; display: inline-flex; align-items: center; justify-content: center; font-size: 12px; font-weight: 800; color: #0f766e; background: rgba(15, 118, 110, 0.10); border: 1px solid rgba(15, 118, 110, 0.30); user-select: none; transition: all 0.15s ease; }
+    .ptf-badge-btn::-webkit-details-marker { display: none; }
+    .ptf-badge-btn:hover, .ptf-badge[open] > .ptf-badge-btn { background: #0f766e; color: #ffffff; }
+    .ptf-badge-pop { position: absolute; top: 28px; right: 0; min-width: 215px; background: #0f172a; color: #f8fafc; border: 1px solid #334155; border-radius: 10px; padding: 10px 12px; box-shadow: 0 10px 26px rgba(15, 23, 42, 0.28); font-size: 11.5px; line-height: 1.45; text-align: left; }
+    </style>""", unsafe_allow_html=True)
 
 
 def inject_turkish_calendar_locale():
@@ -264,12 +273,13 @@ def render_section_header(text: str, subtitle: str | None = None):
         st.markdown(f"<div class='section-header'>{text}</div>", unsafe_allow_html=True)
 
 
-def render_metric_card(label: str, value: str, unit: str = "", color: str = "blue", subtitle: str | None = None):
+def render_metric_card(label: str, value: str, unit: str = "", color: str = "blue", subtitle: str | None = None, badge_html: str = ""):
     """Kurumsal metrik kartı bileşeni."""
     unit_html = f"<span class='metric-unit'>{unit}</span>" if unit else ""
     sub_html = f"<div style='font-size: 11px; color: #64748b; margin-top: 5px; font-weight: 500; line-height: 1.3;'>{subtitle}</div>" if subtitle else ""
+    badge = badge_html or ""
     card_html = (
-        f"<div class='metric-card {color}'>"
+        f"<div class='metric-card {color}'>{badge}"
         f"<div class='metric-label'>{label}</div>"
         f"<div class='metric-value'>{value} {unit_html}</div>"
         f"{sub_html}"

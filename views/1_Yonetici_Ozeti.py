@@ -210,8 +210,8 @@ def main():
             kpi_metrics, df_daily_sub, df_scada, df_event, period_hours_single,
             {}, {}, fleet_turbine_df=fleet_turbine_df,
         )
-        render_kpi_cards(kpi_metrics)
-        render_energy_waterfall(kpi_metrics)
+        render_kpi_cards(kpi_metrics, df_daily_sub, None, start_date, end_date, use_density)
+        render_energy_waterfall(kpi_metrics, df_daily_sub, start_date, end_date)
         render_monthly_table(
             df_daily_sub, df_scada, df_event, time_col, p_col, w_col,
             ev_time_col, dur_col, turbine_count, farm_rated_mw, kpi_metrics['availability_pct'],
@@ -327,9 +327,9 @@ def main():
         kpi_metrics, df_daily_sub, df_scada, df_event, period_hours_single,
         pc_mapping, pc_curves
     )
-    render_kpi_cards(kpi_metrics)
+    render_kpi_cards(kpi_metrics, df_daily_sub, df_event, start_date, end_date, use_density)
     render_major_downtimes_section(active_plant, start_date, end_date)
-    render_energy_waterfall(kpi_metrics)
+    render_energy_waterfall(kpi_metrics, df_daily_sub, start_date, end_date)
 
     render_monthly_table(
         df_daily_sub, df_scada, df_event, time_col, p_col, w_col,
