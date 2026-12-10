@@ -176,9 +176,9 @@ def render():
                     res = sync_epias_recent_data(progress_cb=_on_prog)
                     _load_epias_data_cached.clear()
                     try:
-                        from utils.role_manager import can_view_financial_ptf as _cv_ptf_step
+                        from utils.role_manager import can_update_financial_ptf as _cu_ptf_step
 
-                        if bool(_cv_ptf_step()):
+                        if bool(_cu_ptf_step()):
                             from views.components.upload_overlay import render_upload_overlay as _ru_ptf_s, set_action_result_modal as _set_ptf_s
                             from services.ptf_service import format_ptf_update_modal_payload as _fmt_s, update_ptf_incremental as _upd_s
 
@@ -227,9 +227,9 @@ def render():
                     st.error(f"EPİAŞ senkronizasyon hatası: {exc}")
 
     try:
-        from utils.role_manager import can_view_financial_ptf as _cv_ptf_btn
+        from utils.role_manager import can_update_financial_ptf as _cu_ptf_btn
 
-        if bool(_cv_ptf_btn()):
+        if bool(_cu_ptf_btn()):
             try:
                 from services.ptf_service import load_ptf_hourly as _lp_btn
 

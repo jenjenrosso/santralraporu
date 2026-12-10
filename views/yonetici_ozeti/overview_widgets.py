@@ -400,21 +400,29 @@ def render_kpi_cards(metrics, df_daily_sub=None, df_event=None, start_date=None,
                     pass
             st.rerun()
 
+        try:
+            from utils.role_manager import can_update_financial_ptf as _cu_ptf
+
+            _ptf_can_update = bool(_cu_ptf())
+        except Exception:
+            _ptf_can_update = False
         if _ptf_empty:
-            try:
-                if st.button("💲 PTF ve Kur Verilerini Çek", type="primary", key="kpi_ptf_fetch_btn", help="EPİAŞ saatlik PTF verisini indirir"):
-                    _run_ptf_fetch_with_overlay()
-            except Exception:
-                pass
-        else:
-            try:
-                _tip = f"Son veri: {_ptf_last}" if _ptf_last else "EPİAŞ saatlik PTF verisini günceller"
-                _hc, _bc = st.columns([9, 1.6])
-                with _bc:
-                    if st.button("🔄 PTF & Kur Güncelle", key="kpi_ptf_refresh_btn", help=_tip):
+            if _ptf_can_update:
+                try:
+                    if st.button("💲 PTF ve Kur Verilerini Çek", type="primary", key="kpi_ptf_fetch_btn", help="EPİAŞ saatlik PTF verisini indirir"):
                         _run_ptf_fetch_with_overlay()
-            except Exception:
-                pass
+                except Exception:
+                    pass
+        else:
+            if _ptf_can_update:
+                try:
+                    _tip = f"Son veri: {_ptf_last}" if _ptf_last else "EPİAŞ saatlik PTF verisini günceller"
+                    _hc, _bc = st.columns([9, 1.6])
+                    with _bc:
+                        if st.button("🔄 PTF & Kur Güncelle", key="kpi_ptf_refresh_btn", help=_tip):
+                            _run_ptf_fetch_with_overlay()
+                except Exception:
+                    pass
 
     def _badge(title, mwh_val, kind="loss"):
         if not _ptf_allowed or _df_ptf is None or getattr(_df_ptf, "empty", True):

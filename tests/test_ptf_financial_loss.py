@@ -295,3 +295,21 @@ def test_pie_ptf_hover_uses_hovertext_not_pie_customdata():
         assert "PTF Kaybı: <b>$%{customdata[1]:,.0f}</b>" not in src, f"{path}: pasta customdata[1] kalmış"
         assert "PTF Karşılığı: <b>$%{customdata:,.0f}</b>" not in src, f"{path}: pasta customdata kalmış"
         assert 'hovertemplate="%{hovertext}<extra></extra>"' in src, f"{path}: hovertext deseni yok"
+
+
+def test_chief_technician_views_own_plant_ptf_only_and_cannot_update_global():
+    chief = {"role": "Şef Teknisyen", "user_plant": "9 - Saros WPP", "username": "saros_sef"}
+    # Saha izolasyonu korunur: başka sahayı göremez.
+    assert rm.has_all_plants_access(chief["role"], chief["user_plant"]) is False
+    assert rm.is_plant_authorized("2 - Bandirma WPP", chief["role"], chief["user_plant"]) is False
+    # Kendi sahasının PTF'sini görür, başkasınınkini göremez.
+    assert rm.can_view_financial_ptf(plant_id="9 - Saros WPP", **chief) is True
+    assert rm.can_view_financial_ptf(plant_id="2 - Bandirma WPP", **chief) is False
+    # Global EPİAŞ çekim butonunu göremez.
+    assert rm.can_update_financial_ptf(chief["role"], chief["user_plant"], chief["username"]) is False
+    # Diğer tek sahalı roller PTF'yi göremez.
+    for r in ["Saha Teknisyeni", "İşletme Teknisyeni", "Teknisyen", "Operatör", "Mühendis"]:
+        assert rm.can_view_financial_ptf(role=r, user_plant="9 - Saros WPP", username="teknisyen1") is False
+        assert rm.can_view_financial_ptf(role=r, user_plant="9 - Saros WPP", username="teknisyen1", plant_id="9 - Saros WPP") is False
+    # Boş/anonim fail-closed.
+    assert rm.can_view_financial_ptf(role="", user_plant="", username="") is False

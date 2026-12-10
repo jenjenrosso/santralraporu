@@ -554,15 +554,18 @@ def filter_df_by_authorized_plants(df, plant_col: str, role: str = None, user_pl
         return df[mask.fillna(False).astype(bool)]
 
 
-def can_view_financial_ptf(role: str = None, user_plant: str = None, username: str = None) -> bool:
+def can_view_financial_ptf(role: str = None, user_plant: str = None, username: str = None, plant_id: str = None) -> bool:
     """Finansal PTF (USD) görünürlüğü — fail-closed SSOT.
 
     - `is_owner_user(username)` True ise True.
     - `(role or '').strip() in ALL_PLANTS_ROLES` ise True.
+    - `Şef Teknisyen`, yalnızca kendi yetkili sahasında görür (saha izolasyonu korunur):
+      `plant_id` verildiyse `is_plant_authorized` ile, verilmediyse `user_plant`
+      doluysa True (boşsa fail-closed False).
     - Oturumda geçerli bir kullanıcı varken `(user_plant or '').strip() in ("Tümü", "Tüm Santraller")` ise True.
-    - Boş/anonim oturumda (`""`) veya tek sahalı kullanıcıda False.
+    - Boş/anonim oturumda (`""`) veya diğer tek sahalı rollerde False.
     """
-    if role is None and user_plant is None and username is None:
+    if role is None and user_plant is None and username is None and plant_id is None:
         _u = _read_session_user()
         role = _u.get("role", "")
         user_plant = _u.get("plant", "")
@@ -570,6 +573,39 @@ def can_view_financial_ptf(role: str = None, user_plant: str = None, username: s
             import streamlit as _st_fin
 
             username = _st_fin.session_state.get("username") or _u.get("username", "")
+        except Exception:
+            username = _u.get("username", "")
+    if is_owner_user(username):
+        return True
+    if (role or "").strip() in ALL_PLANTS_ROLES:
+        return True
+    if (role or "").strip() == "Şef Teknisyen":
+        if not str(username or "").strip():
+            return False
+        if plant_id is not None:
+            return bool(is_plant_authorized(plant_id, role=role, user_plant=user_plant))
+        return bool(str(user_plant or "").strip())
+    if str(user_plant or "").strip() in ("Tümü", "Tüm Santraller") and bool(str(username or "").strip()):
+        return True
+    return False
+
+
+PTF_VIEW_ROLES = set(ALL_PLANTS_ROLES) | {"Şef Teknisyen"}
+
+
+def can_update_financial_ptf(role: str = None, user_plant: str = None, username: str = None) -> bool:
+    """Global PTF güncelleme yetkisi — yalnızca owner + tüm-saha yöneticileri.
+
+    `Şef Teknisyen` dahil tüm tek sahalı rollerde fail-closed False döner.
+    """
+    if role is None and user_plant is None and username is None:
+        _u = _read_session_user()
+        role = _u.get("role", "")
+        user_plant = _u.get("plant", "")
+        try:
+            import streamlit as _st_fin_u
+
+            username = _st_fin_u.session_state.get("username") or _u.get("username", "")
         except Exception:
             username = _u.get("username", "")
     if is_owner_user(username):
