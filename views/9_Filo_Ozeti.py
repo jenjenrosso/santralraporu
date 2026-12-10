@@ -29,6 +29,7 @@ render_page_header(
     "Filo Özeti",
     "Tüm santrallerin üretim, performans ve anlık durumu — tek ekran",
     "🌍",
+    show_date_badge=False,
 )
 
 _DAILY_COLS = [
@@ -71,6 +72,154 @@ def _plant_capacity_mw(plant_meta: dict):
     return sum(vals) / 1000.0, len(vals)
 
 
+_AY_KISA = ["Oca", "Şub", "Mar", "Nis", "May", "Haz", "Tem", "Ağu", "Eyl", "Eki", "Kas", "Ara"]
+_MISSING_RED = "background-color: #fecaca"
+
+
+def paint_missing_red(val) -> str:
+    """Verisi olmayan hücreler için hafif açık kırmızı zemin (NaN/None → kırmızı, diğerleri boş)."""
+    try:
+        if val is None or (isinstance(val, float) and np.isnan(val)) or pd.isna(val):
+            return _MISSING_RED
+    except Exception:
+        return ""
+    return ""
+
+
+def month_window_from_max(max_date) -> list:
+    """Global maksimum tarihten geriye son 12 takvim ayı.
+
+    Döner: [(yil, ay, etiket, ay_basi_ts, sonraki_ay_basi_ts), ...] kronolojik.
+    Saf fonksiyondur (test edilebilir).
+    """
+    import calendar as _cal
+    import datetime as _dt
+
+    max_d = pd.to_datetime(max_date, errors="coerce")
+    if pd.isna(max_d):
+        today = _dt.date.today()
+        max_d = pd.Timestamp(today.year, today.month, 1)
+    y, m = int(max_d.year), int(max_d.month)
+    # 11 ay geri git (toplam 12 ay)
+    sy, sm = y, m - 11
+    while sm <= 0:
+        sm += 12
+        sy -= 1
+    out = []
+    cy, cm = sy, sm
+    for _ in range(12):
+        _first = pd.Timestamp(cy, cm, 1)
+        nm, ny = (cm % 12) + 1, cy + (1 if cm == 12 else 0)
+        _next = pd.Timestamp(ny, nm, 1)
+        out.append((cy, cm, f"{_AY_KISA[cm - 1]} {str(cy)[-2:]}", _first, _next))
+        cy, cm = ny, nm
+    return out
+
+
+def fleet_month_window():
+    """Filo günlük özetlerinin global maksimum tarihinden sabit 12-ay penceresi.
+
+    Döner: (baslangic_iso, bitis_iso_kapsayici, aylar_listesi, pencere_etiketi).
+    Tarih filtresi UI'ına bağlı değildir (Filo Özeti'nde filtre gizlidir).
+    """
+    import datetime as _dt
+
+    _max_d = None
+    try:
+        from loaders.parquet_loader import get_parquet_date_bounds
+        mapping_all, _curves, site_list = get_power_curve_metadata()
+        for plant in sort_plant_names(site_list):
+            try:
+                _mn, _mx = get_parquet_date_bounds(str(oku_daily(plant)))
+            except Exception:
+                _mn, _mx = None, None
+            if _mx is not None and (_max_d is None or _mx > _max_d):
+                _max_d = _mx
+    except Exception as ex:
+        logger.debug("Filo pencere sınırı okunamadı: %s", ex)
+    if _max_d is None:
+        _max_d = _dt.date.today()
+    months = month_window_from_max(_max_d)
+    _s = months[0][3].date().isoformat()
+    _e = (months[-1][4] - pd.Timedelta(days=1)).date().isoformat()
+    _label = f"{months[0][2]} – {months[-1][2]}"
+    return _s, _e, months, _label
+
+
+def _read_plant_daily_frame(plant, start_ts=None, end_excl_ts=None):
+    """Tek santralin günlük özet çerçevesini okur (taze önbellekse doğrudan parquet).
+
+    start_ts / end_excl_ts verilirse [start, end) aralığına kırpılır; yoksa tam çerçeve döner.
+    """
+    from loaders.daily_summary_builder import is_daily_summary_cache_fresh, get_or_load_daily_summary
+    d_path = str(oku_daily(plant))
+    d = pd.DataFrame()
+    if os.path.exists(d_path):
+        _is_fresh = is_daily_summary_cache_fresh(plant)
+        if _is_fresh:
+            import pyarrow.parquet as pq
+            _avail_cols = set(pq.ParquetFile(d_path).schema_arrow.names)
+            d = pd.read_parquet(d_path, columns=[c for c in _DAILY_COLS if c in _avail_cols])
+        else:
+            _d_full = get_or_load_daily_summary(plant)
+            d = _d_full[[c for c in _DAILY_COLS if c in _d_full.columns]].copy() if (_d_full is not None and not _d_full.empty) else pd.DataFrame()
+    if d.empty:
+        return d
+    d['Date'] = pd.to_datetime(d['Date'], errors='coerce')
+    if start_ts is not None:
+        d = d[d['Date'] >= start_ts]
+    if end_excl_ts is not None:
+        d = d[d['Date'] < end_excl_ts]
+    return d
+
+
+@st.cache_data(show_spinner=False, ttl=600, max_entries=6)
+def _load_fleet_monthly_matrix(months_tuple, use_density=True):
+    """Her santral × 12 ay için (üretim, CF, availability) — yok ay None (kırmızı hücre).
+
+    months_tuple: ((yil, ay), ...) kronolojik. SSOT compute_plant_kpis ile aynı matematik.
+    """
+    from services.kpi_engine import compute_plant_kpis
+
+    mapping_all, _curves, site_list = get_power_curve_metadata()
+    plants = sort_plant_names(site_list)
+    try:
+        from utils.role_manager import filter_authorized_plants
+        plants = filter_authorized_plants(plants)
+    except Exception:
+        pass
+    matrix = {}
+    for plant in plants:
+        try:
+            df = _read_plant_daily_frame(plant)
+        except Exception as ex:
+            logger.debug(f"Filo aylık matris okuma atlandı ({plant}): {ex}")
+            df = pd.DataFrame()
+        cells = []
+        for (yy, mm) in months_tuple:
+            _ms = pd.Timestamp(yy, mm, 1)
+            _nm = pd.Timestamp(yy + (1 if mm == 12 else 0), (mm % 12) + 1, 1)
+            if df.empty:
+                cells.append(None)
+                continue
+            sub = df[(df['Date'] >= _ms) & (df['Date'] < _nm)]
+            if sub.empty:
+                cells.append(None)
+                continue
+            try:
+                k = compute_plant_kpis(plant, sub, use_density=use_density)
+                cells.append({
+                    'prod': float(k.get('prod_mwh') or 0.0),
+                    'cf': float(k.get('cf_pct')) if k.get('cf_pct') is not None else None,
+                    'av': float(k.get('availability_pct')) if k.get('availability_pct') is not None else None,
+                })
+            except Exception as ex:
+                logger.debug(f"Filo aylık KPI atlandı ({plant} {yy}-{mm:02d}): {ex}")
+                cells.append(None)
+        matrix[plant] = cells
+    return matrix
+
+
 @st.cache_data(show_spinner=False, ttl=600, max_entries=6)
 def _load_fleet_rows(start_iso=None, end_iso=None, use_density=True):
     """Her saha için özet satırı üretir (günlük özet öncelikli, SCADA yedeği).
@@ -100,24 +249,12 @@ def _load_fleet_rows(start_iso=None, end_iso=None, use_density=True):
 
         if os.path.exists(d_path) or os.path.exists(s_path):
             try:
-                from loaders.daily_summary_builder import is_daily_summary_cache_fresh, get_or_load_daily_summary
-                _is_fresh = is_daily_summary_cache_fresh(plant)
-                if _is_fresh:
-                    import pyarrow.parquet as pq
-                    _avail_cols = set(pq.ParquetFile(d_path).schema_arrow.names)
-                    d = pd.read_parquet(d_path, columns=[c for c in _DAILY_COLS if c in _avail_cols])
-                else:
-                    _d_full = get_or_load_daily_summary(plant)
-                    d = _d_full[[c for c in _DAILY_COLS if c in _d_full.columns]].copy() if (_d_full is not None and not _d_full.empty) else pd.DataFrame()
+                d = _read_plant_daily_frame(
+                    plant,
+                    start_ts=_s,
+                    end_excl_ts=(_e + pd.Timedelta(days=1)) if _e is not None else None,
+                )
                 if not d.empty:
-                    d['Date'] = pd.to_datetime(d['Date'], errors='coerce')
-                    if _s is not None:
-                        d = d[d['Date'] >= _s]
-                    if _e is not None:
-                        d = d[d['Date'] < _e + pd.Timedelta(days=1)]
-                    if d.empty:
-                        rows.append(dict(row, **{'Veri': False}))
-                        continue
                     from services.kpi_engine import compute_plant_kpis, strip_boundary_tail_days
                     k = compute_plant_kpis(plant, d, use_density=use_density)
                     d_clean, _ = strip_boundary_tail_days(d)
@@ -175,24 +312,14 @@ def _load_fleet_rows(start_iso=None, end_iso=None, use_density=True):
     return rows
 
 
-fleet_rows = None
-_f_gs = st.session_state.get('global_start_date')
-_f_ge = st.session_state.get('global_end_date')
-if not _f_gs or not _f_ge:
-    _gdp = st.session_state.get('global_date_picker')
-    if isinstance(_gdp, (tuple, list)) and len(_gdp) >= 1:
-        _f_gs = _f_gs or _gdp[0]
-        _f_ge = _f_ge or (_gdp[1] if len(_gdp) > 1 else _gdp[0])
-_fleet_range_txt = ""
-if _f_gs and _f_ge:
-    try:
-        _fleet_range_txt = f" · Seçili aralık: {pd.to_datetime(_f_gs):%d.%m.%Y} – {pd.to_datetime(_f_ge):%d.%m.%Y}"
-    except Exception as e:
-        logger.debug("sessiz gecildi [Exception/gec] <modul>: %s", e)
+# Filo Özeti sabit 12-ay pencere kullanır (tarih filtresi UI'ı bu sayfada gizlidir).
+_win_start_iso, _win_end_iso, _win_months, _win_label = fleet_month_window()
+_win_month_keys = tuple((y, m) for (y, m, _lbl, _s, _e) in _win_months)
+_fleet_range_txt = f" · Son 12 ay: {_win_label}"
 _use_dens_fleet = bool(st.session_state.get('use_air_density_correction', True))
 fleet_rows = _load_fleet_rows(
-    start_iso=str(_f_gs) if _f_gs else None,
-    end_iso=str(_f_ge) if _f_ge else None,
+    start_iso=_win_start_iso,
+    end_iso=_win_end_iso,
     use_density=_use_dens_fleet,
 )
 with_data = [r for r in fleet_rows if r.get('Veri')]
@@ -200,7 +327,7 @@ with_data = [r for r in fleet_rows if r.get('Veri')]
 # ---------- 1) FİLO KPI KARTLARI ----------
 render_section_header("⚡ Filo Performans Özeti")
 if _fleet_range_txt:
-    st.caption(f"📅 Tarih filtresine bağlı — tüm kartlar ve tablo seçili aralığa göre hesaplanır{_fleet_range_txt}.")
+    st.caption(f"📅 Bu sayfada tarih filtresi yoktur — tüm kartlar ve tablolar sabit pencereye göre hesaplanır{_fleet_range_txt}.")
 if not with_data:
     st.info("Henüz hiçbir sahaya SCADA verisi yüklenmemiş. Veri Yükleme sayfasından başlayın.")
 else:
@@ -255,3 +382,40 @@ st.dataframe(
         'Availability (%)': st.column_config.NumberColumn(format="%.2f%%"),
     },
 )
+
+# ---------- 3) AYLIK METRİK MATRİSİ (12 AY) ----------
+st.markdown("<br>", unsafe_allow_html=True)
+render_section_header("📅 Aylık Üretim / Kapasite Faktörü / Availability Matrisi (Son 12 Ay)")
+st.caption(
+    f"Satırlar santraller, sütunlar aylar{_fleet_range_txt}. Verisi olmayan aylar açık kırmızı ile gösterilir."
+)
+_met_choice = st.radio(
+    "Metrik:",
+    ["⚡ Üretim (MWh)", "📊 Kapasite Faktörü (%)", "🎯 Availability (%)"],
+    horizontal=True,
+    key="filo_monthly_metric",
+)
+_met_key = {"⚡": "prod", "📊": "cf", "🎯": "av"}[_met_choice[0]]
+_met_fmt = {"prod": "%.1f", "cf": "%.1f", "av": "%.2f"}[_met_key]
+_matrix = _load_fleet_monthly_matrix(_win_month_keys, use_density=_use_dens_fleet)
+_month_labels = [_lbl for (_y, _m, _lbl, _s, _e) in _win_months]
+_row_by_plant = {r["Santral"]: r for r in fleet_rows}
+_mat_rows = []
+for _plant in [r["Santral"] for r in fleet_rows]:
+    _cells = (_matrix or {}).get(_plant) or [None] * len(_win_months)
+    _vals = [(c or {}).get(_met_key) if isinstance(c, dict) else None for c in _cells]
+    _wrow = _row_by_plant.get(_plant, {})
+    if _met_key == "prod":
+        _summary = _wrow.get("Üretim_MWh")
+    elif _met_key == "cf":
+        _summary = _wrow.get("CF")
+    else:
+        _summary = _wrow.get("Availability")
+    _summary = float(_summary) if _summary is not None and not (isinstance(_summary, float) and np.isnan(_summary)) else np.nan
+    _mat_rows.append({"Santral": _plant, **{lbl: v for lbl, v in zip(_month_labels, _vals)}, "12 Ay": _summary})
+_df_mat = pd.DataFrame(_mat_rows)
+_styler = _df_mat.style.map(paint_missing_red).format(_met_fmt, na_rep="—", subset=[c for c in _df_mat.columns if c != "Santral"])
+try:
+    st.dataframe(_styler, width="stretch", hide_index=True)
+except Exception:
+    st.dataframe(_df_mat.fillna("—"), width="stretch", hide_index=True)

@@ -186,6 +186,7 @@ def render_sidebar_turbine() -> str:
             '🛡️ Değişiklik & Denetim Logları',
             '⏱️ Gerçek Zamanlı İzleme',
             '🎯 Aksiyon Takibi',
+            '📊 Filo Özeti',
         }
         _EVENT_ONLY_PAGES = {'Arıza ve Duruş Analizi', 'Otomatik Raporlama'}
         _cur_page = st.session_state.get('sidebar_menu_radio', '')

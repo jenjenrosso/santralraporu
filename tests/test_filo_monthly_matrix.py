@@ -1,0 +1,78 @@
+"""Filo Ozeti aylik matris testleri.
+
+Kapsam: month_window_from_max (12 ay sinirlari + etiketler), paint_missing_red,
+Filo Ozeti kablolamasi (filtre kapali, sabit pencere, matris bolumu).
+Hesap degistirmez; yalnizca sunum + pencere mantigi.
+"""
+import numpy as np
+import pandas as pd
+
+
+def _load_mod():
+    import importlib.util as _ilu
+    import os as _os
+    _p = _os.path.join("views", "9_Filo_Ozeti.py")
+    _spec = _ilu.spec_from_loader("filo_mod_probe", loader=None)
+    _mod = _ilu.module_from_spec(_spec)
+    _src = open(_p, encoding="utf-8").read()
+    # Sayfa govdesi Streamlit gerektirir; yalnizca yardimci bloklari calistir.
+    _cut = _src.find('@st.cache_data(show_spinner=False, ttl=600, max_entries=6)\ndef _load_fleet_rows')
+    assert _cut > 0
+    _helpers = _src[:_cut]
+    import streamlit as _st
+
+    class _FakeCache:
+        def __call__(self, *a, **k):
+            def _wrap(fn):
+                return fn
+            return _wrap
+
+    _st.cache_data = _FakeCache()
+    exec(compile(_helpers, _p, "exec"), _mod.__dict__)
+    return _mod
+
+
+def test_p_filo_month_window_november():
+    m = _load_mod()
+    months = m.month_window_from_max(pd.Timestamp("2026-11-15"))
+    assert len(months) == 12
+    assert (months[0][0], months[0][1]) == (2025, 12)
+    assert (months[-1][0], months[-1][1]) == (2026, 11)
+    assert months[0][2] == "Ara 25"
+    assert months[-1][2] == "Kas 26"
+    # Ay sinirlari: ilk ay basi Dahil, sonraki ay basi Haric.
+    assert months[0][3] == pd.Timestamp("2025-12-01")
+    assert months[0][4] == pd.Timestamp("2026-01-01")
+    assert months[-1][4] == pd.Timestamp("2026-12-01")
+
+
+def test_p_filo_month_window_january_boundary():
+    m = _load_mod()
+    months = m.month_window_from_max(pd.Timestamp("2026-01-20"))
+    assert len(months) == 12
+    assert (months[0][0], months[0][1]) == (2025, 2)
+    assert (months[-1][0], months[-1][1]) == (2026, 1)
+    assert months[0][2] == "Şub 25"
+
+
+def test_p_filo_paint_missing_red():
+    m = _load_mod()
+    assert m.paint_missing_red(np.nan) == "background-color: #fecaca"
+    assert m.paint_missing_red(None) == "background-color: #fecaca"
+    assert m.paint_missing_red(float("nan")) == "background-color: #fecaca"
+    assert m.paint_missing_red(0.0) == ""
+    assert m.paint_missing_red(31.5) == ""
+    assert m.paint_missing_red("—") == ""
+
+
+def test_p_filo_wiring_in_source():
+    src = open("views/9_Filo_Ozeti.py", encoding="utf-8").read()
+    # Filtre kalkmis, sabit pencere + matris var; oturum araligina bagimlilik yok.
+    assert "'global_date_picker'" not in src
+    assert "fleet_month_window()" in src
+    assert "_load_fleet_monthly_matrix(" in src
+    assert "12 Ay" in src
+    assert "filo_monthly_metric" in src
+    assert "show_date_badge=False" in src
+    nav = open("navigation/sidebar.py", encoding="utf-8").read()
+    assert "'📊 Filo Özeti'" in nav.split("_NO_DATE_FILTER_PAGES")[1].split("}")[0]
