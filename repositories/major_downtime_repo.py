@@ -66,7 +66,8 @@ def init_major_downtime_db(db_path: Optional[Path] = None) -> None:
                     status TEXT NOT NULL DEFAULT 'Aktif',
                     created_by TEXT DEFAULT '',
                     created_at TEXT NOT NULL,
-                    updated_at TEXT NOT NULL
+                    updated_at TEXT NOT NULL,
+                    updated_by TEXT DEFAULT ''
                 );
                 """
             )
@@ -83,6 +84,10 @@ def init_major_downtime_db(db_path: Optional[Path] = None) -> None:
             if "action_type" not in existing_cols:
                 conn.execute(
                     "ALTER TABLE major_downtimes ADD COLUMN action_type TEXT NOT NULL DEFAULT 'Komponent Değişimi'"
+                )
+            if "updated_by" not in existing_cols:
+                conn.execute(
+                    "ALTER TABLE major_downtimes ADD COLUMN updated_by TEXT DEFAULT ''"
                 )
             conn.execute(
                 "CREATE INDEX IF NOT EXISTS idx_major_plant_turb ON major_downtimes(plant_id, turbine, status);"
@@ -123,7 +128,19 @@ def get_major_downtime(record_id: int, db_path: Optional[Path] = None) -> Option
     return dict(row) if row is not None else None
 
 
-def upsert_major_downtime(payload: Dict[str, Any], db_path: Optional[Path] = None) -> int:
+def upsert_major_downtime(
+    payload: Dict[str, Any],
+    db_path: Optional[Path] = None,
+    preserve_audit: bool = False,
+) -> int:
+    """Majör duruş kaydı ekler/günceller (geriye dönük uyumlu).
+
+    INSERT: `created_by`, `created_at = now_iso`, `updated_at = now_iso`, `updated_by = ''`.
+    UPDATE (`preserve_audit=False`): `created_by`/`created_at` korunur;
+        `updated_at = now_iso`, `updated_by = payload["updated_by"]` yazılır.
+    UPDATE (`preserve_audit=True`): `updated_at`/`updated_by` alanlarına DOKUNULMAZ
+        (sistemin arka plan MWh yenilemesi insan düzenleme izini ezmesin).
+    """
     init_major_downtime_db(db_path)
     now_iso = datetime.datetime.now().isoformat(timespec="seconds")
     rec_id = payload.get("id")
@@ -162,49 +179,79 @@ def upsert_major_downtime(payload: Dict[str, Any], db_path: Optional[Path] = Non
     with _DB_LOCK:
         with get_connection(db_path) as conn:
             if rec_id:
-                conn.execute(
-                    """
-                    UPDATE major_downtimes
-                       SET plant_id = ?,
-                           turbine = ?,
-                           component = ?,
-                           category = ?,
-                           damage_reason = ?,
-                           start_ts = ?,
-                           end_ts = ?,
-                           is_ongoing = ?,
-                           event_type = ?,
-                           action_type = ?,
-                           power_limit_kw = ?,
-                           manual_lost_kwh = ?,
-                           computed_lost_kwh = ?,
-                           loss_source = ?,
-                           notes = ?,
-                           status = ?,
-                           updated_at = ?
-                     WHERE id = ?
-                    """,
-                    (
-                        str(payload["plant_id"]).strip(),
-                        str(payload["turbine"]).strip(),
-                        str(payload["component"]).strip(),
-                        str(payload.get("category") or "Majör Komponent Hasarı").strip(),
-                        str(payload.get("damage_reason") or "").strip(),
-                        str(payload["start_ts"]).strip(),
-                        str(end_ts).strip() if end_ts else None,
-                        is_ongoing,
-                        event_type,
-                        action_type,
-                        power_limit_kw,
-                        manual_lost,
-                        computed_lost,
-                        str(payload.get("loss_source") or "").strip(),
-                        str(payload.get("notes") or "").strip(),
-                        status,
-                        now_iso,
-                        int(rec_id),
-                    ),
+                _base_vals = (
+                    str(payload["plant_id"]).strip(),
+                    str(payload["turbine"]).strip(),
+                    str(payload["component"]).strip(),
+                    str(payload.get("category") or "Majör Komponent Hasarı").strip(),
+                    str(payload.get("damage_reason") or "").strip(),
+                    str(payload["start_ts"]).strip(),
+                    str(end_ts).strip() if end_ts else None,
+                    is_ongoing,
+                    event_type,
+                    action_type,
+                    power_limit_kw,
+                    manual_lost,
+                    computed_lost,
+                    str(payload.get("loss_source") or "").strip(),
+                    str(payload.get("notes") or "").strip(),
+                    status,
                 )
+                if preserve_audit:
+                    conn.execute(
+                        """
+                        UPDATE major_downtimes
+                           SET plant_id = ?,
+                               turbine = ?,
+                               component = ?,
+                               category = ?,
+                               damage_reason = ?,
+                               start_ts = ?,
+                               end_ts = ?,
+                               is_ongoing = ?,
+                               event_type = ?,
+                               action_type = ?,
+                               power_limit_kw = ?,
+                               manual_lost_kwh = ?,
+                               computed_lost_kwh = ?,
+                               loss_source = ?,
+                               notes = ?,
+                               status = ?
+                         WHERE id = ?
+                        """,
+                        (*_base_vals, int(rec_id)),
+                    )
+                else:
+                    conn.execute(
+                        """
+                        UPDATE major_downtimes
+                           SET plant_id = ?,
+                               turbine = ?,
+                               component = ?,
+                               category = ?,
+                               damage_reason = ?,
+                               start_ts = ?,
+                               end_ts = ?,
+                               is_ongoing = ?,
+                               event_type = ?,
+                               action_type = ?,
+                               power_limit_kw = ?,
+                               manual_lost_kwh = ?,
+                               computed_lost_kwh = ?,
+                               loss_source = ?,
+                               notes = ?,
+                               status = ?,
+                               updated_at = ?,
+                               updated_by = ?
+                         WHERE id = ?
+                        """,
+                        (
+                            *_base_vals,
+                            now_iso,
+                            str(payload.get("updated_by") or "").strip(),
+                            int(rec_id),
+                        ),
+                    )
                 conn.commit()
                 return int(rec_id)
             else:
@@ -214,8 +261,8 @@ def upsert_major_downtime(payload: Dict[str, Any], db_path: Optional[Path] = Non
                         plant_id, turbine, component, category, damage_reason,
                         start_ts, end_ts, is_ongoing, event_type, action_type, power_limit_kw,
                         manual_lost_kwh, computed_lost_kwh,
-                        loss_source, notes, status, created_by, created_at, updated_at
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        loss_source, notes, status, created_by, created_at, updated_at, updated_by
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     """,
                     (
                         str(payload["plant_id"]).strip(),
@@ -237,6 +284,7 @@ def upsert_major_downtime(payload: Dict[str, Any], db_path: Optional[Path] = Non
                         str(payload.get("created_by") or "").strip(),
                         now_iso,
                         now_iso,
+                        "",
                     ),
                 )
                 conn.commit()

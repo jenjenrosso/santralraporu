@@ -806,7 +806,8 @@ def refresh_major_downtimes_for_plant(plant_id: Optional[str] = None, force_all:
         if abs(new_kwh - prev_kwh) >= 0.5 or new_src != prev_src:
             rec["computed_lost_kwh"] = new_kwh
             rec["loss_source"] = new_src
-            upsert_major_downtime(rec)
+            # Sistem arka plan yenilemesi: insan duzenleme izini (updated_at/by) ezme.
+            upsert_major_downtime(rec, preserve_audit=True)
             updated += 1
             if ("SCADA" in new_src) and ("SCADA" not in prev_src):
                 upgraded_to_scada += 1

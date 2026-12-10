@@ -188,7 +188,7 @@ def test_coverage_tag_and_refresh_skip_rule(monkeypatch, tmp_path):
 
     saved = {}
 
-    def fake_upsert(rec):
+    def fake_upsert(rec, db_path=None, preserve_audit=False):
         saved[int(rec["id"])] = dict(rec)
         return int(rec["id"])
 
