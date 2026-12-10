@@ -133,6 +133,19 @@ def render() -> None:
     user_role = (st.session_state.get("user") or {}).get("role", "")
     curr_user = st.session_state.get("username") or (st.session_state.get("user") or {}).get("name", "")
 
+    # Kalıcı işlem sonucu penceresi (rerun sonrası da görünür).
+    from views.components.upload_overlay import (
+        render_pending_action_result_modal,
+        render_upload_overlay,
+        set_action_result_modal,
+    )
+
+    render_pending_action_result_modal(
+        "_major_modal_result",
+        dialog_title="Majör Duruş İşlem Sonucu",
+        close_key="btn_close_major_result_modal",
+    )
+
     df_all = list_major_downtimes(plant_id=None, include_archived=False)
     now_dt = datetime.datetime.now()
 
@@ -306,8 +319,25 @@ def render() -> None:
         with c_dt1:
             s_date = st.date_input("Başlangıç Tarihi*", value=def_start_dt.date(), format="DD.MM.YYYY", key="md_form_sdate")
             s_time = st.time_input("Başlangıç Saati*", value=def_start_dt.time(), key="md_form_stime")
+        _add_edate_key = "md_form_edate"
+        if _add_edate_key not in st.session_state:
+            st.session_state[_add_edate_key] = None
         with c_dt2:
-            e_date = st.date_input("Bitiş Tarihi (Boş = Devam Ediyor)", value=None, format="DD.MM.YYYY", key="md_form_edate")
+            from views.components.major_downtime_edit_tab import _clear_date_key as _clear_add_date
+
+            _add_ecol, _add_ccol = st.columns([4, 1], vertical_alignment="bottom")
+            with _add_ecol:
+                e_date = st.date_input("Bitiş Tarihi (Boş = Devam Ediyor)", value=None, format="DD.MM.YYYY", key=_add_edate_key)
+            with _add_ccol:
+                st.button(
+                    "✖️ Temizle",
+                    key="md_form_cleardate",
+                    disabled=(st.session_state.get(_add_edate_key) is None),
+                    on_click=_clear_add_date,
+                    args=(_add_edate_key,),
+                    width="stretch",
+                    help="Bitiş tarihini temizler; kayıt 'Devam Ediyor' durumuna geçer.",
+                )
             e_time = st.time_input("Bitiş Saati", value=datetime.time(0, 0), disabled=e_date is None, key="md_form_etime")
             if e_date is None:
                 st.caption("Bitiş tarihi boş bırakıldığında kayıt tabloda **🔴 Devam Ediyor (Güncel)** olarak görünür.")
@@ -387,47 +417,79 @@ def render() -> None:
                         st.error("Manuel Kayıp MWh geçerli bir sayı olmalıdır.")
                         return
 
-                calc_res = compute_major_downtime_loss(
-                    sel_plant, sel_turbine, start_ts, end_ts, power_limit_kw=power_limit_kw if is_derate_mode else None,
-                    allow_remote_fetch=True,
-                )
-                saved_id = upsert_major_downtime(
-                    {
-                        "id": None,
-                        "plant_id": sel_plant,
-                        "turbine": sel_turbine,
-                        "component": final_comp,
-                        "category": sel_cat,
-                        "event_type": sel_event_type,
-                        "action_type": sel_action_type,
-                        "power_limit_kw": power_limit_kw if is_derate_mode else None,
-                        "damage_reason": damage_reason.strip(),
-                        "start_ts": start_ts.strftime("%Y-%m-%d %H:%M:%S"),
-                        "end_ts": db_end_str,
-                        "is_ongoing": is_ongoing,
-                        "manual_lost_kwh": manual_kwh,
-                        "computed_lost_kwh": calc_res["lost_kwh"],
-                        "loss_source": "Manuel Giriş" if manual_kwh is not None else calc_res["source"],
-                        "notes": notes.strip(),
-                        "status": "Aktif" if is_ongoing else "Tamamlandı",
-                        "created_by": str(curr_user),
-                    }
-                )
-                st.session_state.pop("df_event", None)
+                calc_hours = max(0.0, (end_ts - start_ts).total_seconds() / 3600.0)
+                overlay_slot = st.empty()
                 try:
-                    from audit_logger import log_activity
-                    log_activity(
-                        modul="Santral İşletme & Operasyon",
-                        menu="Majör Komponent Duruş Listesi",
-                        sekme="Duruş Kaydı",
-                        islem_tipi="➕ Veri Ekleme",
-                        detay=f"Majör duruş #{saved_id}: {sel_turbine} / {final_comp} — {damage_reason.strip()}",
-                        saha=sel_plant,
-                        etkilenen_alan=f"Majör Duruş ({sel_turbine})",
+                    render_upload_overlay(
+                        overlay_slot,
+                        "⏳ Üretim Kaybı Hesaplanıyor...",
+                        f"{sel_plant} / {sel_turbine} — SCADA → Komşu → Open-Meteo → Arşiv 4 kademeli motor çalışıyor...",
                     )
-                except Exception:
-                    pass
-                st.success(f"✅ Majör duruş #{saved_id} kaydedildi ve tüm raporlama ekranlarına bağlandı!")
+                    calc_res = compute_major_downtime_loss(
+                        sel_plant, sel_turbine, start_ts, end_ts, power_limit_kw=power_limit_kw if is_derate_mode else None,
+                        allow_remote_fetch=True,
+                    )
+                    saved_id = upsert_major_downtime(
+                        {
+                            "id": None,
+                            "plant_id": sel_plant,
+                            "turbine": sel_turbine,
+                            "component": final_comp,
+                            "category": sel_cat,
+                            "event_type": sel_event_type,
+                            "action_type": sel_action_type,
+                            "power_limit_kw": power_limit_kw if is_derate_mode else None,
+                            "damage_reason": damage_reason.strip(),
+                            "start_ts": start_ts.strftime("%Y-%m-%d %H:%M:%S"),
+                            "end_ts": db_end_str,
+                            "is_ongoing": is_ongoing,
+                            "manual_lost_kwh": manual_kwh,
+                            "computed_lost_kwh": calc_res["lost_kwh"],
+                            "loss_source": "Manuel Giriş" if manual_kwh is not None else calc_res["source"],
+                            "notes": notes.strip(),
+                            "status": "Aktif" if is_ongoing else "Tamamlandı",
+                            "created_by": str(curr_user),
+                        }
+                    )
+                    st.session_state.pop("df_event", None)
+                    st.session_state.pop(_add_edate_key, None)
+                    try:
+                        from audit_logger import log_activity
+                        log_activity(
+                            modul="Santral İşletme & Operasyon",
+                            menu="Majör Komponent Duruş Listesi",
+                            sekme="Duruş Kaydı",
+                            islem_tipi="➕ Veri Ekleme",
+                            detay=f"Majör duruş #{saved_id}: {sel_turbine} / {final_comp} — {damage_reason.strip()}",
+                            saha=sel_plant,
+                            etkilenen_alan=f"Majör Duruş ({sel_turbine})",
+                        )
+                    except Exception:
+                        pass
+                    _cov_txt = calc_res.get("coverage_pct")
+                    _cov_txt = f", Kapsama %{_cov_txt:.0f}" if _cov_txt is not None else ""
+                    set_action_result_modal(
+                        "_major_modal_result",
+                        "success",
+                        f"Kayıt #{saved_id} Başarıyla Kaydedildi",
+                        detail=(
+                            f"**Santral / Türbin:** {sel_plant} / {sel_turbine}\n\n"
+                            f"**Durum / Tarih:** {'🔴 Devam Ediyor' if is_ongoing else 'Tamamlandı'} "
+                            f"({start_ts:%d.%m.%Y %H:%M} → {'Güncel' if is_ongoing else end_ts.strftime('%d.%m.%Y %H:%M')})\n\n"
+                            f"**Süre:** {calc_hours:,.1f} saat\n\n"
+                            f"**Hesaplanan Kayıp:** {calc_res['lost_kwh']/1000.0:,.1f} MWh "
+                            f"(`{calc_res['source']}`{_cov_txt})"
+                        ),
+                    )
+                except Exception as ex:
+                    set_action_result_modal(
+                        "_major_modal_result",
+                        "error",
+                        "Majör Duruş Kaydı Oluşturulamadı",
+                        detail=f"Hata detayı: `{ex}`",
+                    )
+                finally:
+                    overlay_slot.empty()
                 st.rerun()
 
 

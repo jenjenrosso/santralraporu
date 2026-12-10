@@ -125,3 +125,72 @@ def render_pending_upload_result_modal() -> None:
     res = st.session_state.get("_upload_modal_result")
     if isinstance(res, dict) and res.get("title"):
         _show_upload_result_dialog(res)
+
+
+_ACTION_RESULT_DIALOGS: dict = {}
+
+
+def _get_action_result_dialog(dialog_title: str, close_key: str):
+    """Başlıklı kalıcı sonuç diyaloğu (başlık/kapatma anahtarına göre önbellekli).
+
+    Streamlit 1.56 `dismissible=False` desteklemezse güvenli geri dönüşle
+    eski imzaya düşer; pencere dışarı tıklama/ESC ile kapanmaz.
+    """
+    cache_key = (str(dialog_title), str(close_key))
+    cached = _ACTION_RESULT_DIALOGS.get(cache_key)
+    if cached is not None:
+        return cached
+    try:
+        _deco = st.dialog(dialog_title, width="small", dismissible=False)
+    except TypeError:
+        _deco = st.dialog(dialog_title, width="small")
+
+    @_deco
+    def _show_action_result_dialog(res: dict, _session_key: str, _close_key: str) -> None:
+        state = res.get("state", "success")
+        title = res.get("title", "")
+        detail = res.get("detail", "")
+        if state == "success":
+            st.success(f"### ✅ {title}")
+        else:
+            st.error(f"### ❌ {title}")
+        if detail:
+            st.markdown(detail)
+        st.markdown("<div style='margin-top:8px;'></div>", unsafe_allow_html=True)
+        if st.button("Tamam", type="primary", use_container_width=True, key=_close_key):
+            st.session_state.pop(_session_key, None)
+            st.rerun()
+
+    _ACTION_RESULT_DIALOGS[cache_key] = _show_action_result_dialog
+    return _show_action_result_dialog
+
+
+def set_action_result_modal(
+    session_key: str,
+    state: str,
+    title: str,
+    detail: str = "",
+    _session=None,
+) -> None:
+    """Genel amaçlı kalıcı sonuç penceresi için sonucu kaydeder.
+
+    `state`: "success" ya da "error". `_session` yalnızca testlerde düz
+    sözlük geçmek içindir; üretimde `st.session_state` kullanılır.
+    """
+    store = _session if _session is not None else st.session_state
+    store[str(session_key)] = {
+        "state": state,
+        "title": str(title or ""),
+        "detail": str(detail or ""),
+    }
+
+
+def render_pending_action_result_modal(
+    session_key: str,
+    dialog_title: str = "İşlem Sonucu",
+    close_key: str = "btn_close_action_result_modal",
+) -> None:
+    """Kullanıcı 'Tamam' butonuna basmadıkça sonuç penceresini ekranda tutar."""
+    res = st.session_state.get(session_key)
+    if isinstance(res, dict) and res.get("title"):
+        _get_action_result_dialog(dialog_title, close_key)(res, str(session_key), str(close_key))

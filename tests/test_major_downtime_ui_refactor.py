@@ -6,7 +6,8 @@ duzenlemede akilli yeniden-hesaplama karari. data/'ya yazilmaz (tmp_path).
 import pandas as pd
 
 import repositories.major_downtime_repo as repo
-from views.components.major_downtime_edit_tab import needs_loss_recalc, resolve_end_from_inputs
+from views.components.major_downtime_edit_tab import needs_loss_recalc, resolve_end_from_inputs, _clear_date_key
+from views.components.upload_overlay import render_upload_overlay, set_action_result_modal
 from views.components.major_downtime_export import (
     build_major_downtime_excel_bytes,
     format_created_at_display,
@@ -188,6 +189,64 @@ def test_resolve_end_from_inputs_missing_time_defaults_midnight():
     assert is_ong is False
     assert eff == pd.Timestamp("2026-11-09 00:00:00")
     assert db_v == "2026-11-09 00:00:00"
+
+
+def test_clear_date_key_empties_and_stays_ongoing():
+    import datetime as _dt
+
+    session = {"md_edit_edate_1": _dt.date(2026, 11, 9)}
+    _clear_date_key("md_edit_edate_1", _session=session)
+    assert session["md_edit_edate_1"] is None
+    is_ong, eff, db_v = resolve_end_from_inputs(
+        session["md_edit_edate_1"], _dt.time(15, 30), pd.Timestamp("2026-11-10 12:00:00")
+    )
+    assert is_ong is True
+    assert db_v is None
+    assert eff == pd.Timestamp("2026-11-10 12:00:00")
+
+
+def test_clear_date_pattern_wired_in_both_tabs():
+    for p in (
+        "views/components/major_downtime_edit_tab.py",
+        "views_isletme/10_Major_Durus_Listesi.py",
+    ):
+        src = open(p, encoding="utf-8").read()
+        assert "✖️ Temizle" in src, p
+        assert "on_click=_clear_date_key" in src or "on_click=_clear_add_date" in src, p
+        assert 'value=None, format="DD.MM.YYYY"' in src, p
+        assert "Duruş Halen Devam Ediyor" not in src, p
+
+
+class _FakePlaceholder:
+    def __init__(self):
+        self.calls = []
+
+    def markdown(self, html, unsafe_allow_html=False):
+        self.calls.append((html, unsafe_allow_html))
+
+
+def test_action_result_modal_payloads():
+    store = {}
+    set_action_result_modal("_k", "success", "T1", detail="D1", _session=store)
+    assert store["_k"] == {"state": "success", "title": "T1", "detail": "D1"}
+    set_action_result_modal("_k", "error", "T2", detail="Hata: `x`", _session=store)
+    assert store["_k"]["state"] == "error"
+    assert store["_k"]["title"] == "T2"
+    assert "Hata" in store["_k"]["detail"]
+
+
+def test_render_upload_overlay_escapes_and_nonempty():
+    ph = _FakePlaceholder()
+    render_upload_overlay(ph, 'Başlık <b>x</b>', 'detay "q" & <i>y</i>')
+    assert len(ph.calls) == 1
+    html, flag = ph.calls[0]
+    assert flag is True
+    assert len(html) > 500
+    assert "<b>x</b>" not in html and "&lt;b&gt;x&lt;/b&gt;" in html
+    assert "_agy_spin" in html
+    ph2 = _FakePlaceholder()
+    render_upload_overlay(ph2, "Sade Başlık")
+    assert "Sade Başlık" in ph2.calls[0][0]
 
 
 def _old():
