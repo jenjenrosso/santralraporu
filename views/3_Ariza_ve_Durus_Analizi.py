@@ -138,8 +138,8 @@ def render_category_distribution(df_event, dur_col, loss_col, has_loss):
 
     if has_loss and loss_col in cat_dur.columns:
         cat_dur['Lost (MWh)'] = cat_dur[loss_col] / 1000.0
-        _cat_hover = "<b>%{label}</b><br>Duruş Süresi: %{value:.1f} saat (%{percent})<br>Kayıp Üretim: %{customdata[0]:,.1f} MWh<extra></extra>"
-        _cat_custom = ['Lost (MWh)']
+        _tot_dur = float(cat_dur['Duration (Hours)'].sum()) or 0.0
+        _cat_usd_map = {}
         try:
             from utils.role_manager import can_view_financial_ptf as _cv_cat
 
@@ -153,15 +153,21 @@ def render_category_distribution(df_event, dur_col, loss_col, has_loss):
                     _ev_cat["_ptf_mwh_tmp"] = pd.to_numeric(_ev_cat[loss_col], errors="coerce").fillna(0.0) / 1000.0
                     _ev_cat = _ev_cat.assign(PieCategory=_cat_series.values)
                     _ev_usd = _ce_cat(_ev_cat, _dfp_cat, "_ptf_mwh_tmp", start_col="Time from", end_col="Time to")
-                    _ev_usd["PTF_Loss_USD"] = pd.to_numeric(_ev_usd["PTF_Loss_USD"], errors="coerce").fillna(0.0)
-                    _cat_usd = _ev_usd.groupby("PieCategory")["PTF_Loss_USD"].sum()
-                    cat_dur["PTF_USD"] = cat_dur["Category"].map(_cat_usd).fillna(0.0)
-                    _cat_custom = ['Lost (MWh)', 'PTF_USD']
-                    _cat_hover = "<b>%{label}</b><br>Duruş Süresi: %{value:.1f} saat (%{percent})<br>Kayıp Üretim: %{customdata[0]:,.1f} MWh<br>PTF Kaybı: <b>$%{customdata[1]:,.0f}</b><extra></extra>"
+                    _cat_usd_map = pd.to_numeric(_ev_usd.groupby("PieCategory")["PTF_Loss_USD"].sum(), errors="coerce").fillna(0.0).to_dict()
         except Exception:
-            pass
-        fig1 = px.pie(cat_dur, values='Duration (Hours)', names='Category', custom_data=_cat_custom, title="Duruş Nedenleri Dağılımı")
-        fig1.update_traces(hovertemplate=_cat_hover)
+            _cat_usd_map = {}
+        from calculators.financial_loss import format_usd as _fu_cat
+
+        _cat_hovertexts = []
+        for _, _r in cat_dur.iterrows():
+            _pct = (float(_r['Duration (Hours)']) / _tot_dur * 100.0) if _tot_dur > 0 else 0.0
+            _t = (f"<b>{_r['Category']}</b><br>Duruş Süresi: {float(_r['Duration (Hours)']):.1f} saat (%{_pct:.1f})"
+                  f"<br>Kayıp Üretim: {float(_r['Lost (MWh)']):,.1f} MWh")
+            if _r['Category'] in _cat_usd_map:
+                _t += f"<br>PTF Kaybı: <b>{_fu_cat(float(_cat_usd_map.get(_r['Category'], 0.0)))}</b>"
+            _cat_hovertexts.append(_t)
+        fig1 = px.pie(cat_dur, values='Duration (Hours)', names='Category', title="Duruş Nedenleri Dağılımı")
+        fig1.update_traces(hovertext=_cat_hovertexts, hovertemplate="%{hovertext}<extra></extra>")
     else:
         fig1 = px.pie(cat_dur, values='Duration (Hours)', names='Category', title="Duruş Nedenleri Dağılımı")
 
@@ -577,8 +583,8 @@ def render_top5_analysis(df_event, turb_col, dur_col, fault_col, has_loss):
                             others_df2 = pd.DataFrame([{turb_col: 'Diğer Türbinler', 'Saat': others_hrs, 'Lost (MWh)': others_loss}])
                             pie_data2 = pd.concat([top5_p2, others_df2], ignore_index=True)
 
-                    fig_p2 = px.pie(pie_data2, values='Saat', names=turb_col, hole=0.3, custom_data=['Lost (MWh)'])
-                    _p2_hover = "<b>Türbin: %{label}</b><br>Duruş Süresi: %{value:.1f} saat (%{percent})<br>Kayıp Üretim: %{customdata[0]:,.1f} MWh<extra></extra>"
+                    fig_p2 = px.pie(pie_data2, values='Saat', names=turb_col, hole=0.3)
+                    _p2_usd_map = {}
                     try:
                         from utils.role_manager import can_view_financial_ptf as _cv_p2
 
@@ -593,23 +599,33 @@ def render_top5_analysis(df_event, turb_col, dur_col, fault_col, has_loss):
                                 _ev_p2 = _ce_p2(_ev_p2, _dfp_p2, "_ptf_mwh_p2", start_col="Time from", end_col="Time to")
                                 _ev_p2["PTF_Loss_USD"] = pd.to_numeric(_ev_p2["PTF_Loss_USD"], errors="coerce").fillna(0.0)
                                 _tmap_p2 = _ev_p2.groupby(turb_col)["PTF_Loss_USD"].sum()
-                                pie_data2["PTF_USD"] = pie_data2[turb_col].map(_tmap_p2).fillna(0.0)
+                                _p2_usd_map = pd.to_numeric(pie_data2[turb_col].map(_tmap_p2), errors="coerce").fillna(0.0).to_dict()
                                 # "Diğer Türbinler" satırı için grup dışı kalanların toplamı
                                 try:
                                     _known_t = set(pie_data2[turb_col].tolist()) - {"Diğer Türbinler"}
                                     _other_usd = float(_ev_p2.loc[~_ev_p2[turb_col].isin(list(_known_t)), "PTF_Loss_USD"].sum())
                                     if "Diğer Türbinler" in pie_data2[turb_col].tolist():
-                                        pie_data2.loc[pie_data2[turb_col] == "Diğer Türbinler", "PTF_USD"] = pie_data2.loc[pie_data2[turb_col] == "Diğer Türbinler", "PTF_USD"].fillna(0.0) + _other_usd
+                                        _p2_usd_map["Diğer Türbinler"] = float(_p2_usd_map.get("Diğer Türbinler", 0.0)) + _other_usd
                                 except Exception:
                                     pass
-                                fig_p2 = px.pie(pie_data2, values='Saat', names=turb_col, hole=0.3, custom_data=['Lost (MWh)', 'PTF_USD'])
-                                _p2_hover = "<b>Türbin: %{label}</b><br>Duruş Süresi: %{value:.1f} saat (%{percent})<br>Kayıp Üretim: %{customdata[0]:,.1f} MWh<br>PTF Kaybı: <b>$%{customdata[1]:,.0f}</b><extra></extra>"
                     except Exception:
-                        pass
+                        _p2_usd_map = {}
+                    from calculators.financial_loss import format_usd as _fu_p2
+
+                    _tot_p2 = float(pie_data2['Saat'].sum()) or 0.0
+                    _p2_hovertexts = []
+                    for _, _r2 in pie_data2.iterrows():
+                        _pct2 = (float(_r2['Saat']) / _tot_p2 * 100.0) if _tot_p2 > 0 else 0.0
+                        _t2 = (f"<b>Türbin: {_r2[turb_col]}</b><br>Duruş Süresi: {float(_r2['Saat']):.1f} saat (%{_pct2:.1f})"
+                               f"<br>Kayıp Üretim: {float(_r2['Lost (MWh)']):,.1f} MWh")
+                        if _r2[turb_col] in _p2_usd_map:
+                            _t2 += f"<br>PTF Kaybı: <b>{_fu_p2(float(_p2_usd_map.get(_r2[turb_col], 0.0)))}</b>"
+                        _p2_hovertexts.append(_t2)
                     fig_p2.update_traces(
                         texttemplate="%{label}<br>%{value:.1f} sa<br>%{percent}",
                         textposition='auto',
-                        hovertemplate=_p2_hover
+                        hovertext=_p2_hovertexts,
+                        hovertemplate="%{hovertext}<extra></extra>"
                     )
                 else:
                     pie_data2 = df_p2.groupby(turb_col)[dur_col].sum().reset_index()

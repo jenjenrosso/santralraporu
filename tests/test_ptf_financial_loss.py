@@ -280,3 +280,18 @@ def test_ptf_overlay_and_persistent_modal_wired():
     ep = open("views_isletme/6_Epias_Gerceklesen_Uretim.py", encoding="utf-8").read()
     assert "render_upload_overlay" in ep
     assert '"_ptf_fetch_modal_result"' in ep or "'_ptf_fetch_modal_result'" in ep
+
+
+def test_pie_ptf_hover_uses_hovertext_not_pie_customdata():
+    # Plotly Pie, 2D custom_data'yı dilim başına sarar -> %{customdata[1]} undefined
+    # kalır ve ekranda rakamsız "$" görünür. Pastalarda 1D hovertext kullanılır.
+    # (Bar/waterfall trace'lerindeki endeksli customdata kullanımı etkilenmez.)
+    for path in [
+        "views/3_Ariza_ve_Durus_Analizi.py",
+        "views/yonetici_ozeti/overview_widgets.py",
+        "views/yonetici_ozeti/charts_and_tables.py",
+    ]:
+        src = open(path, encoding="utf-8").read()
+        assert "PTF Kaybı: <b>$%{customdata[1]:,.0f}</b>" not in src, f"{path}: pasta customdata[1] kalmış"
+        assert "PTF Karşılığı: <b>$%{customdata:,.0f}</b>" not in src, f"{path}: pasta customdata kalmış"
+        assert 'hovertemplate="%{hovertext}<extra></extra>"' in src, f"{path}: hovertext deseni yok"

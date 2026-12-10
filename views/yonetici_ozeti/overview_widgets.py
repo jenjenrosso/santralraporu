@@ -189,8 +189,7 @@ def render_executive_overview_widgets(metrics, df_daily_sub, df_scada, df_event,
                 values = [item[1] for item in loss_data]
                 colors = [item[2] for item in loss_data]
                 tot_l = sum(values)
-                _pie_hover = '<b>%{label}</b><br>Kayıp: %{value:,.1f} MWh<br>Payı: %{percent}<extra></extra>'
-                _pie_custom = None
+                _pie_usd = None
                 try:
                     from utils.role_manager import can_view_financial_ptf as _cv_pie
 
@@ -201,10 +200,17 @@ def render_executive_overview_widgets(metrics, df_daily_sub, df_scada, df_event,
                         if _dfp_pie is not None and not getattr(_dfp_pie, "empty", True):
                             _avg_pie = float(_dfp_pie["price_usd"].mean())
                             _pie_usd = [float(v) * _avg_pie for v in values]
-                            _pie_custom = _pie_usd
-                            _pie_hover = '<b>%{label}</b><br>Kayıp: %{value:,.1f} MWh<br>Payı: %{percent}<br>PTF Karşılığı: <b>$%{customdata:,.0f}</b><extra></extra>'
                 except Exception:
-                    pass
+                    _pie_usd = None
+                from calculators.financial_loss import format_usd as _fu_pie
+
+                _pie_hovertexts = []
+                for _lb, _vl, _ix in zip(labels, values, range(len(labels))):
+                    _sh = (float(_vl) / tot_l * 100.0) if tot_l > 0 else 0.0
+                    _t = f"<b>{_lb}</b><br>Kayıp: {float(_vl):,.1f} MWh<br>Payı: %{_sh:.1f}"
+                    if _pie_usd is not None:
+                        _t += f"<br>PTF Karşılığı: <b>{_fu_pie(float(_pie_usd[_ix]))}</b>"
+                    _pie_hovertexts.append(_t)
 
                 fig_pie = go.Figure(go.Pie(
                     labels=labels,
@@ -213,10 +219,10 @@ def render_executive_overview_widgets(metrics, df_daily_sub, df_scada, df_event,
                     marker=dict(colors=colors, line=dict(color='#ffffff', width=2)),
                     textinfo='value',
                     texttemplate='%{value:,.0f} MWh',
-                    hovertemplate=_pie_hover,
+                    hovertext=_pie_hovertexts,
+                    hovertemplate="%{hovertext}<extra></extra>",
                     textposition='inside',
-                    insidetextorientation='radial',
-                    **({"customdata": _pie_custom} if _pie_custom is not None else {})
+                    insidetextorientation='radial'
                 ))
                 fig_pie.update_layout(
                     title=dict(

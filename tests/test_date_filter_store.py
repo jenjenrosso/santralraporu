@@ -132,3 +132,47 @@ def test_sidebar_has_ytd_button_wiring():
     assert "Yıl Başı" in src
     assert "Temizle" in src
 
+
+def test_ytd_button_click_no_streamlit_exception(tmp_path):
+    """YTD buton akışı (pending-anahtar + rerun) AppTest'te patlamaz ve yılı günceller."""
+    import textwrap
+
+    from streamlit.testing.v1 import AppTest
+
+    (tmp_path / "ytd_repro.py").write_text(textwrap.dedent("""\
+        import datetime
+        import streamlit as st
+        from utils.date_filter_store import compute_ytd_range
+
+        _min_d = datetime.date(2025, 6, 1)
+        _max_d = datetime.date(2026, 11, 27)
+        _today = datetime.date(2026, 6, 15)
+        _db_years = list(range(_min_d.year, _max_d.year + 1))
+        _year_key = "date_year_sel_t"
+        _pending_ykey = f"_pending_{_year_key}"
+        _pend_y = st.session_state.pop(_pending_ykey, None)
+        try:
+            _pend_y = int(_pend_y)
+        except (TypeError, ValueError):
+            _pend_y = None
+        if _pend_y in _db_years:
+            st.session_state[_year_key] = _pend_y
+        if _year_key not in st.session_state or st.session_state.get(_year_key) not in _db_years:
+            st.session_state[_year_key] = _max_d.year
+        _sel_year = st.selectbox("Yıl:", _db_years, key=_year_key)
+        if st.button("Yıl Başı–Bugün", key="date_mon_ytd_t"):
+            _ytd_s, _ytd_e = compute_ytd_range(_today, _min_d, _max_d)
+            if _ytd_e.year in _db_years:
+                st.session_state[_pending_ykey] = _ytd_e.year
+            st.rerun()
+        """), encoding="utf-8")
+    at = AppTest.from_file(str(tmp_path / "ytd_repro.py"))
+    at.session_state["date_year_sel_t"] = 2025
+    at.run()
+    assert not at.exception
+    assert at.selectbox(key="date_year_sel_t").value == 2025
+    at.button(key="date_mon_ytd_t").click().run()
+    at.run()
+    assert not at.exception
+    assert at.selectbox(key="date_year_sel_t").value == 2026
+

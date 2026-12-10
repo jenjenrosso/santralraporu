@@ -590,15 +590,7 @@ def render_loss_breakdown(df_t_loss):
             pie_labels_u.append("Diğer Türbinler")
             pie_values_u.append(other_loss_mwh)
 
-        fig_pie = go.Figure(go.Pie(
-            labels=pie_labels_u,
-            values=pie_values_u,
-            hole=0.45,
-            textinfo='label+percent',
-            insidetextorientation='radial',
-            marker=dict(colors=['#dc2626', '#ea580c', '#d97706', '#ca8a04', '#65a30d', '#16a34a', '#0891b2', '#94a3b8']),
-            hovertemplate="<b>%{label}</b><br>Performans Kaybı: %{value:,.1f} MWh<br>Pay: %{percent}<extra></extra>"
-        ))
+        _pie_u_usd = None
         try:
             from utils.role_manager import can_view_financial_ptf as _cv_upp
 
@@ -608,10 +600,30 @@ def render_loss_breakdown(df_t_loss):
                 _dfp_upp = _lp_upp()
                 if _dfp_upp is not None and not getattr(_dfp_upp, "empty", True):
                     _avg_upp = float(_dfp_upp["price_usd"].mean())
-                    _usd_upp = [float(v) * _avg_upp for v in pie_values_u]
-                    fig_pie.update_traces(customdata=_usd_upp, hovertemplate="<b>%{label}</b><br>Performans Kaybı: %{value:,.1f} MWh<br>Pay: %{percent}<br>PTF Karşılığı: <b>$%{customdata:,.0f}</b><extra></extra>")
+                    _pie_u_usd = [float(v) * _avg_upp for v in pie_values_u]
         except Exception:
-            pass
+            _pie_u_usd = None
+        from calculators.financial_loss import format_usd as _fu_upp
+
+        _tot_u = float(sum(pie_values_u)) or 0.0
+        _pie_u_hovertexts = []
+        for _lb_u, _vl_u, _ix_u in zip(pie_labels_u, pie_values_u, range(len(pie_labels_u))):
+            _sh_u = (float(_vl_u) / _tot_u * 100.0) if _tot_u > 0 else 0.0
+            _t_u = f"<b>{_lb_u}</b><br>Performans Kaybı: {float(_vl_u):,.1f} MWh<br>Pay: %{_sh_u:.1f}"
+            if _pie_u_usd is not None:
+                _t_u += f"<br>PTF Karşılığı: <b>{_fu_upp(float(_pie_u_usd[_ix_u]))}</b>"
+            _pie_u_hovertexts.append(_t_u)
+
+        fig_pie = go.Figure(go.Pie(
+            labels=pie_labels_u,
+            values=pie_values_u,
+            hole=0.45,
+            textinfo='label+percent',
+            insidetextorientation='radial',
+            marker=dict(colors=['#dc2626', '#ea580c', '#d97706', '#ca8a04', '#65a30d', '#16a34a', '#0891b2', '#94a3b8']),
+            hovertext=_pie_u_hovertexts,
+            hovertemplate="%{hovertext}<extra></extra>"
+        ))
         fig_pie.update_layout(
             title="<b>Santral Performans Kaybının Türbinlere Oransal Dağılımı (Pay %)</b>",
             height=430,

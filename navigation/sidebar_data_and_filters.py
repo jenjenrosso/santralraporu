@@ -482,6 +482,16 @@ def render_date_and_engineering_filters(key_suffix: str):
     # Varsayılan her zaman en güncel yıl; kullanıcı seçimi widget anahtarında korunur.
     _def_year = _max_d.year
     _year_key = f"date_year_sel_{key_suffix}"
+    _pending_ykey = f"_pending_{_year_key}"
+    # Selectbox oluşturulmadan önce bekleyen yıl değişimini uygula
+    # (oluşturulmuş widget anahtarına yazmak StreamlitAPIException patlatır).
+    _pend_y = st.session_state.pop(_pending_ykey, None)
+    try:
+        _pend_y = int(_pend_y)
+    except (TypeError, ValueError):
+        _pend_y = None
+    if _pend_y in _db_years:
+        st.session_state[_year_key] = _pend_y
     if _year_key not in st.session_state or st.session_state.get(_year_key) not in _db_years:
         st.session_state[_year_key] = _def_year
         st.session_state[f"date_months_sel_{key_suffix}"] = []
@@ -520,7 +530,7 @@ def render_date_and_engineering_filters(key_suffix: str):
             from utils.date_filter_store import compute_ytd_range as _ytd_range
             _ytd_s, _ytd_e = _ytd_range(_today, _min_d, _max_d)
             if _ytd_e.year in _db_years:
-                st.session_state[_year_key] = _ytd_e.year
+                st.session_state[_pending_ykey] = _ytd_e.year
             _ytd_months = []
             _yy, _mm = _ytd_s.year, _ytd_s.month
             while (_yy, _mm) <= (_ytd_e.year, _ytd_e.month):
