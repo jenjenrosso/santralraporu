@@ -32,6 +32,13 @@ def _load_html_asset_with_seed(username: str = "İşletme Mühendisi", role: str
         html = f.read()
 
     state = export_state_for_html()
+    from utils.role_manager import has_all_plants_access as _haa_seed, is_plant_authorized as _ipa_seed
+    if not bool(_haa_seed()):
+        _trafos = state.get("dga_trafos_v1") or {}
+        _keep_names = {str(k) for k, v in _trafos.items() if _ipa_seed((v or {}).get("m_tesis"))}
+        state["dga_trafos_v1"] = {k: v for k, v in _trafos.items() if str(k) in _keep_names}
+        _hist = state.get("dga_history_v2") or {}
+        state["dga_history_v2"] = {k: v for k, v in _hist.items() if str(k) in _keep_names}
     seed_json = json.dumps(state, ensure_ascii=False)
 
     seed_tag = f"""
@@ -106,6 +113,15 @@ def render():
 
     df_tr = get_transformers_df()
     df_s = get_samples_df()
+    from utils.role_manager import filter_df_by_authorized_plants as _f_dga, is_plant_authorized as _ipa_dga
+    _tcol = "plant_id" if "plant_id" in getattr(df_tr, "columns", []) else "plant"
+    df_tr = _f_dga(df_tr, _tcol) if _tcol else df_tr
+    _auth_tids = set(df_tr["trafo_id"].dropna().astype(str).tolist()) if (df_tr is not None and not df_tr.empty and "trafo_id" in df_tr.columns) else set()
+    if df_s is not None and not df_s.empty and "trafo_id" in df_s.columns:
+        _keep = df_s["trafo_id"].astype(str).isin(_auth_tids)
+        if "plant" in df_s.columns:
+            _keep = _keep | df_s["plant"].apply(lambda v: bool(_ipa_dga(v)))
+        df_s = df_s[_keep]
 
     # Özet İstatistik Kartları
     col1, col2, col3, col4 = st.columns([1.2, 1.2, 1.5, 2])

@@ -129,14 +129,7 @@ def render() -> None:
     )
 
     all_plants = _get_all_plants()
-    try:
-        from utils.role_manager import filter_authorized_plants, has_all_plants_access
-    except Exception:
-        def filter_authorized_plants(plants, role=None, user_plant=None):
-            return list(plants or [])
-
-        def has_all_plants_access(role=None, user_plant=None):
-            return True
+    from utils.role_manager import filter_authorized_plants, has_all_plants_access
     all_plants = filter_authorized_plants(all_plants)
     can_see_all = has_all_plants_access()
     _sel_plant = st.session_state.get("selected_plant")
@@ -158,11 +151,8 @@ def render() -> None:
     )
 
     df_all = list_major_downtimes(plant_id=None, include_archived=False)
-    try:
-        from utils.role_manager import filter_df_by_authorized_plants
-        df_all = filter_df_by_authorized_plants(df_all, "plant_id")
-    except Exception:
-        pass
+    from utils.role_manager import filter_df_by_authorized_plants
+    df_all = filter_df_by_authorized_plants(df_all, "plant_id")
     if not all_plants:
         st.warning("Yetkili olduğunuz santral bulunamadı.")
         st.stop()

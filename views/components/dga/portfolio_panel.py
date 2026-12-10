@@ -21,6 +21,17 @@ def render_portfolio_panel():
 
     df_tr = get_transformers_df()
     df_samples = get_samples_df()
+    from utils.role_manager import has_all_plants_access as _haa_port, is_plant_authorized as _ipa_port, filter_df_by_authorized_plants as _fpf
+    _port_see_all = bool(_haa_port())
+    if not _port_see_all:
+        _pcol = "plant" if "plant" in getattr(df_tr, "columns", []) else ("plant_id" if "plant_id" in getattr(df_tr, "columns", []) else None)
+        df_tr = _fpf(df_tr, _pcol) if _pcol else df_tr.iloc[0:0]
+        _ptids = set(df_tr["trafo_id"].astype(str).tolist()) if (df_tr is not None and not df_tr.empty and "trafo_id" in df_tr.columns) else set()
+        if not df_samples.empty and "trafo_id" in df_samples.columns:
+            _keep = df_samples["trafo_id"].astype(str).isin(_ptids)
+            if "plant" in df_samples.columns:
+                _keep = _keep | df_samples["plant"].apply(lambda v: bool(_ipa_port(v)))
+            df_samples = df_samples[_keep]
 
     if df_tr.empty:
         st.info("Henüz kayıtlı trafo bulunmuyor.")
@@ -112,9 +123,13 @@ def render_portfolio_panel():
 
     # Filtreleme
     c_p, c_s = st.columns([1, 1])
-    plants = ["Tümü"] + sorted(list(set([r["plant"] for r in portfolio_rows if r["plant"]])))
+    plants = sorted(list(set([r["plant"] for r in portfolio_rows if r["plant"]])))
     with c_p:
-        sel_plant = st.selectbox("Tesis Filtresi", options=plants, key="port_plant_filter")
+        if _port_see_all:
+            sel_plant = st.selectbox("Tesis Filtresi", options=["Tümü"] + plants, key="port_plant_filter")
+        else:
+            _popts = plants if plants else ["—"]
+            sel_plant = st.selectbox("Tesis Filtresi", options=_popts, index=0, disabled=len(_popts) <= 1, key="port_plant_filter")
     with c_s:
         status_opts = ["Tümü", "Normal", "Dikkat", "Alarm"]
         sel_stat = st.selectbox("Durum Filtresi", options=status_opts, key="port_stat_filter")

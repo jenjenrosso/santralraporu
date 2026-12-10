@@ -211,12 +211,9 @@ def render_major_filters_and_charts(df_all: pd.DataFrame, now_dt: datetime.datet
     if df_all.empty:
         return df_all
 
-    try:
-        from utils.role_manager import filter_df_by_authorized_plants as _fdf_charts, has_all_plants_access as _haa_charts
-        df_all = _fdf_charts(df_all, "plant_id")
-        _charts_see_all = bool(_haa_charts())
-    except Exception:
-        _charts_see_all = True
+    from utils.role_manager import filter_df_by_authorized_plants, has_all_plants_access
+    _charts_see_all = bool(has_all_plants_access())
+    df_all = filter_df_by_authorized_plants(df_all, "plant_id")
 
     df_enr = enrich_major_downtimes_df(df_all, now_dt=now_dt)
     if df_enr.empty:

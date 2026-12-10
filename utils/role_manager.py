@@ -467,6 +467,7 @@ def _plant_core_token(val: str) -> str:
     """
     s = str(val or "").strip()
     s = re.sub(r"^\s*\d+\s*-\s*", "", s)
+    s = re.sub(r"\s*\([^)]*\)\s*$", "", s)
     s = re.sub(r"\s*\b(wpp|res|ges|hes|spp|hpp)\b\s*$", "", s, flags=re.IGNORECASE)
     s = s.lower()
     for _a, _b in (("ı", "i"), ("ş", "s"), ("ğ", "g"), ("ü", "u"), ("ö", "o"), ("ç", "c")):

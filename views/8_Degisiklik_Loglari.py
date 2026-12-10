@@ -56,6 +56,11 @@ else:
     df_logs = pd.DataFrame(raw_logs)
     df_logs['dt'] = pd.to_datetime(df_logs['timestamp'], errors='coerce')
 
+from utils.role_manager import has_all_plants_access as _h_dl, filter_df_by_authorized_plants as _f_dl
+_dl_see_all = bool(_h_dl())
+if not _dl_see_all:
+    df_logs = _f_dl(df_logs, "saha")
+
 # =============================================================================
 # 1. ÜST KPI METRİK KARTLARI
 # =============================================================================
@@ -165,7 +170,8 @@ with col_f5:
 
 with col_f6:
     all_sahas = sorted(df_logs['saha'].unique().tolist()) if not df_logs.empty else []
-    selected_saha = st.selectbox("📍 6. Saha / Santral Lokasyonu:", options=["Tüm Sahalar"] + all_sahas, index=0)
+    _saha_opts = (["Tüm Sahalar"] + all_sahas) if _dl_see_all else (all_sahas if all_sahas else ["—"])
+    selected_saha = st.selectbox("📍 6. Saha / Santral Lokasyonu:", options=_saha_opts, index=0, disabled=(not _dl_see_all and len(_saha_opts) <= 1))
 
 with col_f7:
     min_date = df_logs['dt'].min().date() if not df_logs.empty and pd.notna(df_logs['dt'].min()) else datetime.date.today() - datetime.timedelta(days=30)

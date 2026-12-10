@@ -25,8 +25,14 @@ from theme import render_metric_card, render_section_header
 
 
 def render_integrated_thermal_tab(df_daily: pd.DataFrame, min_d: str, max_d: str, default_start: str) -> None:
-    keys = sorted(df_daily["thermal_key"].astype(str).unique().tolist())
+    # df_daily çağrı noktasında zaten yetkili sahalara süzülmüş gelir.
+    keys = sorted(df_daily["thermal_key"].astype(str).unique().tolist()) if not df_daily.empty else []
     df_tr_m = asset_repo.list_transformers()
+    from utils.role_manager import filter_df_by_authorized_plants as _fdf_int2
+    df_tr_m = _fdf_int2(df_tr_m, "plant_id")
+    if not keys:
+        st.info("Seçili kapsamda termal trafo bulunamadı.")
+        return
 
     # Trafo -> (plant_id, name, rated_mva, plant_trafo_count) eşleşmesi
     plant_trafo_counts = (
@@ -42,6 +48,9 @@ def render_integrated_thermal_tab(df_daily: pd.DataFrame, min_d: str, max_d: str
     c1, c2, c3, c4 = st.columns([1.4, 1.2, 1.0, 1.0])
     with c1:
         sel_tk = st.selectbox("Trafo Seçin", keys, key="thm_int_tk")
+    if str(sel_tk) not in {str(k) for k in keys}:
+        st.error("⛔ Bu trafo için görüntüleme yetkiniz yok.")
+        st.stop()
     with c2:
         sel_pt = st.selectbox(
             "Ölçüm Noktası",

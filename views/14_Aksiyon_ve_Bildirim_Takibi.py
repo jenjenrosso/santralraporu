@@ -54,12 +54,8 @@ render_page_header_with_plant(
 )
 
 active_plant = st.session_state.get('selected_plant') or get_default_plant_id()
-try:
-    from utils.role_manager import has_all_plants_access as _haa_act, is_plant_authorized as _ipa_act
-    can_see_all = bool(_haa_act())
-except Exception:
-    can_see_all = True
-    _ipa_act = lambda _p: True
+from utils.role_manager import has_all_plants_access, is_plant_authorized as _ipa_act
+can_see_all = has_all_plants_access()
 if can_see_all:
     show_all_plants = st.checkbox("🌐 Tüm sahaların aksiyonlarını göster", value=False, key="act_show_all_plants")
 else:

@@ -131,6 +131,12 @@ def render():
     """, unsafe_allow_html=True)
 
     df_raw = load_epias_data()
+    from utils.role_manager import (
+        filter_df_by_authorized_plants as _f_epias,
+        has_all_plants_access as _haa_epias,
+    )
+    can_see_all = bool(_haa_epias())
+    df_raw = _f_epias(df_raw, "Plant_Key")
 
     # Tek tıkla EPİAŞ Artırımlı Güncelleme Barı
     sync_notice = st.session_state.pop("epias_sync_notice", None)
@@ -191,11 +197,15 @@ def render():
         # Santral Listesi
         all_plants = sorted(df_raw["Plant_Key"].unique().tolist())
         with col_f1:
-            plant_options = ["Tüm Borusan EnBW Portföyü"] + all_plants
+            plant_options = ["Tüm Borusan EnBW Portföyü"] + all_plants if can_see_all else all_plants
+            if not plant_options:
+                st.warning("Yetkili olduğunuz santral bulunamadı.")
+                return
             selected_plant_option = st.selectbox(
                 "🏢 Santral Seçimi:",
                 options=plant_options,
                 index=0,
+                disabled=(not can_see_all and len(plant_options) <= 1),
                 key="epias_filter_plant"
             )
 

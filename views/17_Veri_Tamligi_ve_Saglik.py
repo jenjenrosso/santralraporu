@@ -47,10 +47,17 @@ def render():
     plant_rows = report.get("plant_rows", [])
     alerts = report.get("alerts", [])
     global_sources = report.get("global_sources", [])
+    from utils.role_manager import has_all_plants_access as _h_dh, filter_df_by_authorized_plants as _f_dh, is_plant_authorized as _i_dh
+    _dh_see_all = bool(_h_dh())
+    if not _dh_see_all:
+        plant_rows = [r for r in plant_rows if _i_dh((r or {}).get("Santral"))]
 
     df_plants = pd.DataFrame(plant_rows)
     df_alerts = pd.DataFrame(alerts) if alerts else pd.DataFrame(columns=["Seviye", "Santral", "Kaynak", "Detay"])
     df_global = pd.DataFrame(global_sources)
+    if not _dh_see_all:
+        df_plants = _f_dh(df_plants, "Santral")
+        df_alerts = _f_dh(df_alerts, "Santral")
 
     ok_cnt = int((df_plants["Durum"] == "🟢 Tam").sum()) if not df_plants.empty else 0
     crit_cnt = int((df_alerts["Seviye"] == "🔴 Kritik").sum()) if not df_alerts.empty else 0
@@ -90,6 +97,7 @@ def render():
                     st.markdown(f"- **{r['Santral']}** ({r['Eksik Gün']} gün eksik): `{', '.join(r.get('_missing_dates', []))}`")
 
     # 3. Ortak / Sistem Geneli Kaynaklar
-    render_section_header("🌐 Ortak ve Dış Sistem Veri Kaynakları")
-    if not df_global.empty:
-        st.dataframe(df_global, width="stretch", hide_index=True)
+    if _dh_see_all:
+        render_section_header("🌐 Ortak ve Dış Sistem Veri Kaynakları")
+        if not df_global.empty:
+            st.dataframe(df_global, width="stretch", hide_index=True)

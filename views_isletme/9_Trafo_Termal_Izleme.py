@@ -42,35 +42,47 @@ def render():
 
     has_data = repo.has_thermal_data()
     df_daily = svc.load_daily_cached() if has_data else pd.DataFrame()
+    from utils.role_manager import has_all_plants_access as _t_haa, filter_df_by_authorized_plants as _t_fdf
+    can_see_all = bool(_t_haa())
+    allowed_tkeys = None
+    if not can_see_all:
+        _tdf_auth = _t_fdf(asset_repo.list_transformers(), "plant_id")
+        allowed_tkeys = set(_tdf_auth["thermal_plant_key"].dropna().astype(str).tolist()) if (not _tdf_auth.empty and "thermal_plant_key" in _tdf_auth.columns) else set()
+        if not df_daily.empty and "thermal_key" in df_daily.columns:
+            df_daily = df_daily[df_daily["thermal_key"].astype(str).isin(allowed_tkeys)]
 
     # ==================================================================
     # TAB 4: VERİ YÜKLEME / YENİLEME (İlk açılışta veri yoksa yönlendirir)
     # ==================================================================
     with tab_ingest:
-        render_section_header("📥 Termal Kamera CSV İçe Aktarım (Parquet Dönüştürücü)")
-        st.caption("129 MB ham CSV bir kez yüksek sıkıştırmalı `thermal_15min.parquet` + `thermal_daily.parquet` formatına dönüştürülür; sonraki tüm açılışlar <100 ms sürer.")
+        if not can_see_all:
+            st.warning("⛔ Termal CSV içe aktarma yalnızca tüm sahaları görme yetkisi olan kullanıcılara açıktır. Bu dosya tüm filonun ortak parquet'ini günceller.")
+            st.info("ℹ️ Kendi sahanıza ait termal görüntüleme sekmelerini kullanmaya devam edebilirsiniz.")
+        else:
+            render_section_header("📥 Termal Kamera CSV İçe Aktarım (Parquet Dönüştürücü)")
+            st.caption("129 MB ham CSV bir kez yüksek sıkıştırmalı `thermal_15min.parquet` + `thermal_daily.parquet` formatına dönüştürülür; sonraki tüm açılışlar <100 ms sürer.")
 
-        src_path = st.text_input("Sunucu / Yerel CSV Dosya Yolu", value=repo.DEFAULT_SOURCE_CSV, key="thm_csv_path")
-        c_in1, c_in2 = st.columns([1.2, 1.8])
-        with c_in1:
-            if st.button("🚀 Belirtilen Yoldan İçe Aktar", type="primary", width="stretch", key="thm_ingest_path_btn"):
-                if not os.path.exists(src_path):
-                    st.error(f"Dosya bulunamadı: `{src_path}`")
-                else:
-                    with st.spinner("Termal CSV okunuyor ve Parquet özetleri oluşturuluyor..."):
-                        stats = svc.ingest_thermal_csv(src_path)
-                    log_activity("İşletme & Operasyon", "Trafo Termal İzleme", "CSV Aktarım", "📥 Termal CSV Aktarımı", f"{stats['rows_15m']} satır, {stats['transformers']} trafo")
-                    st.success(f"✅ Aktarım tamamlandı: **{stats['rows_15m']:,}** 15 dk kayıt, **{stats['transformers']}** trafo, **%{stats['ok_pct']}** geçerli veri.")
-                    st.rerun()
-        with c_in2:
-            up_csv = st.file_uploader("Veya Yeni Termal Ölçüm CSV Yükle (.csv)", type=["csv"], key="thm_up_csv")
-            if up_csv is not None:
-                if st.button("💾 Yüklenen CSV'yi İşle", width="stretch", key="thm_ingest_up_btn"):
-                    with st.spinner("Yüklenen CSV işleniyor..."):
-                        stats = svc.ingest_thermal_csv(up_csv.getvalue())
-                    log_activity("İşletme & Operasyon", "Trafo Termal İzleme", "CSV Yükleme", "📥 Termal CSV Yükleme", f"{stats['rows_15m']} satır")
-                    st.success(f"✅ {stats['rows_15m']:,} satır işlendi.")
-                    st.rerun()
+            src_path = st.text_input("Sunucu / Yerel CSV Dosya Yolu", value=repo.DEFAULT_SOURCE_CSV, key="thm_csv_path")
+            c_in1, c_in2 = st.columns([1.2, 1.8])
+            with c_in1:
+                if st.button("🚀 Belirtilen Yoldan İçe Aktar", type="primary", width="stretch", key="thm_ingest_path_btn"):
+                    if not os.path.exists(src_path):
+                        st.error(f"Dosya bulunamadı: `{src_path}`")
+                    else:
+                        with st.spinner("Termal CSV okunuyor ve Parquet özetleri oluşturuluyor..."):
+                            stats = svc.ingest_thermal_csv(src_path)
+                        log_activity("İşletme & Operasyon", "Trafo Termal İzleme", "CSV Aktarım", "📥 Termal CSV Aktarımı", f"{stats['rows_15m']} satır, {stats['transformers']} trafo")
+                        st.success(f"✅ Aktarım tamamlandı: **{stats['rows_15m']:,}** 15 dk kayıt, **{stats['transformers']}** trafo, **%{stats['ok_pct']}** geçerli veri.")
+                        st.rerun()
+            with c_in2:
+                up_csv = st.file_uploader("Veya Yeni Termal Ölçüm CSV Yükle (.csv)", type=["csv"], key="thm_up_csv")
+                if up_csv is not None:
+                    if st.button("💾 Yüklenen CSV'yi İşle", width="stretch", key="thm_ingest_up_btn"):
+                        with st.spinner("Yüklenen CSV işleniyor..."):
+                            stats = svc.ingest_thermal_csv(up_csv.getvalue())
+                        log_activity("İşletme & Operasyon", "Trafo Termal İzleme", "CSV Yükleme", "📥 Termal CSV Yükleme", f"{stats['rows_15m']} satır")
+                        st.success(f"✅ {stats['rows_15m']:,} satır işlendi.")
+                        st.rerun()
 
     if not has_data or df_daily.empty:
         with tab_fleet:
@@ -111,6 +123,13 @@ def render():
         st.caption("💡 *01.08.2026 sonrası tüm sahalarda kamera kalibrasyon/devreye alma sonrası temiz dönemi temsil eder; isterseniz Nisan 2026'ya kadar geriye çekebilirsiniz.*")
 
         df_sum, piv_p95 = svc.get_fleet_matrix_cached(d_start.isoformat(), d_end.isoformat())
+        if not can_see_all and allowed_tkeys is not None:
+            _sum_key_col = "Termal Anahtar" if "Termal Anahtar" in df_sum.columns else ("thermal_key" if "thermal_key" in df_sum.columns else None)
+            if _sum_key_col and not df_sum.empty:
+                df_sum = df_sum[df_sum[_sum_key_col].astype(str).isin(allowed_tkeys)]
+            if not piv_p95.empty:
+                _keep_idx = [ix for ix in piv_p95.index if str(ix) in allowed_tkeys]
+                piv_p95 = piv_p95.loc[_keep_idx] if _keep_idx else piv_p95.iloc[0:0]
         if df_sum.empty:
             st.warning("Seçili tarih aralığında veri bulunamadı.")
         else:
@@ -166,13 +185,16 @@ def render():
         dc1, dc2, dc3 = st.columns([1.4, 1.0, 1.0])
         with dc1:
             sel_tk = st.selectbox("Trafo Seçin", keys, key="thm_det_tk")
+        if not can_see_all and allowed_tkeys is not None and str(sel_tk) not in {str(x) for x in allowed_tkeys}:
+            st.error("⛔ Bu trafo için görüntüleme yetkiniz yok.")
+            st.stop()
         with dc2:
             dt_s = st.date_input("Başlangıç", value=pd.to_datetime(default_start).date(), min_value=pd.to_datetime(min_d).date(), max_value=pd.to_datetime(max_d).date(), key="thm_det_s")
         with dc3:
             dt_e = st.date_input("Bitiş", value=pd.to_datetime(max_d).date(), min_value=pd.to_datetime(min_d).date(), max_value=pd.to_datetime(max_d).date(), key="thm_det_e")
 
         # Master DB'den trafo kimlik kartı
-        df_tr_m = asset_repo.list_transformers()
+        df_tr_m = _t_fdf(asset_repo.list_transformers(), "plant_id")
         m_row = df_tr_m[df_tr_m["thermal_plant_key"].astype(str) == sel_tk] if not df_tr_m.empty else pd.DataFrame()
         if not m_row.empty:
             mr = m_row.iloc[0]

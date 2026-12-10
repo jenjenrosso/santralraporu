@@ -20,7 +20,10 @@ from theme import render_metric_card, render_section_header
 
 
 def render_health_and_rates_tab(df_samples: pd.DataFrame) -> None:
-    df_master_tr = asset_repo.list_transformers()
+    from utils.role_manager import filter_df_by_authorized_plants as _f_hd
+    df_master_tr = _f_hd(asset_repo.list_transformers(), "plant_id")
+    if df_samples is not None and not df_samples.empty and "plant" in getattr(df_samples, "columns", []):
+        df_samples = _f_hd(df_samples, "plant")
     df_thermal_sum = pd.DataFrame()
     if thermal_repo.has_thermal_data():
         df_daily = thermal_service.load_daily_cached()

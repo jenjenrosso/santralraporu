@@ -435,10 +435,7 @@ def _bulk_delete_records(selected_ids, curr_user):
     if not can_delete_major_downtime():
         st.error("⛔ Bu işlem için yetkiniz yok (yalnızca owner).")
         return
-    try:
-        from utils.role_manager import is_plant_authorized as _ipa_del
-    except Exception:
-        _ipa_del = lambda _p: False
+    from utils.role_manager import is_plant_authorized as _ipa_del
     ok_ids = []
     for _rid in selected_ids:
         try:
@@ -614,11 +611,8 @@ def render_major_edit_tab(
     if _noop_msg:
         st.info(_noop_msg)
 
-    try:
-        from utils.role_manager import has_all_plants_access as _haa_edit
-        can_see_all = bool(_haa_edit())
-    except Exception:
-        can_see_all = True
+    from utils.role_manager import has_all_plants_access as _haa_edit
+    can_see_all = bool(_haa_edit())
 
     if active_ids:
         # ---------- B) Tablo İçi Düzenleme Modu ----------
@@ -630,10 +624,7 @@ def render_major_edit_tab(
         )
         records = []
         skipped_ids = []
-        try:
-            from utils.role_manager import is_plant_authorized as _ipa_rec
-        except Exception:
-            _ipa_rec = lambda _p: True
+        from utils.role_manager import is_plant_authorized as _ipa_rec
         for _rid in active_ids:
             try:
                 _r = get_major_downtime(int(_rid))
@@ -699,11 +690,8 @@ def render_major_edit_tab(
 
     else:
         # ---------- Üst filtreler (yalnızca Seçim Modu'nda) ----------
-        try:
-            from utils.role_manager import filter_authorized_plants as _fap_flt
-            _auth_plants = [p for p in _fap_flt(list(all_plants or [])) if str(p).strip()]
-        except Exception:
-            _auth_plants = list(all_plants or [])
+        from utils.role_manager import filter_authorized_plants as _fap_flt
+        _auth_plants = [p for p in _fap_flt(list(all_plants or [])) if str(p).strip()]
         if can_see_all:
             f_plants = ["Tümü"] + list(all_plants or [])
         else:
@@ -733,11 +721,8 @@ def render_major_edit_tab(
             plant_id=None if (can_see_all and f_plant == "Tümü") else f_plant,
             include_archived=False,
         )
-        try:
-            from utils.role_manager import filter_df_by_authorized_plants as _fdf_edit
-            df_raw = _fdf_edit(df_raw, "plant_id")
-        except Exception:
-            pass
+        from utils.role_manager import filter_df_by_authorized_plants as _fdf_edit
+        df_raw = _fdf_edit(df_raw, "plant_id")
         if not df_raw.empty:
             if f_turb != "Tümü":
                 df_raw = df_raw[df_raw["turbine"].astype(str) == f_turb]
@@ -831,12 +816,8 @@ def render_major_edit_tab(
                     "⏳ Üretim Kaybı Hesaplanıyor...",
                     "4 kademeli motor çalışıyor: SCADA → Komşu → Open-Meteo → ERA5 arşiv tamamlaması...",
                 )
-                try:
-                    from utils.role_manager import filter_authorized_plants as _fap_bulk
-
-                    _bulk_targets = [None] if can_see_all else [p for p in _fap_bulk(list(all_plants or [])) if str(p).strip()]
-                except Exception:
-                    _bulk_targets = [None] if can_see_all else []
+                from utils.role_manager import filter_authorized_plants as _fap_bulk
+                _bulk_targets = [None] if can_see_all else [p for p in _fap_bulk(list(all_plants or [])) if str(p).strip()]
                 if not _bulk_targets:
                     st.warning("Yetkili olduğunuz santral bulunamadı.")
                 else:
