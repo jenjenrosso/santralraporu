@@ -86,6 +86,36 @@ def needs_loss_recalc(old_rec: Dict[str, Any], new_vals: Dict[str, Any]) -> bool
     return _as_ts(old.get("end_ts")) != _as_ts(new.get("end_ts"))
 
 
+def resolve_end_from_inputs(
+    end_date: Any,
+    end_time: Any,
+    now_dt: Any,
+) -> Tuple[bool, pd.Timestamp, Optional[str]]:
+    """Bitiş tarihi girdisinden devam-durumu + efektif bitiş + DB değeri türetir.
+
+    - `end_date is None` ise: devam ediyor demektir → `(True, floor(now),
+      None)`; DB `end_ts = None`, `status = "Aktif"`.
+    - `end_date` doluysa: `(False, combine(end_date, end_time or 00:00),
+      "%Y-%m-%d %H:%M:%S")`; `status = "Tamamlandı"`.
+    Saf fonksiyondur (test edilebilir); takvim widget'ları aynen korunur.
+    """
+    import datetime as _dt
+
+    _now = pd.to_datetime(now_dt, errors="coerce")
+    if pd.isna(_now):
+        _now = pd.Timestamp.now()
+    if end_date is None:
+        return True, pd.Timestamp(_now).floor("min"), None
+    try:
+        _t = end_time if end_time is not None else _dt.time(0, 0)
+        _eff = pd.Timestamp(_dt.datetime.combine(
+            pd.to_datetime(end_date).date(), _t,
+        ))
+    except Exception:
+        return True, pd.Timestamp(_now).floor("min"), None
+    return False, _eff, _eff.strftime("%Y-%m-%d %H:%M:%S")
+
+
 def _natural_turb_key(s: str):
     import re
     return [int(p) if p.isdigit() else p.lower() for p in re.split(r"(\d+)", str(s))]
@@ -284,16 +314,18 @@ def render_major_edit_tab(
         _def_start = pd.Timestamp(now_dt) - pd.Timedelta(days=3)
     _def_end_raw = pd.to_datetime(rec.get("end_ts"), errors="coerce")
     _def_end = _def_end_raw if pd.notna(_def_end_raw) else pd.Timestamp(now_dt)
+    _rec_ongoing = bool(int(rec.get("is_ongoing") or 0)) or not str(rec.get("end_ts") or "").strip()
+    _def_end_date = None if _rec_ongoing else _def_end.date()
+    _def_end_time = _def_end.time().replace(second=0, microsecond=0)
     d1, d2 = st.columns(2)
     with d1:
         e_sdate = st.date_input("Başlangıç Tarihi*", value=_def_start.date(), format="DD.MM.YYYY", key=f"md_edit_sdate{_K}")
         e_stime = st.time_input("Başlangıç Saati*", value=_def_start.time().replace(second=0, microsecond=0), key=f"md_edit_stime{_K}")
     with d2:
-        e_ongoing = st.checkbox(
-            "🔴 Duruş Halen Devam Ediyor", value=bool(int(rec.get("is_ongoing") or 0)), key=f"md_edit_ongoing{_K}",
-        )
-        e_edate = st.date_input("Bitiş Tarihi", value=_def_end.date(), format="DD.MM.YYYY", disabled=e_ongoing, key=f"md_edit_edate{_K}")
-        e_etime = st.time_input("Bitiş Saati", value=_def_end.time().replace(second=0, microsecond=0), disabled=e_ongoing, key=f"md_edit_etime{_K}")
+        e_edate = st.date_input("Bitiş Tarihi (Boş = Devam Ediyor)", value=_def_end_date, format="DD.MM.YYYY", key=f"md_edit_edate{_K}")
+        e_etime = st.time_input("Bitiş Saati", value=_def_end_time, disabled=e_edate is None, key=f"md_edit_etime{_K}")
+        if e_edate is None:
+            st.caption("Bitiş tarihi boş bırakıldığında kayıt tabloda **🔴 Devam Ediyor (Güncel)** olarak görünür.")
 
     e_reason = st.text_input(
         "Hasar / Duruş Nedeni*",
@@ -308,7 +340,7 @@ def render_major_edit_tab(
     )
 
     e_start_ts = pd.Timestamp(datetime.datetime.combine(e_sdate, e_stime))
-    e_end_ts = pd.Timestamp(now_dt).floor("min") if e_ongoing else pd.Timestamp(datetime.datetime.combine(e_edate, e_etime))
+    e_ongoing, e_end_ts, e_db_end = resolve_end_from_inputs(e_edate, e_etime, now_dt)
 
     if st.button("💾 Değişiklikleri Kaydet", type="primary", width="stretch", key=f"md_edit_save{_K}"):
         if e_end_ts <= e_start_ts:
@@ -356,7 +388,7 @@ def render_major_edit_tab(
                     "power_limit_kw": float(e_plimit) if e_derate else None,
                     "damage_reason": e_reason.strip(),
                     "start_ts": e_start_ts.strftime("%Y-%m-%d %H:%M:%S"),
-                    "end_ts": None if e_ongoing else e_end_ts.strftime("%Y-%m-%d %H:%M:%S"),
+                    "end_ts": e_db_end,
                     "is_ongoing": e_ongoing,
                     "manual_lost_kwh": old_manual,
                     "computed_lost_kwh": new_computed,

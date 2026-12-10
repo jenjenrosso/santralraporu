@@ -6,7 +6,7 @@ duzenlemede akilli yeniden-hesaplama karari. data/'ya yazilmaz (tmp_path).
 import pandas as pd
 
 import repositories.major_downtime_repo as repo
-from views.components.major_downtime_edit_tab import needs_loss_recalc
+from views.components.major_downtime_edit_tab import needs_loss_recalc, resolve_end_from_inputs
 from views.components.major_downtime_export import (
     build_major_downtime_excel_bytes,
     format_created_at_display,
@@ -158,6 +158,36 @@ def test_audit_display_helpers():
     assert format_last_edit_display(
         {"updated_by": "", "updated_at": "2026-10-10 10:00:00", "created_at": "2026-10-10 10:00:00"}
     ) == "—"
+
+
+def test_resolve_end_from_inputs_empty_means_ongoing():
+    import datetime as _dt
+
+    now = pd.Timestamp("2026-11-10 12:34:56")
+    is_ong, eff, db_v = resolve_end_from_inputs(None, _dt.time(0, 0), now)
+    assert is_ong is True
+    assert eff == pd.Timestamp("2026-11-10 12:34:00")
+    assert db_v is None
+
+
+def test_resolve_end_from_inputs_filled_means_completed():
+    import datetime as _dt
+
+    now = pd.Timestamp("2026-11-10 12:00:00")
+    is_ong, eff, db_v = resolve_end_from_inputs(_dt.date(2026, 11, 9), _dt.time(15, 30), now)
+    assert is_ong is False
+    assert eff == pd.Timestamp("2026-11-09 15:30:00")
+    assert db_v == "2026-11-09 15:30:00"
+
+
+def test_resolve_end_from_inputs_missing_time_defaults_midnight():
+    import datetime as _dt
+
+    now = pd.Timestamp("2026-11-10 12:00:00")
+    is_ong, eff, db_v = resolve_end_from_inputs(_dt.date(2026, 11, 9), None, now)
+    assert is_ong is False
+    assert eff == pd.Timestamp("2026-11-09 00:00:00")
+    assert db_v == "2026-11-09 00:00:00"
 
 
 def _old():

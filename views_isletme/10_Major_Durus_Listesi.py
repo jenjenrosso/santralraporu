@@ -301,17 +301,16 @@ def render() -> None:
             )
 
         def_start_dt = (now_dt - datetime.timedelta(days=3)).replace(minute=0, second=0, microsecond=0)
-        def_ongoing = True
-        def_end_dt = now_dt.replace(minute=0, second=0, microsecond=0)
 
         c_dt1, c_dt2, c_dt3 = st.columns([1.2, 1.2, 1.0])
         with c_dt1:
             s_date = st.date_input("Başlangıç Tarihi*", value=def_start_dt.date(), format="DD.MM.YYYY", key="md_form_sdate")
             s_time = st.time_input("Başlangıç Saati*", value=def_start_dt.time(), key="md_form_stime")
         with c_dt2:
-            is_ongoing = st.checkbox("🔴 Duruş Halen Devam Ediyor (Bitiş güncel saate uzasın)", value=def_ongoing, key="md_form_ongoing")
-            e_date = st.date_input("Bitiş Tarihi", value=def_end_dt.date(), format="DD.MM.YYYY", disabled=is_ongoing, key="md_form_edate")
-            e_time = st.time_input("Bitiş Saati", value=def_end_dt.time(), disabled=is_ongoing, key="md_form_etime")
+            e_date = st.date_input("Bitiş Tarihi (Boş = Devam Ediyor)", value=None, format="DD.MM.YYYY", key="md_form_edate")
+            e_time = st.time_input("Bitiş Saati", value=datetime.time(0, 0), disabled=e_date is None, key="md_form_etime")
+            if e_date is None:
+                st.caption("Bitiş tarihi boş bırakıldığında kayıt tabloda **🔴 Devam Ediyor (Güncel)** olarak görünür.")
         with c_dt3:
             def_man = ""
             manual_mwh_str = st.text_input(
@@ -334,8 +333,10 @@ def render() -> None:
             key="md_form_notes",
         )
 
+        from views.components.major_downtime_edit_tab import resolve_end_from_inputs as _resolve_end
+
         start_ts = pd.Timestamp(datetime.datetime.combine(s_date, s_time))
-        end_ts = pd.Timestamp(now_dt).floor("min") if is_ongoing else pd.Timestamp(datetime.datetime.combine(e_date, e_time))
+        is_ongoing, end_ts, db_end_str = _resolve_end(e_date, e_time, now_dt)
 
         # Kaydetmeden önce çakışan/ezilecek ham event önizlemesi + tahmini kayıp önizlemesi
         if end_ts > start_ts:
@@ -402,7 +403,7 @@ def render() -> None:
                         "power_limit_kw": power_limit_kw if is_derate_mode else None,
                         "damage_reason": damage_reason.strip(),
                         "start_ts": start_ts.strftime("%Y-%m-%d %H:%M:%S"),
-                        "end_ts": None if is_ongoing else end_ts.strftime("%Y-%m-%d %H:%M:%S"),
+                        "end_ts": db_end_str,
                         "is_ongoing": is_ongoing,
                         "manual_lost_kwh": manual_kwh,
                         "computed_lost_kwh": calc_res["lost_kwh"],
