@@ -616,16 +616,29 @@ def render_date_and_engineering_filters(key_suffix: str):
     st.session_state['chk_norm_density'] = True
     apply_density_mode(st.session_state.get('df_event'), True)
 
+    try:
+        from utils.role_manager import is_owner_user as _is_owner_eng
+
+        _is_owner_eng_v = bool(_is_owner_eng())
+    except Exception:
+        _is_owner_eng_v = False
+
+    # Varsayılan state + metadata: her kullanıcıda her zaman çalışır (owner kapısının DIŞINDA).
+    st.session_state.setdefault('use_curtailment_filter', True)
+    st.session_state.setdefault('global_curtailment_toggle', True)
+    st.session_state.setdefault('global_show_scatter', False)
+    st.session_state.setdefault('show_scatter_plots', False)
+    if 'turbine_metadata' not in st.session_state or not st.session_state['turbine_metadata']:
+        from data_processor import load_turbine_metadata
+        st.session_state['turbine_metadata'] = load_turbine_metadata()
+
     _eng_on = sum([
         1 if st.session_state.get('use_curtailment_filter', True) else 0,
         1 if st.session_state.get('global_show_scatter', False) else 0,
     ])
+    if not _is_owner_eng_v:
+        return
     with st.expander(f"⚙️ İleri Mühendislik & Normalizasyon ({_eng_on}/2 açık)", expanded=False):
-        if 'use_curtailment_filter' not in st.session_state:
-            st.session_state['use_curtailment_filter'] = True
-        if 'global_curtailment_toggle' not in st.session_state:
-            st.session_state['global_curtailment_toggle'] = True
-
         def on_global_curt_toggle():
             val = st.session_state.get(f'global_curtailment_toggle_{key_suffix}', True)
             st.session_state['use_curtailment_filter'] = val
@@ -640,9 +653,6 @@ def render_date_and_engineering_filters(key_suffix: str):
             help="Saha talimat kayıtlarındaki kısıntı noktalarını güç eğrisi ve anomali analizlerinden temizler."
         )
         st.session_state['use_curtailment_filter'] = curtailment_toggle
-
-        if 'global_show_scatter' not in st.session_state:
-            st.session_state['global_show_scatter'] = False
 
         def on_global_scatter_toggle():
             val = st.session_state.get(f'global_show_scatter_{key_suffix}', False)
@@ -668,10 +678,6 @@ def render_date_and_engineering_filters(key_suffix: str):
                 key="perf_cache_toggle",
                 help="Açıkken analiz hesap sonuçları bu oturumda (3 GB bütçeyle) saklanır; aynı filtreye dönüşler anında açılır. Kapalıyken her seferinde yeniden hesaplanır. Varsayılan: kapalı. Yalnızca yöneticilerde görünür."
             )
-
-        if 'turbine_metadata' not in st.session_state or not st.session_state['turbine_metadata']:
-            from data_processor import load_turbine_metadata
-            st.session_state['turbine_metadata'] = load_turbine_metadata()
 
         st.markdown("<div style='font-size: 11px; color: #0284c7; background: #e0f2fe; border-left: 3px solid #0284c7; padding: 4px 8px; border-radius: 4px; margin-bottom: 4px;'>⚡ <strong>IEC 61400-12-1 Aktif (Standart):</strong> Rüzgar hızları anlık hava yoğunluğu (<i>ρ</i>) ile normalize ediliyor.</div>", unsafe_allow_html=True)
         if curtailment_toggle:
