@@ -23,21 +23,26 @@ def render():
     user = st.session_state.get("user", {}) or {}
     username = user.get("username", "sistem")
     can_edit = can_edit_master_assets(user.get("role", ""), username=username)
+    from utils.role_manager import filter_authorized_plants, filter_df_by_authorized_plants, has_all_plants_access, is_plant_authorized
+    can_see_all = bool(has_all_plants_access())
 
     df_p = repo.list_plants()
     fallback_plants = df_p["plant_id"].tolist() if not df_p.empty else []
-    lookup_plants = repo.get_lookup_options("Santraller", fallback=fallback_plants)
-    plant_ids = ["Tümü"] + lookup_plants
+    lookup_plants = filter_authorized_plants(repo.get_lookup_options("Santraller", fallback=fallback_plants))
+    plant_ids = (["Tümü"] + lookup_plants) if can_see_all else lookup_plants
+    if not plant_ids:
+        st.warning("Yetkili olduğunuz santral bulunamadı.")
+        return
     rep_catalog = repo.get_lookup_options("Temsilcilikler", fallback=repo.list_representative_types())
     role_options = repo.get_lookup_options("Roller", fallback=STANDARD_ROLES)
 
     fc1, fc2 = st.columns(2)
     with fc1:
-        sel_p = st.selectbox("Santral Filtresi:", plant_ids, key="ma_per_fp")
+        sel_p = st.selectbox("Santral Filtresi:", plant_ids, key="ma_per_fp", disabled=(not can_see_all and len(plant_ids) <= 1))
     with fc2:
         q = st.text_input("Personel / E-Posta / Temsilcilik Ara:", placeholder="Ad, e-posta, İSG...", key="ma_per_q")
 
-    df_per = repo.list_personnel(None if sel_p == "Tümü" else sel_p)
+    df_per = filter_df_by_authorized_plants(repo.list_personnel(None if (can_see_all and sel_p == "Tümü") else sel_p), "plant_id")
     if q and not df_per.empty:
         ql = q.strip().lower()
         df_per = df_per[
@@ -79,7 +84,7 @@ def render():
             disabled=["full_name", "updated_by", "updated_at"],
             column_config={
                 "full_name": st.column_config.TextColumn("Ad Soyad"),
-                "plant_id": st.column_config.SelectboxColumn("Sorumlu Saha", options=plant_ids),
+                "plant_id": st.column_config.SelectboxColumn("Sorumlu Saha", options=lookup_plants),
                 "role": st.column_config.SelectboxColumn("Rol", options=role_options),
                 "title": st.column_config.TextColumn("Unvan"),
                 "email": st.column_config.TextColumn("E-Posta"),
@@ -114,33 +119,39 @@ def render():
 
         if changed_indices:
             if st.button(f"💾 Değiştirilen {len(changed_indices)} Personel Kaydını Kaydet", type="primary", width="stretch", key="ma_per_save_edits"):
-                for idx in changed_indices:
-                    r_orig = df_ed.iloc[idx]
-                    r_new = edited_df.iloc[idx]
-                    reps_val = r_new["representatives"]
-                    if isinstance(reps_val, list):
-                        reps_str = ", ".join(str(x).strip() for x in reps_val if str(x).strip())
-                    else:
-                        reps_str = str(reps_val or "").strip()
-                    repo.upsert_personnel(
-                        {
-                            "person_id": r_orig["person_id"],
-                            "full_name": r_orig["full_name"],
-                            "username": r_orig.get("username", ""),
-                            "plant_id": r_new["plant_id"],
-                            "title": r_new["title"],
-                            "role": r_new["role"],
-                            "email": r_new["email"],
-                            "phone": r_new["phone"],
-                            "representatives": reps_str,
-                            "status": r_new["status"],
-                            "notes": r_new["notes"],
-                        },
-                        username=username,
-                    )
-                log_activity("Varlık ve Ana Veri Merkezi", "Personel Sicili", "Personel", "✏️ Tablo Güncelleme", f"{len(changed_indices)} personel kaydı tablo üzerinden güncellendi.")
-                st.success(f"✅ {len(changed_indices)} personel kaydı güncellendi.")
-                st.rerun()
+                _blocked_per = sorted({str(edited_df.iloc[idx]["plant_id"] or "") for idx in changed_indices if not is_plant_authorized(edited_df.iloc[idx]["plant_id"])})
+                if _blocked_per:
+                    st.error(f"Bu santraller için kayıt yetkiniz yok: {', '.join(_blocked_per)}")
+                else:
+                    for idx in changed_indices:
+                        r_orig = df_ed.iloc[idx]
+                        r_new = edited_df.iloc[idx]
+                        reps_val = r_new["representatives"]
+                        if isinstance(reps_val, list):
+                            reps_str = ", ".join(str(x).strip() for x in reps_val if str(x).strip())
+                        else:
+                            reps_str = str(reps_val or "").strip()
+                        if not is_plant_authorized(r_orig.get("plant_id")) or not is_plant_authorized(r_new["plant_id"]):
+                            continue
+                        repo.upsert_personnel(
+                            {
+                                "person_id": r_orig["person_id"],
+                                "full_name": r_orig["full_name"],
+                                "username": r_orig.get("username", ""),
+                                "plant_id": r_new["plant_id"],
+                                "title": r_new["title"],
+                                "role": r_new["role"],
+                                "email": r_new["email"],
+                                "phone": r_new["phone"],
+                                "representatives": reps_str,
+                                "status": r_new["status"],
+                                "notes": r_new["notes"],
+                            },
+                            username=username,
+                        )
+                    log_activity("Varlık ve Ana Veri Merkezi", "Personel Sicili", "Personel", "✏️ Tablo Güncelleme", f"{len(changed_indices)} personel kaydı tablo üzerinden güncellendi.")
+                    st.success(f"✅ {len(changed_indices)} personel kaydı güncellendi.")
+                    st.rerun()
 
     if can_edit:
         with st.expander("📋 Temsilcilik Listesini Yönet (Listeye Yeni Temsilcilik Ekle / Çıkar)", expanded=False):
@@ -181,7 +192,7 @@ def render():
                 c1, c2, c3 = st.columns(3)
                 full_name = c1.text_input("Ad Soyad *")
                 uname = c2.text_input("Kullanıcı Adı (Opsiyonel)")
-                p_plant = c3.selectbox("Sorumlu Saha *", plant_ids)
+                p_plant = c3.selectbox("Sorumlu Saha *", lookup_plants if lookup_plants else ["—"], disabled=(not can_see_all and len(lookup_plants) <= 1))
 
                 c4, c5, c6 = st.columns(3)
                 role = c4.selectbox("Rol / Pozisyon", role_options)
@@ -195,24 +206,27 @@ def render():
 
                 notes = st.text_input("Notlar")
                 if st.form_submit_button("💾 Personel Kaydını Kaydet", type="primary", width="stretch"):
-                    try:
-                        repo.upsert_personnel({
-                            "full_name": full_name,
-                            "username": uname,
-                            "plant_id": p_plant,
-                            "title": title or role,
-                            "role": role,
-                            "email": email,
-                            "phone": phone,
-                            "representatives": ", ".join(reps),
-                            "status": status,
-                            "notes": notes,
-                        }, username=username)
-                        log_activity("Varlık ve Ana Veri Merkezi", "Personel Sicili", "Personel", "➕ Veri Ekleme", f"Personel kaydedildi: {full_name} ({p_plant})", saha=p_plant)
-                        st.success(f"✅ `{full_name}` kaydedildi.")
-                        st.rerun()
-                    except Exception as exc:
-                        st.error(f"❌ Hata: {exc}")
+                    if not is_plant_authorized(p_plant):
+                        st.error("Bu santral için kayıt yetkiniz yok.")
+                    else:
+                        try:
+                            repo.upsert_personnel({
+                                "full_name": full_name,
+                                "username": uname,
+                                "plant_id": p_plant,
+                                "title": title or role,
+                                "role": role,
+                                "email": email,
+                                "phone": phone,
+                                "representatives": ", ".join(reps),
+                                "status": status,
+                                "notes": notes,
+                            }, username=username)
+                            log_activity("Varlık ve Ana Veri Merkezi", "Personel Sicili", "Personel", "➕ Veri Ekleme", f"Personel kaydedildi: {full_name} ({p_plant})", saha=p_plant)
+                            st.success(f"✅ `{full_name}` kaydedildi.")
+                            st.rerun()
+                        except Exception as exc:
+                            st.error(f"❌ Hata: {exc}")
 
 
 if __name__ == "__main__":

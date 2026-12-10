@@ -106,3 +106,41 @@ def test_s2d_s2_views_use_ssot_and_fail_closed():
         assert "can_see_all = True" not in src, f"{path}: fail-open yedegi"
         assert "_dl_see_all = True" not in src, f"{path}: fail-open yedegi"
         assert "_dh_see_all = True" not in src, f"{path}: fail-open yedegi"
+
+
+def test_s2e_assets_views_use_ssot_and_fail_closed():
+    checks = {
+        "views_assets/1_Envanter_Ozeti.py": [
+            "filter_df_by_authorized_plants",
+            "is_plant_authorized",
+            "has_all_plants_access",
+        ],
+        "views_assets/2_Santral_ve_Turbinler.py": [
+            "filter_df_by_authorized_plants",
+            "is_plant_authorized",
+            "has_all_plants_access",
+        ],
+        "views_assets/3_Trafo_ve_Salt_Ekipmanlari.py": [
+            "filter_df_by_authorized_plants",
+            "is_plant_authorized",
+            "has_all_plants_access",
+        ],
+        "views_assets/4_Personel_Sicili.py": [
+            "filter_df_by_authorized_plants",
+            "is_plant_authorized",
+            "has_all_plants_access",
+        ],
+        "views_assets/6_Varlik_Agaci_ve_Alt_Ekipmanlar.py": [
+            "filter_df_by_authorized_plants",
+            "is_plant_authorized",
+            "has_all_plants_access",
+        ],
+    }
+    for path, needles in checks.items():
+        src = open(path, encoding="utf-8").read()
+        for n in needles:
+            assert n in src, f"{path}: {n!r} bulunamadi"
+    for path in checks:
+        src = open(path, encoding="utf-8").read()
+        assert "can_see_all = True" not in src, f"{path}: fail-open yedegi"
+        assert "can_see_all_inv = True" not in src, f"{path}: fail-open yedegi"

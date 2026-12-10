@@ -113,8 +113,10 @@ def render():
     user = st.session_state.get("user", {}) or {}
     username = user.get("username", "sistem")
     can_edit = can_edit_master_assets(user.get("role", ""), username=username)
+    from utils.role_manager import filter_df_by_authorized_plants, has_all_plants_access, is_plant_authorized
+    can_see_all = bool(has_all_plants_access())
 
-    df_p = repo.list_plants()
+    df_p = filter_df_by_authorized_plants(repo.list_plants(), "plant_id")
     plant_ids = df_p["plant_id"].tolist() if not df_p.empty else []
 
     tab_tr, tab_sub = st.tabs(["⚡ Güç Trafoları Sicili", "🔌 Açık / Kapalı Şalt Ekipmanları (CT / VT / Kesici / DC)"])
@@ -123,8 +125,12 @@ def render():
     # TAB 1: GÜÇ TRAFOLARI
     # ------------------------------------------------------------------
     with tab_tr:
-        sel_p_tr = st.selectbox("Santral Filtresi:", ["Tümü"] + plant_ids, key="ma_tr_fp")
-        df_tr = repo.list_transformers(None if sel_p_tr == "Tümü" else sel_p_tr)
+        _tr_opts = (["Tümü"] + plant_ids) if can_see_all else plant_ids
+        if not _tr_opts:
+            st.warning("Yetkili olduğunuz santral bulunamadı.")
+            return
+        sel_p_tr = st.selectbox("Santral Filtresi:", _tr_opts, key="ma_tr_fp", disabled=(not can_see_all and len(_tr_opts) <= 1))
+        df_tr = filter_df_by_authorized_plants(repo.list_transformers(None if (can_see_all and sel_p_tr == "Tümü") else sel_p_tr), "plant_id")
         st.caption(f"Kayıtlı trafo sayısı: **{len(df_tr)}** *(DGA ve Trafo Termal İzleme bu sicilden beslenir)*")
         st.dataframe(df_tr.drop(columns=["trafo_id"], errors="ignore"), width="stretch", hide_index=True)
 
@@ -142,7 +148,7 @@ def render():
                 with st.form("ma_trafo_form"):
                     c1, c2, c3 = st.columns(3)
                     p_idx = plant_ids.index(cur["plant_id"]) if cur.get("plant_id") in plant_ids else 0
-                    tr_plant = c1.selectbox("Santral *", plant_ids or [""], index=p_idx)
+                    tr_plant = c1.selectbox("Santral *", plant_ids or [""], index=p_idx if plant_ids else 0, disabled=(not can_see_all and len(plant_ids) <= 1))
                     tr_name = c2.text_input("Trafo Adı *", value=str(cur.get("name") or ""), placeholder="Örn: TR-1, TR-Ana")
                     roles = ["Ana Güç Trafosu", "Yardımcı / Tali Trafo", "İç İhtiyaç Trafosu", "Topraklama Trafosu"]
                     cur_r = str(cur.get("role") or roles[0])
@@ -167,45 +173,52 @@ def render():
 
                     tr_notes = st.text_input("Notlar", value=str(cur.get("notes") or ""))
                     if st.form_submit_button("💾 Trafoyu Kaydet & DGA İle Senkronla", type="primary", width="stretch"):
-                        try:
-                            payload = {
-                                "trafo_id": cur.get("trafo_id") or "",
-                                "plant_id": tr_plant,
-                                "name": tr_name,
-                                "role": tr_role,
-                                "brand": tr_brand,
-                                "serial_no": tr_serial,
-                                "mfg_year": tr_year if tr_year > 1950 else None,
-                                "rated_mva": tr_mva if tr_mva > 0 else None,
-                                "voltage_kv": tr_kv,
-                                "vector_group": tr_vec,
-                                "cooling_type": tr_cool,
-                                "uk_percent": tr_uk if tr_uk > 0 else None,
-                                "oltc_type": tr_oltc,
-                                "oltc_taps": tr_taps if tr_taps > 0 else None,
-                                "thermal_plant_key": tr_tkey,
-                                "notes": tr_notes,
-                            }
-                            tid = repo.upsert_transformer(payload, username=username)
-                            payload["trafo_id"] = tid
-                            sync_transformer_to_dga(payload, username=username)
-                            log_activity("Varlık ve Ana Veri Merkezi", "Güç Trafoları", "Trafo Sicili", "✏️ Kayıt Güncelleme", f"{tr_plant} / {tr_name} ({tr_mva} MVA) kaydedildi.", saha=tr_plant)
-                            st.success(f"✅ `{tr_plant} — {tr_name}` kaydedildi ve DGA envanteriyle senkronlandı.")
-                            st.rerun()
-                        except Exception as exc:
-                            st.error(f"❌ Hata: {exc}")
+                        if not is_plant_authorized(tr_plant):
+                            st.error("Bu santral için kayıt yetkiniz yok.")
+                        else:
+                            try:
+                                payload = {
+                                    "trafo_id": cur.get("trafo_id") or "",
+                                    "plant_id": tr_plant,
+                                    "name": tr_name,
+                                    "role": tr_role,
+                                    "brand": tr_brand,
+                                    "serial_no": tr_serial,
+                                    "mfg_year": tr_year if tr_year > 1950 else None,
+                                    "rated_mva": tr_mva if tr_mva > 0 else None,
+                                    "voltage_kv": tr_kv,
+                                    "vector_group": tr_vec,
+                                    "cooling_type": tr_cool,
+                                    "uk_percent": tr_uk if tr_uk > 0 else None,
+                                    "oltc_type": tr_oltc,
+                                    "oltc_taps": tr_taps if tr_taps > 0 else None,
+                                    "thermal_plant_key": tr_tkey,
+                                    "notes": tr_notes,
+                                }
+                                tid = repo.upsert_transformer(payload, username=username)
+                                payload["trafo_id"] = tid
+                                sync_transformer_to_dga(payload, username=username)
+                                log_activity("Varlık ve Ana Veri Merkezi", "Güç Trafoları", "Trafo Sicili", "✏️ Kayıt Güncelleme", f"{tr_plant} / {tr_name} ({tr_mva} MVA) kaydedildi.", saha=tr_plant)
+                                st.success(f"✅ `{tr_plant} — {tr_name}` kaydedildi ve DGA envanteriyle senkronlandı.")
+                                st.rerun()
+                            except Exception as exc:
+                                st.error(f"❌ Hata: {exc}")
 
     # ------------------------------------------------------------------
     # TAB 2: ŞALT EKİPMANLARI (CT / VT / KESİCİ / PARAFUDR / 110V DC)
     # ------------------------------------------------------------------
     with tab_sub:
         fc1, fc2 = st.columns(2)
+        _sub_opts = (["Tümü"] + plant_ids) if can_see_all else plant_ids
+        if not _sub_opts:
+            st.warning("Yetkili olduğunuz santral bulunamadı.")
+            return
         with fc1:
-            sel_p_sub = st.selectbox("Santral Filtresi:", ["Tümü"] + plant_ids, key="ma_sub_fp")
+            sel_p_sub = st.selectbox("Santral Filtresi:", _sub_opts, key="ma_sub_fp", disabled=(not can_see_all and len(_sub_opts) <= 1))
         with fc2:
             sel_type_sub = st.selectbox("Ekipman Türü:", ["Tümü"] + SUBSTATION_ASSET_TYPES, key="ma_sub_ft")
 
-        df_sub = repo.list_substation_assets(None if sel_p_sub == "Tümü" else sel_p_sub)
+        df_sub = filter_df_by_authorized_plants(repo.list_substation_assets(None if (can_see_all and sel_p_sub == "Tümü") else sel_p_sub), "plant_id")
         if sel_type_sub != "Tümü" and not df_sub.empty:
             df_sub = df_sub[df_sub["asset_type"] == sel_type_sub]
 
@@ -218,7 +231,7 @@ def render():
         if can_edit:
             with st.expander("➕ Şalt Ekipmanı Ekle / Güncelle (CT, VT, Kesici, Parafudr, 110V DC)", expanded=False):
                 c1, c2, c3 = st.columns(3)
-                s_plant = c1.selectbox("Santral *", plant_ids or [""], key="ma_sub_add_plant")
+                s_plant = c1.selectbox("Santral *", plant_ids or [""], key="ma_sub_add_plant", disabled=(not can_see_all and len(plant_ids) <= 1))
                 s_bay = c2.selectbox("Şalt Bölümü *", SUBSTATION_BAY_TYPES, key="ma_sub_add_bay")
                 s_type = c3.selectbox("Ekipman Türü *", SUBSTATION_ASSET_TYPES, key="ma_sub_add_type")
 
@@ -237,25 +250,28 @@ def render():
 
                     s_notes = st.text_input("Notlar", placeholder="Son test / kalibrasyon veya fider notu...")
                     if st.form_submit_button("💾 Şalt Ekipmanını Kaydet", type="primary", width="stretch"):
-                        try:
-                            repo.upsert_substation_asset({
-                                "plant_id": s_plant,
-                                "bay_type": s_bay,
-                                "asset_type": s_type,
-                                "tag_code": s_tag,
-                                "brand_model": s_brand,
-                                "serial_no": s_serial,
-                                "voltage_kv": s_kv,
-                                "ratio_or_rating": s_ratio,
-                                "insulation_type": s_ins,
-                                "mfg_year": s_year if s_year > 1950 else None,
-                                "notes": s_notes,
-                            }, username=username)
-                            log_activity("Varlık ve Ana Veri Merkezi", "Şalt Ekipmanları", s_type, "➕ Veri Ekleme", f"{s_plant} / {s_tag} ({s_type}) kaydedildi.", saha=s_plant)
-                            st.success(f"✅ `{s_plant} — {s_tag}` kaydedildi.")
-                            st.rerun()
-                        except Exception as exc:
-                            st.error(f"❌ Hata: {exc}")
+                        if not is_plant_authorized(s_plant):
+                            st.error("Bu santral için kayıt yetkiniz yok.")
+                        else:
+                            try:
+                                repo.upsert_substation_asset({
+                                    "plant_id": s_plant,
+                                    "bay_type": s_bay,
+                                    "asset_type": s_type,
+                                    "tag_code": s_tag,
+                                    "brand_model": s_brand,
+                                    "serial_no": s_serial,
+                                    "voltage_kv": s_kv,
+                                    "ratio_or_rating": s_ratio,
+                                    "insulation_type": s_ins,
+                                    "mfg_year": s_year if s_year > 1950 else None,
+                                    "notes": s_notes,
+                                }, username=username)
+                                log_activity("Varlık ve Ana Veri Merkezi", "Şalt Ekipmanları", s_type, "➕ Veri Ekleme", f"{s_plant} / {s_tag} ({s_type}) kaydedildi.", saha=s_plant)
+                                st.success(f"✅ `{s_plant} — {s_tag}` kaydedildi.")
+                                st.rerun()
+                            except Exception as exc:
+                                st.error(f"❌ Hata: {exc}")
 
 
 if __name__ == "__main__":

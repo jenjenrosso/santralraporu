@@ -150,11 +150,13 @@ def render():
     user = st.session_state.get("user", {}) or {}
     username = user.get("username", "sistem")
     can_edit = can_edit_master_assets(user.get("role", ""), username=username)
+    from utils.role_manager import filter_df_by_authorized_plants, has_all_plants_access, is_plant_authorized
+    can_see_all = bool(has_all_plants_access())
 
     if not can_edit:
         st.info("🔒 Salt-okunur moddasınız. Düzenleme yetkisi Admin Paneli üzerinden verilebilir.")
 
-    df_plants = repo.list_plants()
+    df_plants = filter_df_by_authorized_plants(repo.list_plants(), "plant_id")
     df_tpls = repo.list_asset_templates()
     tpl_map: Dict[str, Dict[str, Any]] = {
         str(r["type_code"]): r.to_dict() for _, r in df_tpls.iterrows()
@@ -281,38 +283,44 @@ def render():
                             b1, b2 = st.columns([2, 1])
                             with b1:
                                 if st.button("💾 Varlık Bilgilerini Güncelle", type="primary", width="stretch", key=f"btn_save_{sel_aid}"):
-                                    repo.upsert_asset(
-                                        {
-                                            "asset_id": sel_aid,
-                                            "plant_id": rec["plant_id"],
-                                            "parent_asset_id": rec.get("parent_asset_id") or "",
-                                            "asset_code": rec["asset_code"],
-                                            "name": ed_name,
-                                            "asset_type": atype,
-                                            "manufacturer": ed_mfg,
-                                            "model": ed_model,
-                                            "serial_no": ed_sn,
-                                            "mfg_year": ed_yr,
-                                            "commissioning_date": ed_comm,
-                                            "warranty_end_date": ed_war,
-                                            "status": ed_status,
-                                            "specs_json": new_specs,
-                                            "linked_entity_table": rec.get("linked_entity_table") or "",
-                                            "linked_entity_id": rec.get("linked_entity_id") or "",
-                                            "notes": ed_notes,
-                                        },
-                                        username=username,
-                                    )
-                                    log_activity("Varlık ve Ana Veri Merkezi", "Varlık Ağacı", rec["plant_id"], "✏️ Varlık Güncellendi", f"{rec['plant_id']} / {rec['asset_code']}")
-                                    st.success("✅ Varlık etiket bilgileri güncellendi.")
-                                    st.rerun()
+                                    if not is_plant_authorized(rec.get("plant_id")):
+                                        st.error("Bu santral için kayıt yetkiniz yok.")
+                                    else:
+                                        repo.upsert_asset(
+                                            {
+                                                "asset_id": sel_aid,
+                                                "plant_id": rec["plant_id"],
+                                                "parent_asset_id": rec.get("parent_asset_id") or "",
+                                                "asset_code": rec["asset_code"],
+                                                "name": ed_name,
+                                                "asset_type": atype,
+                                                "manufacturer": ed_mfg,
+                                                "model": ed_model,
+                                                "serial_no": ed_sn,
+                                                "mfg_year": ed_yr,
+                                                "commissioning_date": ed_comm,
+                                                "warranty_end_date": ed_war,
+                                                "status": ed_status,
+                                                "specs_json": new_specs,
+                                                "linked_entity_table": rec.get("linked_entity_table") or "",
+                                                "linked_entity_id": rec.get("linked_entity_id") or "",
+                                                "notes": ed_notes,
+                                            },
+                                            username=username,
+                                        )
+                                        log_activity("Varlık ve Ana Veri Merkezi", "Varlık Ağacı", rec["plant_id"], "✏️ Varlık Güncellendi", f"{rec['plant_id']} / {rec['asset_code']}")
+                                        st.success("✅ Varlık etiket bilgileri güncellendi.")
+                                        st.rerun()
                             with b2:
                                 if atype not in ("SYSTEM_SALT", "SYSTEM_GEN", "SYSTEM_AUX"):
                                     if st.button("🗑️ Alt Ağacıyla Sil", width="stretch", key=f"btn_del_{sel_aid}"):
-                                        cnt = repo.delete_asset_subtree(sel_aid)
-                                        log_activity("Varlık ve Ana Veri Merkezi", "Varlık Ağacı", rec["plant_id"], "🗑️ Varlık Silindi", f"{rec['plant_id']} / {rec['asset_code']} ({cnt} kayıt)")
-                                        st.warning(f"🗑️ {cnt} kayıt silindi.")
-                                        st.rerun()
+                                        if not is_plant_authorized(rec.get("plant_id")):
+                                            st.error("Bu santral için silme yetkiniz yok.")
+                                        else:
+                                            cnt = repo.delete_asset_subtree(sel_aid)
+                                            log_activity("Varlık ve Ana Veri Merkezi", "Varlık Ağacı", rec["plant_id"], "🗑️ Varlık Silindi", f"{rec['plant_id']} / {rec['asset_code']} ({cnt} kayıt)")
+                                            st.warning(f"🗑️ {cnt} kayıt silindi.")
+                                            st.rerun()
 
                     # ALT EKİPMAN / KOMPONENT EKLE (Sınırsız Derinlik)
                     if can_edit:
@@ -353,30 +361,33 @@ def render():
 
                             n_specs = _render_dynamic_spec_inputs(nschema, {}, key_prefix=f"addsp_{sel_aid}_{new_type}")
                             if st.button("➕ Alt Ekipmanı Kaydet", type="primary", width="stretch", key=f"btn_add_ch_{sel_aid}"):
-                                try:
-                                    if not str(n_code or "").strip() or not str(n_name or "").strip():
-                                        raise ValueError("Varlık Kodu ve Ekipman Adı zorunludur.")
-                                    repo.upsert_asset(
-                                        {
-                                            "plant_id": sel_plant,
-                                            "parent_asset_id": sel_aid,
-                                            "asset_code": n_code,
-                                            "name": n_name,
-                                            "asset_type": new_type,
-                                            "manufacturer": n_mfg,
-                                            "model": n_mod,
-                                            "serial_no": n_sn,
-                                            "mfg_year": n_yr,
-                                            "status": "Aktif",
-                                            "specs_json": n_specs,
-                                        },
-                                        username=username,
-                                    )
-                                    log_activity("Varlık ve Ana Veri Merkezi", "Varlık Ağacı", sel_plant, "➕ Alt Ekipman Eklendi", f"{sel_plant} / {rec['asset_code']} -> {n_code} ({new_type})")
-                                    st.success(f"✅ `{n_code}` başarıyla `{rec['asset_code']}` altına eklendi.")
-                                    st.rerun()
-                                except Exception as exc:
-                                    st.error(f"Hata: {exc}")
+                                if not is_plant_authorized(sel_plant):
+                                    st.error("Bu santral için kayıt yetkiniz yok.")
+                                else:
+                                    try:
+                                        if not str(n_code or "").strip() or not str(n_name or "").strip():
+                                            raise ValueError("Varlık Kodu ve Ekipman Adı zorunludur.")
+                                        repo.upsert_asset(
+                                            {
+                                                "plant_id": sel_plant,
+                                                "parent_asset_id": sel_aid,
+                                                "asset_code": n_code,
+                                                "name": n_name,
+                                                "asset_type": new_type,
+                                                "manufacturer": n_mfg,
+                                                "model": n_mod,
+                                                "serial_no": n_sn,
+                                                "mfg_year": n_yr,
+                                                "status": "Aktif",
+                                                "specs_json": n_specs,
+                                            },
+                                            username=username,
+                                        )
+                                        log_activity("Varlık ve Ana Veri Merkezi", "Varlık Ağacı", sel_plant, "➕ Alt Ekipman Eklendi", f"{sel_plant} / {rec['asset_code']} -> {n_code} ({new_type})")
+                                        st.success(f"✅ `{n_code}` başarıyla `{rec['asset_code']}` altına eklendi.")
+                                        st.rerun()
+                                    except Exception as exc:
+                                        st.error(f"Hata: {exc}")
 
                         # KOMPONENT DEĞİŞİMİ (Arşivle + Yeni Seri No Tak)
                         if atype not in ("SYSTEM_SALT", "SYSTEM_GEN", "SYSTEM_AUX") and rec.get("status") != "Değiştirildi / Demonte":
@@ -393,24 +404,27 @@ def render():
                                     r_sn = st.text_input("Yeni Seri No*", key=f"rep_sn_{sel_aid}")
                                     r_reason = st.text_input("Değişim Nedeni*", placeholder="Örn: HSS rulman hasarı / Garanti değişimi", key=f"rep_rsn_{sel_aid}")
                                 if st.button("🔄 Değişimi Onayla ve Kaydet", type="primary", width="stretch", key=f"btn_rep_{sel_aid}"):
-                                    try:
-                                        if not str(r_sn or "").strip() or not str(r_reason or "").strip():
-                                            raise ValueError("Yeni Seri No ve Değişim Nedeni zorunludur.")
-                                        replace_asset_component(
-                                            old_asset_id=sel_aid,
-                                            new_manufacturer=r_mfg,
-                                            new_model=r_mod,
-                                            new_serial_no=r_sn,
-                                            new_mfg_year=repo._to_int(r_yr),
-                                            event_date=r_date.isoformat(),
-                                            reason=r_reason,
-                                            username=username,
-                                        )
-                                        log_activity("Varlık ve Ana Veri Merkezi", "Varlık Ağacı", sel_plant, "🔄 Komponent Değişimi", f"{sel_plant} / {rec['asset_code']} -> Yeni SN:{r_sn}")
-                                        st.success("✅ Eski komponent arşivlendi ve yeni seri numaralı komponent aktif edildi.")
-                                        st.rerun()
-                                    except Exception as exc:
-                                        st.error(f"Hata: {exc}")
+                                    if not is_plant_authorized(rec.get("plant_id")):
+                                        st.error("Bu santral için kayıt yetkiniz yok.")
+                                    else:
+                                        try:
+                                            if not str(r_sn or "").strip() or not str(r_reason or "").strip():
+                                                raise ValueError("Yeni Seri No ve Değişim Nedeni zorunludur.")
+                                            replace_asset_component(
+                                                old_asset_id=sel_aid,
+                                                new_manufacturer=r_mfg,
+                                                new_model=r_mod,
+                                                new_serial_no=r_sn,
+                                                new_mfg_year=repo._to_int(r_yr),
+                                                event_date=r_date.isoformat(),
+                                                reason=r_reason,
+                                                username=username,
+                                            )
+                                            log_activity("Varlık ve Ana Veri Merkezi", "Varlık Ağacı", sel_plant, "🔄 Komponent Değişimi", f"{sel_plant} / {rec['asset_code']} -> Yeni SN:{r_sn}")
+                                            st.success("✅ Eski komponent arşivlendi ve yeni seri numaralı komponent aktif edildi.")
+                                            st.rerun()
+                                        except Exception as exc:
+                                            st.error(f"Hata: {exc}")
 
                     # Değişim / Yaşam Döngüsü Geçmişi
                     df_hist = repo.list_asset_history(asset_id=sel_aid)
@@ -502,15 +516,18 @@ def render():
                 st.dataframe(pd.DataFrame(comp_defs)[["asset_type", "code_suffix", "name"]], width="stretch", hide_index=True)
 
             if st.button("🚀 Seçili Şablonu Tüm Ünitelere Uygula", type="primary", width="stretch", disabled=target_units.empty, key="btn_apply_bulk_tpl"):
-                created, skipped = apply_component_template_to_plant_units(
-                    plant_id=b_plant,
-                    parent_asset_type=b_parent_type,
-                    component_defs=comp_defs,
-                    username=username,
-                )
-                log_activity("Varlık ve Ana Veri Merkezi", "Filo Şablonu", b_plant, "⚡ Filoya Alt Komponent Şablonu", f"{b_plant} ({b_parent_type}): +{created} yeni, {skipped} mevcut")
-                st.success(f"✅ Tamamlandı: **{created}** yeni alt komponent oluşturuldu, **{skipped}** mevcut kayıt korundu.")
-                st.rerun()
+                if not is_plant_authorized(b_plant):
+                    st.error("Bu santral için kayıt yetkiniz yok.")
+                else:
+                    created, skipped = apply_component_template_to_plant_units(
+                        plant_id=b_plant,
+                        parent_asset_type=b_parent_type,
+                        component_defs=comp_defs,
+                        username=username,
+                    )
+                    log_activity("Varlık ve Ana Veri Merkezi", "Filo Şablonu", b_plant, "⚡ Filoya Alt Komponent Şablonu", f"{b_plant} ({b_parent_type}): +{created} yeni, {skipped} mevcut")
+                    st.success(f"✅ Tamamlandı: **{created}** yeni alt komponent oluşturuldu, **{skipped}** mevcut kayıt korundu.")
+                    st.rerun()
 
     # ==================================================================
     # TAB 3: EKİPMAN TİPİ & ŞABLON YÖNETİCİSİ (ESNEK ŞEMA)
