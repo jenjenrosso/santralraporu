@@ -247,3 +247,36 @@ def test_ptf_wiring_respects_permission_guard():
     th = open("ui/styles/theme.py", encoding="utf-8").read()
     assert "badge_html" in th
     assert "ptf-badge" in th
+
+
+def test_format_ptf_update_modal_payload_success_and_error():
+    ok_res = {
+        "ok": True, "updated": True, "rows_added": 5, "total_rows": 100,
+        "min_ts": "2020-01-01 00:00:00", "max_ts": "2026-12-10 23:00:00",
+        "fetched_from": "2020-01-01", "fetched_to": "2026-12-10",
+        "message": "PTF güncellendi.",
+    }
+    stt, ttl, det = ptf.format_ptf_update_modal_payload(ok_res)
+    assert stt == "success"
+    assert "01.01.2020" in det and "10.12.2026" in det
+    assert "veritabanına kaydedilmiştir" in det
+    same_res = dict(ok_res, rows_added=0)
+    stt2, ttl2, _ = ptf.format_ptf_update_modal_payload(same_res)
+    assert stt2 == "success"
+    assert ttl2 == "PTF ve Kur Verileri Güncel"
+    err_res = {"ok": False, "rows_added": 0, "total_rows": 0, "message": "bağlantı koptu"}
+    stt3, ttl3, det3 = ptf.format_ptf_update_modal_payload(err_res)
+    assert stt3 == "error"
+    assert ttl3 == "PTF ve Kur Verileri Çekilemedi"
+    assert "bağlantı koptu" in det3
+
+
+def test_ptf_overlay_and_persistent_modal_wired():
+    ov = open("views/yonetici_ozeti/overview_widgets.py", encoding="utf-8").read()
+    assert "render_upload_overlay" in ov
+    assert "set_action_result_modal" in ov
+    assert "render_pending_action_result_modal" in ov
+    assert '"_ptf_fetch_modal_result"' in ov or "'_ptf_fetch_modal_result'" in ov
+    ep = open("views_isletme/6_Epias_Gerceklesen_Uretim.py", encoding="utf-8").read()
+    assert "render_upload_overlay" in ep
+    assert '"_ptf_fetch_modal_result"' in ep or "'_ptf_fetch_modal_result'" in ep

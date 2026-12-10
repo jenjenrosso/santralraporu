@@ -341,6 +341,12 @@ def render_kpi_cards(metrics, df_daily_sub=None, df_event=None, start_date=None,
         _ptf_allowed = False
     if _ptf_allowed:
         try:
+            from views.components.upload_overlay import render_pending_action_result_modal as _render_ptf_modal
+
+            _render_ptf_modal("_ptf_fetch_modal_result", dialog_title="PTF & Döviz Kuru Veri Güncelleme", close_key="btn_close_ptf_fetch_modal")
+        except Exception:
+            pass
+        try:
             from services.ptf_service import load_ptf_hourly as _load_ptf
 
             _df_ptf = _load_ptf()
@@ -350,15 +356,57 @@ def render_kpi_cards(metrics, df_daily_sub=None, df_event=None, start_date=None,
             import pandas as _pd
 
             _ptf_empty = _df_ptf is None or getattr(_df_ptf, "empty", True)
+            _ptf_last = (str(_pd.to_datetime(_df_ptf["ts"]).max())[:10] if not _ptf_empty and "ts" in getattr(_df_ptf, "columns", []) else None)
         except Exception:
             _ptf_empty = True
+            _ptf_last = None
+
+        def _run_ptf_fetch_with_overlay():
+            _ov = st.empty()
+            try:
+                from views.components.upload_overlay import render_upload_overlay as _ru_ptf, set_action_result_modal as _set_ptf
+                from services.ptf_service import format_ptf_update_modal_payload as _fmt_ptf, update_ptf_incremental as _upd_ptf
+
+                _ru_ptf(
+                    _ov,
+                    "⏳ PTF ve Döviz Kuru Verileri Çekiliyor...",
+                    "EPİAŞ Şeffaflık Platformu üzerinden saatlik PTF (TL / USD / EUR) verileri çekiliyor ve veritabanına kaydediliyor...",
+                )
+                _res = _upd_ptf()
+                _st, _tt, _dd = _fmt_ptf(_res)
+                _set_ptf("_ptf_fetch_modal_result", _st, _tt, detail=_dd)
+            except Exception as _ex:
+                try:
+                    from views.components.upload_overlay import set_action_result_modal as _set_ptf_err
+
+                    _set_ptf_err(
+                        "_ptf_fetch_modal_result",
+                        "error",
+                        "PTF ve Kur Verileri Çekilemedi",
+                        detail=f"Beklenmeyen hata: `{_ex}`",
+                    )
+                except Exception:
+                    pass
+            finally:
+                try:
+                    _ov.empty()
+                except Exception:
+                    pass
+            st.rerun()
+
         if _ptf_empty:
             try:
-                if st.button("💲 PTF (USD) Verisini Çek", key="kpi_ptf_fetch_btn", help="EPİAŞ saatlik PTF verisini indirir"):
-                    from services.ptf_service import update_ptf_incremental as _upd_ptf
-
-                    _upd_ptf()
-                    st.rerun()
+                if st.button("💲 PTF ve Kur Verilerini Çek", type="primary", key="kpi_ptf_fetch_btn", help="EPİAŞ saatlik PTF verisini indirir"):
+                    _run_ptf_fetch_with_overlay()
+            except Exception:
+                pass
+        else:
+            try:
+                _tip = f"Son veri: {_ptf_last}" if _ptf_last else "EPİAŞ saatlik PTF verisini günceller"
+                _hc, _bc = st.columns([9, 1.6])
+                with _bc:
+                    if st.button("🔄 PTF & Kur Güncelle", key="kpi_ptf_refresh_btn", help=_tip):
+                        _run_ptf_fetch_with_overlay()
             except Exception:
                 pass
 

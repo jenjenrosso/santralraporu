@@ -314,6 +314,46 @@ def load_ptf_hourly() -> pd.DataFrame:
         return _empty_ptf_df()
 
 
+def _fmt_d(val: Any) -> str:
+    try:
+        t = pd.to_datetime(val, errors="coerce")
+        if pd.isna(t):
+            return "—"
+        return t.strftime("%d.%m.%Y")
+    except Exception:
+        return "—"
+
+
+def format_ptf_update_modal_payload(res: Dict[str, Any]) -> "tuple[str, str, str]":
+    """update_ptf_incremental çıktısını kalıcı modal (state, title, detail) üçlüsüne çevirir (saf)."""
+    ok = bool((res or {}).get("ok"))
+    total = (res or {}).get("total_rows", 0)
+    try:
+        total_n = int(total or 0)
+    except (TypeError, ValueError):
+        total_n = 0
+    try:
+        added_n = int((res or {}).get("rows_added", 0) or 0)
+    except (TypeError, ValueError):
+        added_n = 0
+    msg = str((res or {}).get("message", "") or "")
+    f_from = (res or {}).get("fetched_from")
+    f_to = (res or {}).get("fetched_to")
+    m_min = (res or {}).get("min_ts")
+    m_max = (res or {}).get("max_ts")
+    lo = _fmt_d(f_from if f_from else m_min)
+    hi = _fmt_d(f_to if f_to else m_max)
+    if ok:
+        title = "PTF ve Kur Verileri Kaydedildi" if added_n > 0 else "PTF ve Kur Verileri Güncel"
+        detail = (
+            f"**{lo} – {hi}** tarihleri arası saatlik PTF ve döviz kuru (TL / USD / EUR) "
+            f"verileri veritabanına kaydedilmiştir.\n\n**Toplam Kayıt:** {total_n:,} saat · **Yeni Eklenen:** +{added_n:,} saat"
+        )
+        return ("success", title, detail)
+    detail = f"Veri çekme/kaydetme işlemi başarısız oldu.\n\n**Detay:** `{msg}`"
+    return ("error", "PTF ve Kur Verileri Çekilemedi", detail)
+
+
 def update_ptf_incremental(default_start_year: int = 2020) -> Dict[str, Any]:
     """Mevcut parquet'i bugüne kadar 3 aylık bloklarla artımsal günceller."""
     from config.data_paths import yazima_hazirla
@@ -335,15 +375,18 @@ def update_ptf_incremental(default_start_year: int = 2020) -> Dict[str, Any]:
     else:
         fetch_from = _dt.date(default_start_year, 1, 1)
     fetch_from = max(fetch_from, _dt.date(default_start_year, 1, 1))
+    _fr = fetch_from.isoformat()
+    _to = today.isoformat()
     if fetch_from > today:
-        return {"updated": False, "rows_added": 0, "total_rows": int(len(existing)), "min_ts": (str(existing["ts"].min()) if not existing.empty else None), "max_ts": (str(existing["ts"].max()) if not existing.empty else None), "message": "PTF zaten güncel."}
+        _ok_already = int(len(existing)) > 0
+        return {"updated": False, "ok": bool(_ok_already), "rows_added": 0, "total_rows": int(len(existing)), "min_ts": (str(existing["ts"].min()) if not existing.empty else None), "max_ts": (str(existing["ts"].max()) if not existing.empty else None), "fetched_from": _fr, "fetched_to": _to, "message": "PTF zaten güncel."}
 
     try:
         from services.epias_service import EpiasClient
 
         client = EpiasClient()
     except Exception as exc:
-        return {"updated": False, "rows_added": 0, "total_rows": int(len(existing)), "min_ts": (str(existing["ts"].min()) if not existing.empty else None), "max_ts": (str(existing["ts"].max()) if not existing.empty else None), "message": f"EPİAŞ istemcisi kurulamadı: {exc}"}
+        return {"updated": False, "ok": False, "rows_added": 0, "total_rows": int(len(existing)), "min_ts": (str(existing["ts"].min()) if not existing.empty else None), "max_ts": (str(existing["ts"].max()) if not existing.empty else None), "fetched_from": _fr, "fetched_to": _to, "message": f"EPİAŞ istemcisi kurulamadı: {exc}"}
 
     chunks: List[pd.DataFrame] = []
     for qs, qe in _iter_quarters(fetch_from, today):
@@ -357,7 +400,8 @@ def update_ptf_incremental(default_start_year: int = 2020) -> Dict[str, Any]:
     new_rows = pd.concat(chunks, ignore_index=True) if chunks else _empty_ptf_df()
     before = int(len(existing))
     if new_rows.empty:
-        return {"updated": False, "rows_added": 0, "total_rows": before, "min_ts": (str(existing["ts"].min()) if not existing.empty else None), "max_ts": (str(existing["ts"].max()) if not existing.empty else None), "message": "Yeni PTF satırı alınamadı."}
+        _ok_empty = before > 0
+        return {"updated": False, "ok": bool(_ok_empty), "rows_added": 0, "total_rows": before, "min_ts": (str(existing["ts"].min()) if not existing.empty else None), "max_ts": (str(existing["ts"].max()) if not existing.empty else None), "fetched_from": _fr, "fetched_to": _to, "message": "Yeni PTF satırı alınamadı."}
     merged = pd.concat([existing, new_rows], ignore_index=True)
     merged["ts"] = pd.to_datetime(merged["ts"], errors="coerce")
     try:
@@ -375,10 +419,11 @@ def update_ptf_incremental(default_start_year: int = 2020) -> Dict[str, Any]:
         try:
             merged.to_parquet(str(path), index=False)
         except Exception as exc:
-            return {"updated": False, "rows_added": 0, "total_rows": before, "min_ts": None, "max_ts": None, "message": f"PTF yazılamadı: {exc}"}
+            return {"updated": False, "ok": False, "rows_added": 0, "total_rows": before, "min_ts": None, "max_ts": None, "fetched_from": _fr, "fetched_to": _to, "message": f"PTF yazılamadı: {exc}"}
     try:
         _load_ptf_hourly_cached.clear()
     except Exception:
         pass
     added = int(len(merged) - before) if len(merged) >= before else int(len(merged))
-    return {"updated": added > 0, "rows_added": max(added, 0), "total_rows": int(len(merged)), "min_ts": str(merged["ts"].min()), "max_ts": str(merged["ts"].max()), "message": f"PTF güncellendi: +{max(added, 0)} satır."}
+    _ok_done = int(len(merged)) > 0
+    return {"updated": added > 0, "ok": bool(_ok_done), "rows_added": max(added, 0), "total_rows": int(len(merged)), "min_ts": str(merged["ts"].min()), "max_ts": str(merged["ts"].max()), "fetched_from": _fr, "fetched_to": _to, "message": f"PTF güncellendi: +{max(added, 0)} satır."}

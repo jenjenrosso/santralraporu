@@ -138,6 +138,16 @@ def render():
     can_see_all = bool(_haa_epias())
     df_raw = _f_epias(df_raw, "Plant_Key")
 
+    try:
+        from utils.role_manager import can_view_financial_ptf as _cv_epias
+
+        if bool(_cv_epias()):
+            from views.components.upload_overlay import render_pending_action_result_modal as _render_ptf_epias
+
+            _render_ptf_epias("_ptf_fetch_modal_result", dialog_title="PTF & Döviz Kuru Veri Güncelleme", close_key="btn_close_ptf_fetch_modal")
+    except Exception:
+        pass
+
     # Tek tıkla EPİAŞ Artırımlı Güncelleme Barı
     sync_notice = st.session_state.pop("epias_sync_notice", None)
     if sync_notice:
@@ -166,9 +176,34 @@ def render():
                     res = sync_epias_recent_data(progress_cb=_on_prog)
                     _load_epias_data_cached.clear()
                     try:
-                        from services.ptf_service import update_ptf_incremental as _upd_ptf_epias
+                        from utils.role_manager import can_view_financial_ptf as _cv_ptf_step
 
-                        _upd_ptf_epias()
+                        if bool(_cv_ptf_step()):
+                            from views.components.upload_overlay import render_upload_overlay as _ru_ptf_s, set_action_result_modal as _set_ptf_s
+                            from services.ptf_service import format_ptf_update_modal_payload as _fmt_s, update_ptf_incremental as _upd_s
+
+                            _ov_s = st.empty()
+                            try:
+                                _ru_ptf_s(
+                                    _ov_s,
+                                    "⏳ PTF ve Döviz Kuru Verileri Çekiliyor...",
+                                    "EPİAŞ Şeffaflık Platformu üzerinden saatlik PTF (TL / USD / EUR) verileri çekiliyor ve veritabanına kaydediliyor...",
+                                )
+                                _r_s = _upd_s()
+                                _a, _b, _c = _fmt_s(_r_s)
+                                _set_ptf_s("_ptf_fetch_modal_result", _a, _b, detail=_c)
+                            except Exception as _ex_s:
+                                _set_ptf_s(
+                                    "_ptf_fetch_modal_result",
+                                    "error",
+                                    "PTF ve Kur Verileri Çekilemedi",
+                                    detail=f"Beklenmeyen hata: `{_ex_s}`",
+                                )
+                            finally:
+                                try:
+                                    _ov_s.empty()
+                                except Exception:
+                                    pass
                     except Exception:
                         pass
                     record_source_sync_timestamp(
@@ -190,6 +225,53 @@ def render():
                 except Exception as exc:
                     status_box.update(label="❌ EPİAŞ güncellemesi başarısız", state="error", expanded=True)
                     st.error(f"EPİAŞ senkronizasyon hatası: {exc}")
+
+    try:
+        from utils.role_manager import can_view_financial_ptf as _cv_ptf_btn
+
+        if bool(_cv_ptf_btn()):
+            try:
+                from services.ptf_service import load_ptf_hourly as _lp_btn
+
+                _dfp_btn = _lp_btn()
+                _last_btn = (str(__import__("pandas").to_datetime(_dfp_btn["ts"]).max())[:10] if _dfp_btn is not None and not getattr(_dfp_btn, "empty", True) else None)
+            except Exception:
+                _last_btn = None
+            _tip_btn = f"Son PTF verisi: {_last_btn}" if _last_btn else "Saatlik PTF verisini günceller"
+            if st.button("💲 PTF & Kur Güncelle", key="epias_ptf_fetch_btn", help=_tip_btn):
+                _ov_b = st.empty()
+                try:
+                    from views.components.upload_overlay import render_upload_overlay as _ru_b, set_action_result_modal as _set_b
+                    from services.ptf_service import format_ptf_update_modal_payload as _fmt_b, update_ptf_incremental as _upd_b
+
+                    _ru_b(
+                        _ov_b,
+                        "⏳ PTF ve Döviz Kuru Verileri Çekiliyor...",
+                        "EPİAŞ Şeffaflık Platformu üzerinden saatlik PTF (TL / USD / EUR) verileri çekiliyor ve veritabanına kaydediliyor...",
+                    )
+                    _r_b = _upd_b()
+                    _a_b, _b_b, _c_b = _fmt_b(_r_b)
+                    _set_b("_ptf_fetch_modal_result", _a_b, _b_b, detail=_c_b)
+                except Exception as _ex_b:
+                    try:
+                        from views.components.upload_overlay import set_action_result_modal as _set_be
+
+                        _set_be(
+                            "_ptf_fetch_modal_result",
+                            "error",
+                            "PTF ve Kur Verileri Çekilemedi",
+                            detail=f"Beklenmeyen hata: `{_ex_b}`",
+                        )
+                    except Exception:
+                        pass
+                finally:
+                    try:
+                        _ov_b.empty()
+                    except Exception:
+                        pass
+                st.rerun()
+    except Exception:
+        pass
 
     if df_raw.empty:
         st.warning("⚠️ Henüz EPİAŞ gerçekleşen üretim verisi bulunamadı veya `data/ortak/epias_realtime_generation.parquet` dosyası mevcut değil.")

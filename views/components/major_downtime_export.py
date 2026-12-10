@@ -229,18 +229,31 @@ def render_major_kpi_strip(df_scope: pd.DataFrame, now_dt) -> Dict[str, Any]:
 
         if bool(_cv_kpi()):
             from services.ptf_service import load_ptf_hourly as _lp_kpi
-            from calculators.financial_loss import compute_period_ptf_usd as _cp_kpi, format_usd as _fu_kpi
+            from calculators.financial_loss import compute_event_ptf_loss_usd as _ce_kpi, format_usd as _fu_kpi
 
             _dfp = _lp_kpi()
-            if _dfp is not None and not getattr(_dfp, "empty", True) and tot_mwh > 0:
+            if _dfp is not None and not getattr(_dfp, "empty", True) and tot_mwh > 0 and df_scope is not None and not getattr(df_scope, "empty", True):
                 try:
-                    _s = pd.to_datetime(df_scope["start_ts"], errors="coerce").min() if (df_scope is not None and not getattr(df_scope, "empty", True) and "start_ts" in getattr(df_scope, "columns", [])) else None
-                    _e = now_dt
+                    from services.major_downtime_service import resolve_effective_end as _ree_kpi
+
+                    _tmp_k = df_scope.copy()
+                    _tmp_k["_eff_end_kpi"] = _tmp_k.apply(lambda _r: _ree_kpi(_r.to_dict() if hasattr(_r, "to_dict") else dict(_r), now_dt=now_dt), axis=1)
+                    _loss_col_k = None
+                    for _cand_k in ["manual_lost_kwh", "computed_lost_kwh", "lost_mwh"]:
+                        if _cand_k in getattr(_tmp_k, "columns", []):
+                            _loss_col_k = _cand_k
+                            break
+                    if _loss_col_k:
+                        if _loss_col_k in ("manual_lost_kwh", "computed_lost_kwh"):
+                            _tmp_k["_mwh_kpi"] = __import__("pandas").to_numeric(_tmp_k[_loss_col_k], errors="coerce").fillna(0.0) / 1000.0
+                        else:
+                            _tmp_k["_mwh_kpi"] = __import__("pandas").to_numeric(_tmp_k[_loss_col_k], errors="coerce").fillna(0.0)
+                        _ev_k = _ce_kpi(_tmp_k, _dfp, "_mwh_kpi", start_col="start_ts", end_col="_eff_end_kpi")
+                        _usd_tot = float(__import__("pandas").to_numeric(_ev_k["PTF_Loss_USD"], errors="coerce").fillna(0.0).sum())
+                        if _usd_tot > 0:
+                            _ptf_delta = f"≈ {_fu_kpi(_usd_tot)} (PTF)"
                 except Exception:
-                    _s, _e = None, now_dt
-                _info = _cp_kpi(float(tot_mwh), _dfp, _s, _e)
-                if _info and _info.get("usd") is not None:
-                    _ptf_delta = f"≈ {_fu_kpi(_info['usd'])} (PTF)"
+                    _ptf_delta = None
     except Exception:
         _ptf_delta = None
 
