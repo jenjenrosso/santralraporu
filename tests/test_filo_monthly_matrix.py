@@ -65,6 +65,27 @@ def test_p_filo_paint_missing_red():
     assert m.paint_missing_red("—") == ""
 
 
+def test_p_filo_format_month_value_and_styler_chain():
+    m = _load_mod()
+    assert m.format_month_value(31.456, 1) == "31.5"
+    assert m.format_month_value(92.804, 2) == "92.80"
+    assert m.format_month_value(None, 1) == "—"
+    assert m.format_month_value(float("nan"), 2) == "—"
+    assert m.format_month_value(0.0, 1) == "0.0"
+    import pandas as _pd
+
+    _df = _pd.DataFrame({"Santral": ["A", "B"], "Oca 26": [31.456, None]})
+    _sty = _df.style.map(m.paint_missing_red).format(
+        lambda v: m.format_month_value(v, 1),
+        na_rep="—",
+        subset=["Oca 26"],
+    )
+    _html = _sty.to_html()
+    assert "%." not in _html  # literal format dizgesi sizmamali
+    assert "31.5" in _html
+    assert "#fecaca" in _html
+
+
 def test_p_filo_wiring_in_source():
     src = open("views/9_Filo_Ozeti.py", encoding="utf-8").read()
     # Filtre kalkmis, sabit pencere + matris var; oturum araligina bagimlilik yok.

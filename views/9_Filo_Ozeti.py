@@ -86,6 +86,16 @@ def paint_missing_red(val) -> str:
     return ""
 
 
+def format_month_value(value, decimals: int = 1) -> str:
+    """Matris hücresi metni (pandas 3 Styler.format %-dizelerini literal bıraktığı için callable gerekir)."""
+    try:
+        if value is None or (isinstance(value, float) and np.isnan(value)) or pd.isna(value):
+            return "—"
+        return f"{float(value):.{int(decimals)}f}"
+    except Exception:
+        return "—"
+
+
 def month_window_from_max(max_date) -> list:
     """Global maksimum tarihten geriye son 12 takvim ayı.
 
@@ -396,7 +406,7 @@ _met_choice = st.radio(
     key="filo_monthly_metric",
 )
 _met_key = {"⚡": "prod", "📊": "cf", "🎯": "av"}[_met_choice[0]]
-_met_fmt = {"prod": "%.1f", "cf": "%.1f", "av": "%.2f"}[_met_key]
+_met_prec = {"prod": 1, "cf": 1, "av": 2}[_met_key]
 _matrix = _load_fleet_monthly_matrix(_win_month_keys, use_density=_use_dens_fleet)
 _month_labels = [_lbl for (_y, _m, _lbl, _s, _e) in _win_months]
 _row_by_plant = {r["Santral"]: r for r in fleet_rows}
@@ -414,7 +424,11 @@ for _plant in [r["Santral"] for r in fleet_rows]:
     _summary = float(_summary) if _summary is not None and not (isinstance(_summary, float) and np.isnan(_summary)) else np.nan
     _mat_rows.append({"Santral": _plant, **{lbl: v for lbl, v in zip(_month_labels, _vals)}, "12 Ay": _summary})
 _df_mat = pd.DataFrame(_mat_rows)
-_styler = _df_mat.style.map(paint_missing_red).format(_met_fmt, na_rep="—", subset=[c for c in _df_mat.columns if c != "Santral"])
+_styler = _df_mat.style.map(paint_missing_red).format(
+    lambda v, _p=_met_prec: format_month_value(v, _p),
+    na_rep="—",
+    subset=[c for c in _df_mat.columns if c != "Santral"],
+)
 try:
     st.dataframe(_styler, width="stretch", hide_index=True)
 except Exception:
