@@ -46,8 +46,6 @@ def _parse_hour_to_int(raw: Any) -> Optional[int]:
             return None
         if ":" in s:
             s = s.split(":")[0].strip()
-        # "H1", "Saat 3" gibi önekleri temizle
-        digits = "".join(ch for ch in s if ch.isdigit() or (ch == "-" and True))
         digits = "".join(ch for ch in s if ch.isdigit())
         if digits == "":
             return None
@@ -56,31 +54,111 @@ def _parse_hour_to_int(raw: Any) -> Optional[int]:
         return None
 
 
+def _drop_tz_keep_wall(d: Any) -> Any:
+    """tz-aware damgayı UTC'ye çevirmeden duvar saatine indirger."""
+    try:
+        if getattr(d, "tzinfo", None) is not None:
+            try:
+                return pd.Timestamp(d.to_pydatetime().replace(tzinfo=None))
+            except Exception:
+                pass
+            try:
+                return pd.Timestamp(d.replace(tzinfo=None))
+            except Exception:
+                pass
+    except Exception:
+        pass
+    return d
+
+
+def _wall_floor_hour(d: Any) -> Any:
+    """Türkiye duvar saatini koruyarak saate yuvarlar (UTC'ye çevirme)."""
+    try:
+        t = pd.to_datetime(d, errors="coerce")
+    except Exception:
+        return pd.NaT
+    if pd.isna(t):
+        return pd.NaT
+    t = _drop_tz_keep_wall(t)
+    try:
+        return t.floor("h")
+    except Exception:
+        return pd.NaT
+
+
 def _parse_items_to_df(items: List[Dict[str, Any]]) -> pd.DataFrame:
     rows: List[Dict[str, Any]] = []
-    for it in items or []:
-        if not isinstance(it, dict):
+    seq = [it for it in (items or []) if isinstance(it, dict)]
+    # Kural (c) için batch bağlamı: ":" içermeyen ham saatlerin tam sayı kümesi.
+    _int_hours: List[int] = []
+    for _it in seq:
+        _hr = _it.get("hour", _it.get("Hour", _it.get("saat", _it.get("Saat", _it.get("hourly", None)))))
+        if _hr is None:
             continue
+        _s = str(_hr).strip()
+        if not _s or ":" in _s:
+            continue
+        try:
+            _h = _parse_hour_to_int(_hr)
+        except Exception:
+            continue
+        if _h is not None:
+            _int_hours.append(_h)
+    _use_minus_one = bool(_int_hours) and (0 not in _int_hours) and (max(_int_hours) == 24)
+    for it in seq:
         date_raw = it.get("date", it.get("tarih", it.get("Date", it.get("Tarih", ""))))
         hour_raw = it.get("hour", it.get("Hour", it.get("saat", it.get("Saat", it.get("hourly", None)))))
-        try:
-            d = pd.to_datetime(str(date_raw), errors="coerce")
-        except Exception:
-            d = pd.NaT
-        if pd.isna(d):
-            continue
-        h = _parse_hour_to_int(hour_raw)
-        if h is None:
-            continue
-        # EPİAŞ GÖB saati 1..24 (1 = 00:00 dilimi); 0..23 de kabul edilir.
-        if 1 <= h <= 24:
-            h0 = h - 1
-        elif 0 <= h <= 23:
-            h0 = h
+        # Kural (b): hour yok/boş ama date ISO saat içeriyorsa duvar saati kullan.
+        _hr_empty = hour_raw is None or (isinstance(hour_raw, str) and not hour_raw.strip())
+        if _hr_empty:
+            _ds = str(date_raw or "")
+            if "T" in _ds or ":" in _ds:
+                ts = _wall_floor_hour(date_raw)
+                if pd.isna(ts):
+                    continue
+                try:
+                    ts = pd.to_datetime(ts)
+                    try:
+                        ts = ts.tz_localize(None)
+                    except Exception:
+                        pass
+                except Exception:
+                    continue
+            else:
+                continue
         else:
-            continue
-        ts = (pd.to_datetime(d.date()) + pd.to_timedelta(h0, unit="h")).tz_localize(None) if hasattr(pd.to_datetime(d.date()), "tz_localize") else pd.to_datetime(d.date()) + pd.to_timedelta(h0, unit="h")
-        ts = pd.to_datetime(f"{pd.to_datetime(d.date()).date()} {h0:02d}:00:00")
+            try:
+                d = pd.to_datetime(str(date_raw), errors="coerce")
+            except Exception:
+                d = pd.NaT
+            if pd.isna(d):
+                continue
+            d = _drop_tz_keep_wall(d)
+            # Kural (a): ":" varsa 0-bazlı saat, ASLA h-1 yapma.
+            _hs = str(hour_raw).strip()
+            if ":" in _hs:
+                try:
+                    h0 = int(_hs.split(":")[0].strip())
+                except (TypeError, ValueError):
+                    continue
+                if not (0 <= h0 <= 23):
+                    continue
+            else:
+                h = _parse_hour_to_int(hour_raw)
+                if h is None:
+                    continue
+                # Kural (c): yalnızca ":" yoksa ve batch 1..24 ise h-1.
+                if _use_minus_one and 1 <= h <= 24:
+                    h0 = h - 1
+                elif 0 <= h <= 23:
+                    h0 = h
+                else:
+                    continue
+            try:
+                _day = pd.to_datetime(d.date())
+            except Exception:
+                continue
+            ts = pd.to_datetime(f"{_day.date()} {h0:02d}:00:00")
         try:
             p_try = float(it.get("price", it.get("priceTry", it.get("mcp", it.get("Price", float("nan"))))))
         except (TypeError, ValueError):

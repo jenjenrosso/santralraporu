@@ -372,22 +372,35 @@ def render_kpi_cards(metrics, df_daily_sub=None, df_event=None, start_date=None,
                 compute_period_ptf_usd as _cp,
             )
 
-            _is_gain = (kind == "gain")
+            _is_gain = (kind == "over")
             _info = None
             if df_daily_sub is not None and not getattr(df_daily_sub, "empty", True):
                 _col_map = {
-                    "possible": None, "gross": None, "total": None,
-                    "major": None, "fault": "Down_Loss_MWh", "curt": "Curtail_Loss_MWh",
-                    "derate": "Derate_Loss_MWh", "under": "Underperf_MWh", "over": "Overperf_MWh",
+                    "possible": ["Possible_MWh_IEC", "Possible_MWh", "Theo_MWh_IEC", "Theo_MWh"],
+                    "gross": ["Production_MWh", "Prod_Clip_MWh", "Prod_MWh"],
+                    "total": None,
+                    "major": None,
+                    "fault": ["Down_Loss_MWh_IEC", "Down_Loss_MWh", "Down_Loss_MWh_Standart"],
+                    "curt": ["Curtail_Loss_MWh_IEC", "Curtail_Loss_MWh", "Curtail_Loss_MWh_Standart"],
+                    "derate": ["Derate_Loss_MWh_IEC", "Derate_Loss_MWh", "Derate_Loss_MWh_Standart"],
+                    "under": ["Underperf_MWh_IEC", "Underperf_MWh", "Underperf_MWh_Standart"],
+                    "over": ["Overperf_MWh_IEC", "Overperf_MWh", "Overperf_MWh_Standart"],
                 }
-                _base = _col_map.get(kind)
+                _cands = _col_map.get(kind)
                 _use_col = None
-                if _base:
+                if _cands:
                     try:
                         _dcols = list(df_daily_sub.columns)
                     except Exception:
                         _dcols = []
-                    for _cand in ([f"{_base}_IEC"] if use_density else []) + [_base, f"{_base}_Standart"]:
+                    if use_density:
+                        _ordered = []
+                        for _c in _cands:
+                            if _c not in _ordered:
+                                _ordered.append(_c)
+                    else:
+                        _ordered = [_c for _c in _cands if not _c.endswith("_IEC")] + [_c for _c in _cands if _c.endswith("_IEC")]
+                    for _cand in _ordered:
                         if _cand in _dcols:
                             _use_col = _cand
                             break
@@ -401,6 +414,23 @@ def render_kpi_cards(metrics, df_daily_sub=None, df_event=None, start_date=None,
                     _info = _cp(float(mwh_val or 0.0), _df_ptf, start_date, end_date)
                 except Exception:
                     _info = {"usd": None, "avg_ptf_usd": None, "coverage_pct": 0.0, "mwh_total": float(mwh_val or 0.0), "method": "Dönem Ort. EPİAŞ PTF (USD)"}
+            # Tutarlılık: kart MWh × günlük ağırlıklı Ort. PTF = USD birebir tutsun.
+            try:
+                _mv = float(mwh_val or 0.0)
+                _avg = (_info or {}).get("avg_ptf_usd", None)
+                _mt = (_info or {}).get("mwh_total", None)
+                _avg_f = float(_avg) if _avg is not None and not pd.isna(_avg) else None
+                if _avg_f is not None and _mt is not None:
+                    try:
+                        _mt_f = float(_mt)
+                    except (TypeError, ValueError):
+                        _mt_f = None
+                    if _mt_f is None or abs(_mt_f - _mv) > 1e-9:
+                        _info = dict(_info or {})
+                        _info["usd"] = float(_mv * _avg_f)
+                        _info["mwh_total"] = float(_mv)
+            except Exception:
+                pass
             from calculators.financial_loss import build_ptf_card_badge_html as _bb2
 
             return _bb2(title, float(mwh_val or 0.0), _info or {}, is_gain=_is_gain)

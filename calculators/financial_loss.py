@@ -112,7 +112,7 @@ def compute_daily_mwh_ptf_usd(
     except Exception:
         return {"usd": None, "avg_ptf_usd": None, "coverage_pct": 0.0, "mwh_total": float(d["_mwh"].sum()), "method": method}
     mwh_total = float(d["_mwh"].sum())
-    if mwh_total <= 0 or df_ptf is None or df_ptf.empty or "price_usd" not in getattr(df_ptf, "columns", []):
+    if df_ptf is None or df_ptf.empty or "price_usd" not in getattr(df_ptf, "columns", []):
         return {"usd": None, "avg_ptf_usd": None, "coverage_pct": 0.0, "mwh_total": mwh_total, "method": method}
     p = df_ptf.copy()
     p["ts"] = pd.to_datetime(p["ts"], errors="coerce")
@@ -124,8 +124,19 @@ def compute_daily_mwh_ptf_usd(
     if p.empty:
         return {"usd": None, "avg_ptf_usd": None, "coverage_pct": 0.0, "mwh_total": mwh_total, "method": method}
     p["price_usd"] = pd.to_numeric(p["price_usd"], errors="coerce")
-    day_avg = p.groupby(p["ts"].dt.date)["price_usd"].mean()
+    day_avg = p.groupby(p["ts"].dt.date)["price_usd"].mean().dropna()
+    if day_avg.empty:
+        return {"usd": None, "avg_ptf_usd": None, "coverage_pct": 0.0, "mwh_total": mwh_total, "method": method}
     d["_ptf"] = d["_day"].map(day_avg)
+    # 0.0 MWh dürüstlüğü: PTF kapsamı varken usd=0.0 + ort + kapsam>0 (asla "henüz yüklenmedi" deme).
+    if mwh_total <= 0:
+        _days = d["_day"].dropna().unique().tolist()
+        _n_valid_days = int(sum(1 for _dd in _days if _dd in day_avg.index)) if _days else 0
+        _cov = (float(_n_valid_days) / float(len(_days)) * 100.0) if _days else 0.0
+        if _n_valid_days <= 0:
+            return {"usd": None, "avg_ptf_usd": None, "coverage_pct": 0.0, "mwh_total": mwh_total, "method": method}
+        _avg_all = float(day_avg.mean())
+        return {"usd": 0.0, "avg_ptf_usd": _avg_all, "coverage_pct": float(_cov), "mwh_total": mwh_total, "method": method}
     valid_mwh = float(d.loc[d["_ptf"].notna(), "_mwh"].sum())
     coverage = (valid_mwh / mwh_total * 100.0) if mwh_total > 0 else 0.0
     if valid_mwh <= 0:
@@ -147,7 +158,7 @@ def compute_period_ptf_usd(
         mwh = float(mwh_val or 0.0)
     except (TypeError, ValueError):
         mwh = 0.0
-    if mwh <= 0 or df_ptf is None or df_ptf.empty or "price_usd" not in getattr(df_ptf, "columns", []):
+    if df_ptf is None or df_ptf.empty or "price_usd" not in getattr(df_ptf, "columns", []):
         return {"usd": None, "avg_ptf_usd": None, "coverage_pct": 0.0, "mwh_total": mwh, "method": method}
     try:
         s = pd.to_datetime(start_date, errors="coerce")
@@ -180,6 +191,9 @@ def compute_period_ptf_usd(
     if sub.empty:
         return {"usd": None, "avg_ptf_usd": None, "coverage_pct": 0.0, "mwh_total": mwh, "method": method}
     avg_ptf = float(sub.mean())
+    # 0.0 MWh dürüstlüğü: kapsam varken $0 göster, "henüz yüklenmedi" deme.
+    if mwh <= 0:
+        return {"usd": 0.0, "avg_ptf_usd": avg_ptf, "coverage_pct": float(min(coverage, 100.0)), "mwh_total": mwh, "method": method}
     return {"usd": float(mwh * avg_ptf), "avg_ptf_usd": avg_ptf, "coverage_pct": float(min(coverage, 100.0)), "mwh_total": mwh, "method": method}
 
 
@@ -192,6 +206,8 @@ def format_usd(val: Optional[float]) -> str:
         return "—"
     if pd.isna(v):
         return "—"
+    if v == 0:
+        return "$0"
     if abs(v) >= 1000:
         return f"${v:,.0f}"
     return f"${v:,.1f}"

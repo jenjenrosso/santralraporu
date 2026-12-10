@@ -112,9 +112,9 @@ def test_ptf_badge_html_escaping_and_missing_data_honesty():
 def test_ptf_service_chunk_parser_handles_epias_payload(monkeypatch, tmp_path):
     payload = {
         "items": [
-            {"date": "2026-01-10", "hour": 1, "price": 1000.0, "priceUsd": 50.0, "priceEur": 45.0},
-            {"date": "2026-01-10", "hour": 2, "price": 1400.0, "priceUsd": 70.0, "priceEur": 63.0},
-            {"date": "2026-01-10", "hour": "03:00", "price": 1800.0, "priceUsd": 90.0, "priceEur": 81.0},
+            {"date": "2026-01-10", "hour": "00:00", "price": 1000.0, "priceUsd": 50.0, "priceEur": 45.0},
+            {"date": "2026-01-10", "hour": "01:00", "price": 1400.0, "priceUsd": 70.0, "priceEur": 63.0},
+            {"date": "2026-01-10", "hour": "02:00", "price": 1800.0, "priceUsd": 90.0, "priceEur": 81.0},
         ]
     }
 
@@ -162,6 +162,76 @@ def test_ptf_service_chunk_parser_handles_epias_payload(monkeypatch, tmp_path):
     r2 = ptf.update_ptf_incremental(default_start_year=2026)
     assert int(r2["total_rows"]) == 3
     assert int(r2["rows_added"]) == 0
+
+
+def test_ptf_live_24h_payload_no_hour_shift():
+    import datetime as _dt
+
+    _usd_by_hour = {
+        0: 9.99, 1: 7.67, 2: 6.10, 3: 5.20, 4: 5.55, 5: 8.40,
+        6: 15.30, 7: 28.75, 8: 42.10, 9: 55.60, 10: 61.25, 11: 64.80,
+        12: 58.20, 13: 52.10, 14: 48.90, 15: 47.50, 16: 49.80,
+        17: 58.90, 18: 72.40, 19: 85.10, 20: 91.30, 21: 94.75,
+        22: 96.20, 23: 98.62,
+    }
+    payload = {
+        "items": [
+            {"date": "2026-06-01T00:00:00+03:00", "hour": f"{h:02d}:00",
+             "price": 1000.0 + h, "priceUsd": _usd_by_hour[h], "priceEur": 8.0}
+            for h in range(24)
+        ]
+    }
+
+    class _Resp:
+        status_code = 200
+
+        def json(self):
+            return payload
+
+    class _Sess:
+        def post(self, url, headers=None, json=None, timeout=None):
+            return _Resp()
+
+    class _Client:
+        def __init__(self):
+            self.session = _Sess()
+
+        def get_tgt(self, force_refresh=False):
+            return "TGT123"
+
+    df = ptf.fetch_ptf_chunk(_Client(), _dt.date(2026, 6, 1), _dt.date(2026, 6, 1))
+    assert len(df) == 24, f"beklenen 24 saat, gelen {len(df)}"
+    assert str(df["ts"].iloc[0]) == "2026-06-01 00:00:00"
+    assert abs(float(df.loc[df["ts"] == "2026-06-01 00:00:00", "price_usd"].iloc[0]) - 9.99) < 1e-9
+    assert abs(float(df.loc[df["ts"] == "2026-06-01 01:00:00", "price_usd"].iloc[0]) - 7.67) < 1e-9
+    assert abs(float(df.loc[df["ts"] == "2026-06-01 23:00:00", "price_usd"].iloc[0]) - 98.62) < 1e-9
+    assert df["ts"].nunique() == 24
+
+
+def test_ptf_zero_mwh_honesty_shows_zero_not_missing():
+    df_daily = pd.DataFrame({
+        "Date": [pd.Timestamp("2026-03-01").date(), pd.Timestamp("2026-03-02").date()],
+        "Loss_MWh": [0.0, 0.0],
+    })
+    df_ptf = pd.DataFrame({
+        "ts": pd.to_datetime(["2026-03-01 00:00", "2026-03-02 12:00"]),
+        "price_try": [1000.0, 1600.0],
+        "price_usd": [50.0, 80.0],
+        "price_eur": [45.0, 72.0],
+    })
+    info = fl.compute_daily_mwh_ptf_usd(df_daily, df_ptf, "Loss_MWh", date_col="Date")
+    assert info["usd"] == 0.0
+    assert info["avg_ptf_usd"] is not None
+    assert info["coverage_pct"] > 0
+    import datetime as _dt2
+
+    pinfo = fl.compute_period_ptf_usd(0.0, df_ptf, _dt2.date(2026, 3, 1), _dt2.date(2026, 3, 2))
+    assert pinfo["usd"] == 0.0
+    assert pinfo["avg_ptf_usd"] is not None
+    assert pinfo["coverage_pct"] > 0
+    badge = fl.build_ptf_card_badge_html("Majör Hasar Kaybı", 0.0, info)
+    assert "$0" in badge
+    assert "PTF verisi henüz yüklenmedi" not in badge
 
 
 def test_ptf_wiring_respects_permission_guard():
