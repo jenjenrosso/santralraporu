@@ -13,9 +13,73 @@ import signal
 import subprocess
 import sys
 import time
+import urllib.request
 from pathlib import Path
 
 PROJECT_ROOT = Path(__file__).resolve().parent
+
+_HEALTH_STARTUP_GRACE_SEC = 90.0
+_HEALTH_CHECK_INTERVAL_SEC = 60.0
+_HEALTH_TIMEOUT_SEC = 5.0
+_HEALTH_MAX_STRIKES = 3
+_RESTART_BACKOFF_NORMAL_SEC = 5.0
+_RESTART_BACKOFF_RAPID_SEC = 30.0
+_RAPID_WINDOW_SEC = 300.0
+_RAPID_RESTART_LIMIT = 5
+
+
+def _check_streamlit_health(port: int, timeout: float = _HEALTH_TIMEOUT_SEC) -> bool:
+    """Yerel Streamlit `/_stcore/health` ucunu proxy olmadan kontrol eder."""
+    url = f"http://127.0.0.1:{int(port)}/_stcore/health"
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    try:
+        with opener.open(url, timeout=timeout) as resp:
+            return int(getattr(resp, "status", 0) or resp.getcode() or 0) == 200
+    except Exception:
+        return False
+
+
+def _terminate_proc(proc, grace_sec: float = 5.0) -> None:
+    """Sureci once nazikce durdurur, cikmazsa zorla sonlandirir."""
+    if proc is None or proc.poll() is not None:
+        return
+    try:
+        proc.terminate()
+        proc.wait(timeout=grace_sec)
+    except Exception:
+        try:
+            proc.kill()
+            proc.wait(timeout=3.0)
+        except Exception:
+            pass
+
+
+def _compute_restart_delay(restart_timestamps: list[float], now: float) -> float:
+    """Son 5 dakikada cok sik yeniden baslatma varsa backoff uygular."""
+    recent = [t for t in restart_timestamps if (now - t) <= _RAPID_WINDOW_SEC]
+    restart_timestamps[:] = recent
+    return _RESTART_BACKOFF_RAPID_SEC if len(recent) >= _RAPID_RESTART_LIMIT else _RESTART_BACKOFF_NORMAL_SEC
+
+
+def _should_kill_unhealthy(
+    now: float,
+    started_at: float,
+    last_check_at: float,
+    strikes: int,
+    health_fn,
+) -> tuple[bool, float, int]:
+    """Baslangic toleransi sonrasi periyodik saglik kontrolu yapar.
+
+    Doner: (kill_and_restart, new_last_check_at, new_strikes)
+    """
+    if (now - started_at) < _HEALTH_STARTUP_GRACE_SEC:
+        return False, last_check_at, strikes
+    if (now - last_check_at) < _HEALTH_CHECK_INTERVAL_SEC:
+        return False, last_check_at, strikes
+    if health_fn():
+        return False, now, 0
+    new_strikes = strikes + 1
+    return (new_strikes >= _HEALTH_MAX_STRIKES), now, new_strikes
 
 
 def main() -> None:
@@ -33,6 +97,8 @@ def main() -> None:
 
     snapshot_cmd = [sys.executable, "-m", "services.forecast_snapshot_service", "--daemon"]
     prewarm_cmd = [sys.executable, "-m", "services.cache_prewarm_service"]
+    st_port_str = os.environ.get("STREAMLIT_SERVER_PORT", "8501")
+    st_port = int(st_port_str)
     streamlit_cmd = [
         sys.executable,
         "-m",
@@ -42,7 +108,7 @@ def main() -> None:
         "--server.address",
         os.environ.get("STREAMLIT_SERVER_ADDRESS", "0.0.0.0"),
         "--server.port",
-        os.environ.get("STREAMLIT_SERVER_PORT", "8501"),
+        st_port_str,
         "--server.headless",
         "true",
     ]
@@ -54,13 +120,16 @@ def main() -> None:
     snap_proc = subprocess.Popen(snapshot_cmd, **kwargs)
     prewarm_proc = subprocess.Popen(prewarm_cmd, **kwargs) if "--prewarm" in sys.argv else None
     st_proc = subprocess.Popen(streamlit_cmd, cwd=str(PROJECT_ROOT))
+    st_started_at = time.monotonic()
+    last_health_check = st_started_at
+    unhealthy_strikes = 0
+    st_restart_times: list[float] = []
     _pw_pid = prewarm_proc.pid if prewarm_proc is not None else "off"
-    print(f"[run_app] Snapshot PID={snap_proc.pid} | PreWarm={_pw_pid} | Streamlit PID={st_proc.pid}")
+    print(f"[run_app] Snapshot PID={snap_proc.pid} | PreWarm={_pw_pid} | Streamlit PID={st_proc.pid}", flush=True)
 
     def _shutdown(*_args):
         for p in (st_proc, snap_proc, prewarm_proc):
-            if p is not None and p.poll() is None:
-                p.terminate()
+            _terminate_proc(p)
         sys.exit(0)
 
     signal.signal(signal.SIGINT, _shutdown)
@@ -71,12 +140,51 @@ def main() -> None:
         while True:
             if snap_proc.poll() is not None:
                 snap_proc = subprocess.Popen(snapshot_cmd, **kwargs)
-                print(f"[run_app] Snapshot daemon yeniden başlatıldı PID={snap_proc.pid}")
+                print(f"[run_app] Snapshot daemon yeniden başlatıldı PID={snap_proc.pid}", flush=True)
+
+            now = time.monotonic()
             if st_proc.poll() is not None:
                 rc = st_proc.returncode
-                if snap_proc.poll() is None:
-                    snap_proc.terminate()
-                sys.exit(rc or 0)
+                delay = _compute_restart_delay(st_restart_times, now)
+                st_restart_times.append(now)
+                print(
+                    f"[run_app] Streamlit sonlandı (rc={rc}); {delay:.0f} sn sonra yeniden başlatılıyor...",
+                    flush=True,
+                )
+                time.sleep(delay)
+                st_proc = subprocess.Popen(streamlit_cmd, cwd=str(PROJECT_ROOT))
+                st_started_at = time.monotonic()
+                last_health_check = st_started_at
+                unhealthy_strikes = 0
+                print(f"[run_app] Streamlit yeniden başlatıldı PID={st_proc.pid}", flush=True)
+            else:
+                prev_strikes = unhealthy_strikes
+                should_kill, last_health_check, unhealthy_strikes = _should_kill_unhealthy(
+                    now=now,
+                    started_at=st_started_at,
+                    last_check_at=last_health_check,
+                    strikes=unhealthy_strikes,
+                    health_fn=lambda: _check_streamlit_health(st_port),
+                )
+                if unhealthy_strikes > prev_strikes:
+                    print(
+                        f"[run_app] Streamlit sağlık kontrolü başarısız ({unhealthy_strikes}/{_HEALTH_MAX_STRIKES})",
+                        flush=True,
+                    )
+                if should_kill:
+                    delay = _compute_restart_delay(st_restart_times, now)
+                    st_restart_times.append(now)
+                    print(
+                        f"[run_app] Streamlit donmuş görünüyor (PID={st_proc.pid}); kapatılıp {delay:.0f} sn sonra yeniden başlatılıyor...",
+                        flush=True,
+                    )
+                    _terminate_proc(st_proc)
+                    time.sleep(delay)
+                    st_proc = subprocess.Popen(streamlit_cmd, cwd=str(PROJECT_ROOT))
+                    st_started_at = time.monotonic()
+                    last_health_check = st_started_at
+                    unhealthy_strikes = 0
+                    print(f"[run_app] Streamlit temiz yeniden başlatıldı PID={st_proc.pid}", flush=True)
             time.sleep(10)
     except KeyboardInterrupt:
         _shutdown()
