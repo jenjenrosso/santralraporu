@@ -450,49 +450,82 @@ def compute_spatial_directional_ratios(df_scada: pd.DataFrame, plant_name: str, 
 def log_forecast_prediction(plant_name: str, df_forecast: pd.DataFrame, turbine_power_dict: dict):
     """
     Appends the latest forecast run to data/forecast_logs.parquet with all height levels and calibrated outputs.
+
+    Kayıt yalnızca bilgilendirme amaçlıdır; yazma sırasında en küçük bellek
+    sorunu bile sayfanın çökmesine neden olmamalıdır (fail-safe: sessizce atlanır).
     """
-    if df_forecast.empty:
+    if df_forecast is None or getattr(df_forecast, "empty", True):
         return
-        
+
     run_time = pd.Timestamp.now()
-    rows = []
-    
-    for idx, r in df_forecast.iterrows():
-        t_time = r["time"]
-        horizon_h = max(0, int((t_time - run_time).total_seconds() / 3600.0))
-        
-        row_base = {
-            "Run_Time": run_time,
-            "Target_Time": t_time,
-            "Horizon_Hours": horizon_h,
-            "Plant": plant_name,
-            "Forecast_Wind_10m": float(r.get("wind_speed_10m", 0.0)),
-            "Forecast_Wind_80m": float(r.get("wind_speed_80m", 0.0)),
-            "Forecast_Wind_100m": float(r.get("wind_speed_100m", 0.0)),
-            "Forecast_Wind_120m": float(r.get("wind_speed_120m", 0.0)),
-            "Forecast_Wind_180m": float(r.get("wind_speed_180m", 0.0)),
-            "Calibrated_Wind_Speed": float(r.get("calibrated_wind_speed", r.get("wind_speed_100m", 0.0))),
-            "Bias_Correction_Pct": float(r.get("correction_pct", 0.0)),
-            "Forecast_Wind_Dir": float(r.get("wind_direction_100m", 0.0)),
-            "Forecast_Gust": float(r.get("wind_gusts_10m", 0.0)),
-            "Forecast_Temp": float(r.get("temperature_2m", 0.0)),
-            "Forecast_Pressure": float(r.get("surface_pressure", 0.0)),
-            "Icing_Risk_Pct": float(r.get("icing_risk_pct", 0.0)),
-            "Crane_Safe": bool(r.get("crane_safe", True))
-        }
-        
-        if turbine_power_dict and t_time in turbine_power_dict:
-            for t_id, p_kw in turbine_power_dict[t_time].items():
-                row_t = dict(row_base)
-                row_t["Turbine"] = t_id
-                row_t["Predicted_Power_kW"] = float(p_kw)
-                rows.append(row_t)
-        else:
-            row_base["Turbine"] = "SANTRAL_TOPLAM"
-            row_base["Predicted_Power_kW"] = float(r.get("Plant_Power_kW", 0.0))
-            rows.append(row_base)
-            
-    df_new = pd.DataFrame(rows)
+    # Sütun bazında liste biriktir: 4872 satırlık sözlük-matrisinin
+    # (`dicts_to_array` yolundaki) tek parça object-dizisi şişmesini önler (4 GB sunucu OOM koruması).
+    def _num(x: object) -> float:
+        try:
+            v = float(x if x is not None else 0.0)
+        except (TypeError, ValueError):
+            return 0.0
+        try:
+            return 0.0 if pd.isna(v) else v
+        except Exception:
+            return 0.0
+
+    cols: dict = {
+        "Run_Time": [], "Target_Time": [], "Horizon_Hours": [], "Plant": [],
+        "Forecast_Wind_10m": [], "Forecast_Wind_80m": [], "Forecast_Wind_100m": [],
+        "Forecast_Wind_120m": [], "Forecast_Wind_180m": [], "Calibrated_Wind_Speed": [],
+        "Bias_Correction_Pct": [], "Forecast_Wind_Dir": [], "Forecast_Gust": [],
+        "Forecast_Temp": [], "Forecast_Pressure": [], "Icing_Risk_Pct": [],
+        "Crane_Safe": [], "Turbine": [], "Predicted_Power_kW": [],
+    }
+    try:
+        for _, r in df_forecast.iterrows():
+            try:
+                t_time = pd.Timestamp(r["time"])
+            except Exception:
+                continue
+            try:
+                horizon_h = max(0, int((t_time - run_time).total_seconds() / 3600.0))
+            except Exception:
+                horizon_h = 0
+            base = (
+                run_time, t_time, horizon_h, plant_name,
+                _num(r.get("wind_speed_10m")),
+                _num(r.get("wind_speed_80m")),
+                _num(r.get("wind_speed_100m")),
+                _num(r.get("wind_speed_120m")),
+                _num(r.get("wind_speed_180m")),
+                _num(r.get("calibrated_wind_speed", r.get("wind_speed_100m"))),
+                _num(r.get("correction_pct")),
+                _num(r.get("wind_direction_100m")),
+                _num(r.get("wind_gusts_10m")),
+                _num(r.get("temperature_2m")),
+                _num(r.get("surface_pressure")),
+                _num(r.get("icing_risk_pct")),
+                bool(r.get("crane_safe", True)),
+            )
+            t_powers = (turbine_power_dict or {}).get(t_time) if turbine_power_dict else None
+            if t_powers:
+                for t_id, p_kw in t_powers.items():
+                    p_val = _num(p_kw)
+                    for _c, _v in zip(cols, base):
+                        cols[_c].append(_v)
+                    cols["Turbine"].append(t_id)
+                    cols["Predicted_Power_kW"].append(p_val)
+            else:
+                for _c, _v in zip(cols, base):
+                    cols[_c].append(_v)
+                cols["Turbine"].append("SANTRAL_TOPLAM")
+                cols["Predicted_Power_kW"].append(_num(r.get("Plant_Power_kW")))
+        if not cols["Target_Time"]:
+            return
+        df_new = pd.DataFrame(cols)
+    except MemoryError as e:
+        logger.warning("Forecast log atlandı (bellek yetersiz): %s", e)
+        return
+    except Exception as e:
+        logger.warning("Forecast log hazırlanırken hata, atlanıyor: %s", e)
+        return
     try:
         if os.path.exists(LOGS_FILE):
             df_old = pd.read_parquet(LOGS_FILE)
@@ -502,7 +535,7 @@ def log_forecast_prediction(plant_name: str, df_forecast: pd.DataFrame, turbine_
             df_combined.to_parquet(LOGS_FILE, index=False)
         else:
             df_new.to_parquet(LOGS_FILE, index=False)
-    except (OSError, ValueError) as e:
+    except Exception as e:
         logger.warning("Forecast log yazılamadı (%s): %s", LOGS_FILE, e)
 
 
