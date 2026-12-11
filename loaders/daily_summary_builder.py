@@ -151,6 +151,7 @@ def compute_pure_normal_mask(
     temp_col=None,
     poss_col=None,
     df_event=None,
+    inferred_curt_intervals=None,
 ):
     """
     10-dk SCADA satırları için Saf-Normal (Is_Pure_Normal) boolean maskesi.
@@ -277,6 +278,15 @@ def compute_pure_normal_mask(
     ext_curtail = (~is_down_or_micro) & (p_lim < (oem_poss - 20.0)) & (p_lim > 50.0)
     int_derate = (~is_down_or_micro) & (d_time > 10.0) & (~_np.isin(d_state, [0.0, 18.0]))
     yat_no_tag_curtail = ((~is_down_or_micro) & in_curt) if (not has_any_limit and not derate_state_col) else _np.zeros(n, dtype=bool)
+    if inferred_curt_intervals:
+        try:
+            from calculators.unlabeled_curtailment import intervals_to_bool_mask as _pure_ppc_mask
+
+            _pure_ts = _pd.to_datetime(df_s[time_col]).values if time_col else None
+            _pure_inferred = _pure_ppc_mask(_pure_ts, inferred_curt_intervals) if _pure_ts is not None else _np.zeros(n, dtype=bool)
+            yat_no_tag_curtail = yat_no_tag_curtail | ((~is_down_or_micro) & _pure_inferred)
+        except Exception as e:
+            logger.debug("Saf-normal PPC maskesi uygulanamadı (%s): %s", plant_name, e)
     is_curtailed = ext_curtail | int_derate | yat_no_tag_curtail
     gap_arr = df_s['Gap_Filled'].fillna(False).astype(bool).to_numpy() if 'Gap_Filled' in df_s.columns else _np.zeros(n, dtype=bool)
     pure_mask = _np.asarray((~is_down_or_micro) & (~is_curtailed) & (~gap_arr), dtype=bool)
@@ -318,7 +328,8 @@ def build_daily_summary(
     time_col=None,
     p_col=None,
     w_col=None,
-    temp_col=None
+    temp_col=None,
+    inferred_curt_intervals=None,
 ):
     """
     10 dakikalık SCADA ve Event Log verilerini gün ve türbin bazında
@@ -541,6 +552,61 @@ def build_daily_summary(
             # normal üretime yazılır); sessiz geçmek yerine iz bırak.
             logger.warning("Curtailment aralığı birleştirme atlandı (%s aralık): %s", len(intervals), e)
 
+    # Otomatik PPC kısıntı tespiti (etiketsiz filo cap'i): Excel in_curt'u
+    # değiştirmeksizin yalnızca ek kapsama alanı oluşturur.
+    inferred_curt = np.zeros(len(df_s), dtype=bool)
+    if inferred_curt_intervals is None:
+        try:
+            from calculators.unlabeled_curtailment import (
+                detect_unlabeled_fleet_curtailment_intervals as _detect_ppc,
+                intervals_to_bool_mask as _ppc_mask,
+            )
+            _lim_for_det = limit_col or ext_limit_col
+            _rated_map_det = {}
+            try:
+                for _t in pd.unique(df_s['Turbine'].values) if 'Turbine' in df_s.columns else []:
+                    _v = None
+                    try:
+                        _e = (turbine_meta or {}).get(_t)
+                        if _e is None and isinstance(turbine_meta, dict):
+                            for _k, _vv in turbine_meta.items():
+                                if isinstance(_vv, dict) and (_vv.get('designation') == _t or _vv.get('turbine') == _t or str(_k) == str(_t)):
+                                    _e = _vv
+                                    break
+                        _v = float((_e or {}).get('capacity_kw', 0) or 0)
+                    except (TypeError, ValueError):
+                        _v = 0.0
+                    _rated_map_det[str(_t)] = _v if _v > 0 else float('nan')
+            except Exception:
+                _rated_map_det = {}
+            _known_caps = [v for v in _rated_map_det.values() if np.isfinite(v)]
+            _plant_mw_det = (float(np.sum(_known_caps)) / 1000.0) if _known_caps else None
+            _auto_ivs = _detect_ppc(
+                df_s, time_col, p_col, _lim_for_det,
+                derate_state_col, derate_time_col,
+                rated_by_turbine=_rated_map_det or None,
+                plant_rated_mw=_plant_mw_det,
+            )
+            if _auto_ivs:
+                _ts_all = pd.to_datetime(df_s[time_col]).values
+                inferred_curt = _ppc_mask(_ts_all, _auto_ivs)
+        except Exception as e:
+            logger.debug("Otomatik PPC tespiti atlandı (%s): %s", plant_name, e)
+            inferred_curt = np.zeros(len(df_s), dtype=bool)
+    else:
+        try:
+            from calculators.unlabeled_curtailment import intervals_to_bool_mask as _ppc_mask2
+
+            _ts_all2 = pd.to_datetime(df_s[time_col]).values
+            inferred_curt = _ppc_mask2(_ts_all2, inferred_curt_intervals)
+        except Exception as e:
+            logger.debug("Otomatik PPC maskesi uygulanamadı (%s): %s", plant_name, e)
+            inferred_curt = np.zeros(len(df_s), dtype=bool)
+    inferred_curt = np.asarray(inferred_curt, dtype=bool)
+    if len(inferred_curt) != len(df_s):
+        inferred_curt = np.zeros(len(df_s), dtype=bool)
+    in_curt_eff = in_curt | inferred_curt
+
     # 1. Base arrays and conditions
     is_down_or_micro = (run_sec < 595.0) | (~run_mask)
     
@@ -665,8 +731,8 @@ def build_daily_summary(
 
         # Ayrışık kolonlardan biri NaN olup sadece generic limit / int_derate_loss / in_curt tetiklendiyse koru
         _fallback_curt = is_curt_loss & (~_either_lim) & (~missing_power_mask)
-        _fb_curt_der = _fallback_curt & in_curt
-        _fb_der = _fallback_curt & (~in_curt)
+        _fb_curt_der = _fallback_curt & in_curt_eff
+        _fb_der = _fallback_curt & (~in_curt_eff)
 
         curt_der_loss = _ext_loss + np.where(_fb_curt_der, np.where(curtail_kw > 0, curtail_kw, tot_loss_kw), 0.0)
         # Mükerrer sayım koruması: parça + yedek toplamı dilim kaybını aşamaz.
@@ -688,8 +754,8 @@ def build_daily_summary(
         # saf performans (b_under) kovasına ikinci kez yazılamaz (kesin matematiksel ayrım).
         b_under = b_under & (~_active_lim_mask)
     else:
-        b_curt_der = is_curt_loss & in_curt & (~missing_power_mask)
-        b_der = is_curt_loss & (~in_curt) & (~missing_power_mask)
+        b_curt_der = is_curt_loss & in_curt_eff & (~missing_power_mask)
+        b_der = is_curt_loss & (~in_curt_eff) & (~missing_power_mask)
 
         curt_der_loss = np.where(b_curt_der, np.where(curtail_kw > 0, curtail_kw, tot_loss_kw), 0.0)
         curt_der_loss_iec = np.where(b_curt_der, np.where(in_curt, tot_loss_kw_iec, np.where(_iec_cap, curtail_kw_iec, 0.0)), 0.0)
@@ -711,6 +777,15 @@ def build_daily_summary(
     
     df_s['Pure_Underperf_kW'] = np.where(b_under, tot_loss_kw, 0.0) + der_under_loss
     df_s['Pure_Underperf_kW_IEC'] = np.where(b_under_iec, tot_loss_kw_iec, 0.0) + der_under_loss_iec
+
+    # Şeffaflık: otomatik PPC tespitinden gelen kısıntının kW karşılığı
+    # (b_curt_der yalnızca ayrışıksız yolda tanımlıdır; ayrışık yolda 0 kalır).
+    try:
+        _bcd_m = np.asarray(b_curt_der, dtype=bool) & inferred_curt
+    except NameError:
+        _bcd_m = np.zeros(len(df_s), dtype=bool)
+    df_s['Inferred_Curtail_Loss_kW'] = np.where(_bcd_m, curt_der_loss, 0.0)
+    df_s['Inferred_Curtail_Loss_kW_IEC'] = np.where(_bcd_m, curt_der_loss_iec, 0.0)
     
     df_s['Loss_kW'] = df_s['Pure_Underperf_kW']
     df_s['Loss_kW_IEC'] = df_s['Pure_Underperf_kW_IEC']
@@ -748,6 +823,8 @@ def build_daily_summary(
         ('Underperf_MWh_IEC', 'Pure_Underperf_kW_IEC'),
         ('Curtail_Derate_Loss_MWh', 'Curtail_Derate_Loss_kW'),
         ('Curtail_Derate_Loss_MWh_IEC', 'Curtail_Derate_Loss_kW_IEC'),
+        ('Inferred_Curtail_MWh_Standart', 'Inferred_Curtail_Loss_kW'),
+        ('Inferred_Curtail_MWh_IEC', 'Inferred_Curtail_Loss_kW_IEC'),
         ('Event_Curtail_Loss_MWh', 'Event_Curtail_Loss_kW'),
         ('Event_Curtail_Loss_MWh_IEC', 'Event_Curtail_Loss_kW_IEC'),
         ('Derate_Loss_MWh', 'Derate_Loss_kW'),
@@ -776,6 +853,8 @@ def build_daily_summary(
         'Underperf_MWh_IEC': ('Pure_Underperf_kW_IEC', 'sum'),
         'Curtail_Derate_Loss_MWh': ('Curtail_Derate_Loss_kW', 'sum'),
         'Curtail_Derate_Loss_MWh_IEC': ('Curtail_Derate_Loss_kW_IEC', 'sum'),
+        'Inferred_Curtail_MWh_Standart': ('Inferred_Curtail_Loss_kW', 'sum'),
+        'Inferred_Curtail_MWh_IEC': ('Inferred_Curtail_Loss_kW_IEC', 'sum'),
         'Event_Curtail_Loss_MWh': ('Event_Curtail_Loss_kW', 'sum'),
         'Event_Curtail_Loss_MWh_IEC': ('Event_Curtail_Loss_kW_IEC', 'sum'),
         'Derate_Loss_MWh': ('Derate_Loss_kW', 'sum'),
@@ -1349,6 +1428,47 @@ def _build_daily_summary_from_parquet_low_mem(
     elif isinstance(turbine_meta, dict) and plant_name in turbine_meta:
         turbine_meta = turbine_meta[plant_name]
 
+    # Otomatik PPC kısıntı tespiti (etiketsiz filo cap'i): yıl/saha başında
+    # yalnızca dar sütunlarla tek geçişte hesaplanır, parçalara geçirilir.
+    plant_inferred_intervals = []
+    try:
+        from calculators.unlabeled_curtailment import detect_unlabeled_fleet_curtailment_intervals as _detect_ppc_all
+
+        _pwr_ex = ['possible', 'reactive', 'reaktif', 'limit', 'derate', 'state', 'time', 'setpoint', 'curtail']
+        _ppc_p = next((c for c in needed_cols if any(k in c.lower() for k in ['activepower_kw', 'activepower', 'active power', 'aktif güç', 'active_power', 'total active power', 'grid production power', 'power avg']) and not any(ex in c.lower() for ex in _pwr_ex)), None)
+        if not _ppc_p:
+            _ppc_p = next((c for c in needed_cols if any(k in c.lower() for k in ['power', 'güç']) and not any(ex in c.lower() for ex in _pwr_ex)), None)
+        _ppc_lim_all = _resolve_power_limit_cols(needed_cols)
+        _ppc_lim = _ppc_lim_all[0] or _ppc_lim_all[1]
+        _ppc_ds = next((c for c in needed_cols if any(k in c.lower() for k in ['internalderatestate', 'deratestate', 'derate_state'])), None)
+        _ppc_dt = next((c for c in needed_cols if any(k in c.lower() for k in ['internalderatetime', 'deratetime', 'derate_time'])), None)
+        _ppc_rated = {}
+        try:
+            for _tk2, _vv2 in (turbine_meta or {}).items():
+                if isinstance(_vv2, dict):
+                    try:
+                        _cw = float(_vv2.get('capacity_kw', 0) or 0)
+                    except (TypeError, ValueError):
+                        _cw = 0.0
+                    if _cw > 0:
+                        _ppc_rated[str(_tk2)] = _cw
+        except Exception:
+            _ppc_rated = {}
+        _ppc_prm = (float(sum(_ppc_rated.values())) / 1000.0) if _ppc_rated else None
+        _ppc_cols = [c for c in [time_col, 'Turbine' if has_turbine else None, _ppc_p, _ppc_lim, _ppc_ds, _ppc_dt] if c]
+        if _ppc_p and time_col:
+            _df_narrow = pd.read_parquet(scada_path, columns=_ppc_cols, use_threads=False)
+            if _df_narrow is not None and not _df_narrow.empty:
+                plant_inferred_intervals = _detect_ppc_all(
+                    _df_narrow, time_col, _ppc_p, _ppc_lim, _ppc_ds, _ppc_dt,
+                    rated_by_turbine=_ppc_rated or None,
+                    plant_rated_mw=_ppc_prm,
+                ) or []
+            del _df_narrow
+    except Exception as e:
+        logger.debug("Otomatik PPC tespiti atlandı (%s): %s", plant_name, e)
+        plant_inferred_intervals = []
+
     # Türbin listesini minimum RAM ile (<1 MB) satır grubu bazında topla
     turbines = []
     if has_turbine:
@@ -1404,6 +1524,7 @@ def _build_daily_summary_from_parquet_low_mem(
                 curves=curves,
                 turbine_meta=turbine_meta,
                 time_col=time_col,
+                inferred_curt_intervals=plant_inferred_intervals,
             )
             del _df_chunk
             if _part is not None and not _part.empty:
@@ -1460,6 +1581,7 @@ def _build_daily_summary_from_parquet_low_mem(
                         curves=curves,
                         turbine_meta=turbine_meta,
                         time_col=time_col,
+                        inferred_curt_intervals=plant_inferred_intervals,
                     )
                     del _df_chunk
                     if _part is not None and not _part.empty:
@@ -1480,6 +1602,7 @@ def _build_daily_summary_from_parquet_low_mem(
                 curves=curves,
                 turbine_meta=turbine_meta,
                 time_col=time_col,
+                inferred_curt_intervals=plant_inferred_intervals,
             )
             del df_sc
             gc.collect()

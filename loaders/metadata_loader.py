@@ -214,6 +214,57 @@ def load_turbine_metadata():
     return {}
 
 @safe_cache_data(ttl=3600, max_entries=10)
+def is_active_curtailment_row_mask(df):
+    """Talimat Excel'i satırlarından gerçek kısıntı satırlarını seçen saf vektörel maske.
+
+    - `talimat_turu` boş/NaN/`"talimat yok"` değilse -> aktif kısıntı (True).
+    - `talimat_turu == "talimat yok"` olsa bile `yat_kgup_orani` içinde
+      (Türkçe küçük harfe normalize edilerek) `"kgup"`, `"curtail"`, `"yat"`
+      geçiyorsa VEYA `saatlik_kayip_mwh > 0` ise -> aktif kısıntı (True).
+    - Yalnızca her ikisi de kısıntı belirtmiyorsa elenir (False).
+    """
+    import pandas as pd
+    try:
+        if df is None or len(df) == 0:
+            return pd.Series([], dtype=bool)
+        idx = df.index
+        if "talimat_turu" in df.columns:
+            _tt = df["talimat_turu"]
+            _isna = _tt.isna()
+            _norm = (
+                _tt.astype(str).str.strip().str.lower()
+                .str.replace("ı", "i", regex=False).str.replace("ş", "s", regex=False)
+                .str.replace("ğ", "g", regex=False).str.replace("ü", "u", regex=False)
+                .str.replace("ö", "o", regex=False).str.replace("ç", "c", regex=False)
+            )
+            explicit = (~_isna) & (_norm != "") & (_norm != "talimat yok")
+        else:
+            explicit = pd.Series(True, index=idx)
+        if "yat_kgup_orani" in df.columns:
+            _kg = (
+                df["yat_kgup_orani"].astype(str)
+                .str.lower()
+                .str.replace("ı", "i", regex=False).str.replace("ş", "s", regex=False)
+                .str.replace("ğ", "g", regex=False).str.replace("ü", "u", regex=False)
+                .str.replace("ö", "o", regex=False).str.replace("ç", "c", regex=False)
+            )
+            kgup_hit = _kg.str.contains("kgup", na=False) | _kg.str.contains("curtail", na=False) | _kg.str.contains("yat", na=False)
+        else:
+            kgup_hit = pd.Series(False, index=idx)
+        if "saatlik_kayip_mwh" in df.columns:
+            loss_hit = pd.to_numeric(df["saatlik_kayip_mwh"], errors="coerce").fillna(0.0) > 0
+        else:
+            loss_hit = pd.Series(False, index=idx)
+        out = (explicit | kgup_hit | loss_hit).astype(bool)
+        out.index = idx
+        return out
+    except Exception:
+        try:
+            return pd.Series(True, index=df.index)
+        except Exception:
+            return pd.Series([], dtype=bool)
+
+
 def load_curtailment_intervals(plant_name=None):
     import pandas as pd
     import os
@@ -253,7 +304,7 @@ def load_curtailment_intervals(plant_name=None):
                 
             sub_df = df_p[df_p['sheet_name'] == target_sheet]
             if 'talimat_turu' in sub_df.columns:
-                sub_df = sub_df[sub_df['talimat_turu'].astype(str).str.strip().str.lower() != 'talimat yok']
+                sub_df = sub_df[is_active_curtailment_row_mask(sub_df).values]
             return list(zip(pd.to_datetime(sub_df['start_dt']), pd.to_datetime(sub_df['end_dt'])))
         except Exception as e:
             print(f"Parquet curtailment read error, fallback to excel: {e}")
