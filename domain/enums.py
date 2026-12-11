@@ -86,12 +86,12 @@ _OWNER_REMOTE_POW_REGEX = _re.compile(r"(?i)remote\s+pow\s*=\s*0")
 # b) Harici kesinti (FCIF ExternalCutOut) — bakım/majör kategorilerinde DEĞİLSE:
 _FCIF_EXTERNAL_CUTOUT_REGEX = _re.compile(r"(?i)fcif\s+wtg\s+externalcutout")
 _MAINTENANCE_CATEGORY_REGEX = _re.compile(r"(?i)(?:bak[ıi]m|bakim|maintenance|maj[öo]r|major)")
-# c) State + Gamesa frekans/aktif güç regülatörü ve OPC uzaktan durdurma:
+# c) State + Gamesa frekans/aktif güç regülatörü (%100 YAT/PPC).
+# NOT: `Stop by OPC` koşulsuz YAT sayılmaz — Kıyıköy'de ilkbahar/sonbahar
+# kuş göçü koridor duruşlarında da (Vestas `Pause over RCS 13` ile aynı
+# saniyede) kullanıldığı doğrulandı; bu yüzden bu desende YOKTUR.
 _STATE_EXTERNAL_STOP_REGEX = _re.compile(
-    r"(?i)(?:"
-    r"stop\s+due\s+to\s+active\s*-\s*frequency\s+regulator"
-    r"|stop\s+by\s+opc\b"
-    r")"
+    r"(?i)stop\s+due\s+to\s+active\s*-\s*frequency\s+regulator"
 )
 # Vestas / GE / Siemens / Nordex YAT / RCS uzaktan durdurma metin desenleri
 # (Grid volt, High voltage, Frequency error, Emergency, GearOil vb. YAT dışı Utility olayları eşleşmez.)
@@ -126,8 +126,10 @@ def is_yat_dispatch_event_mask(df_event):
          False kalır (sahada tekil stop için de kullanılıyor),
       b) `fcif wtg externalcutout` metni bakım/majör kategorisinde DEĞİLSE
          (örn. `Diğer Türbin Duruşları`, `TEİAŞ Kaynaklı Duruşlar`),
-      c) `State` + `stop due to active-frequency regulator` / `stop by OPC`
-         (Gamesa frekans/aktif güç regülatörü, OPC uzaktan durdurma).
+      c) `State` + `stop due to active-frequency regulator`
+         (Gamesa frekans/aktif güç regülatörü, %100 YAT/PPC). `Stop by OPC`
+         bilerek YOKTUR: Kıyıköy kuş göçü koridor duruşlarında da
+         kullanıldığı için koşulsuz YAT yapılmaz,
       Kademe 2'ye dokunulmaz: `HMI WTG Manual Stop`, `Stop by operator`,
       `Windturbine STOP/PAUSE`, tek başına `Pause`, `Şalt Sahası / Nakil Hattı`
       altındaki `Remote stop - Owner`, `New SERVICE state`, `Manufacturer`

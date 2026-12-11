@@ -177,15 +177,16 @@ def test_kadem1_fcif_external_cutout_bakim_haric_true():
     ]
 
 
-def test_kadem1_state_frekans_ve_opc_true():
-    """Kademe 1c: State + frekans regülatörü / OPC uzaktan durdurma True."""
+def test_kadem1_state_frekans_true_opc_false():
+    """Kademe 1c: State + frekans regülatörü True; `Stop by OPC` False
+    (kuş göçü OPC durdurmaları yanlışlıkla YAT sayılmamalı — regresyon kilidi)."""
     df = pd.DataFrame({
         "Turbine": ["WTG01", "WTG02"],
         "Category": ["State", "State"],
         "Event text": ["Stop due to Active-Frequency Regulator", "Stop by OPC"],
     })
-    assert is_yat_dispatch_event_mask(df).tolist() == [True, True]
-    assert split_utility_and_yat_categories(df).tolist() == ["YAT / RCS (Talimat)"] * 2
+    assert is_yat_dispatch_event_mask(df).tolist() == [True, False]
+    assert split_utility_and_yat_categories(df).tolist() == ["YAT / RCS (Talimat)", "State"]
 
 
 def test_kadem1_koruma_kadem2_ve_arizalar_false():
