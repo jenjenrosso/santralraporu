@@ -7,7 +7,52 @@ import numpy as np
 import pandas as pd
 from infrastructure.cache import safe_cache_data
 from loaders.column_resolver import resolve_wind_speed_col, resolve_run_counter_col
-from loaders.metadata_loader import load_power_curve_master, load_turbine_metadata, load_curtailment_intervals, filter_curtailment_scada, resolve_turbine_meta
+from loaders.metadata_loader import load_power_curve_master, load_turbine_metadata, load_curtailment_intervals, filter_curtailment_scada, resolve_turbine_meta, _norm_turb_alias
+
+
+def _resolve_ppc_rated_map(turbine_meta):
+    """PPC dedektörü için SCADA-türbin-adı -> anma gücü (kW) haritası + saha MW.
+
+    Seri-no anahtarlı metaları (Saros/Pelit) da kapsar: her kaydın anahtar,
+    `turbine` ve `designation` yazımları ham + büyük harf + `_norm_turb_alias`
+    (T01->WTG01) normalized halleriyle haritaya eklenir. Saha MW, benzersiz
+    kayıtlar üzerinden bir kez toplanır (takma adlar iki kez sayılmaz).
+    """
+    rated = {}
+    seen_caps = {}
+    try:
+        items = list((turbine_meta or {}).items())
+    except Exception:
+        return {}, None
+    for _k, _e in items:
+        if not isinstance(_e, dict):
+            continue
+        try:
+            _c = float(_e.get("capacity_kw", 0) or 0)
+        except (TypeError, ValueError):
+            _c = 0.0
+        if not np.isfinite(_c) or _c <= 0:
+            continue
+        seen_caps[id(_e)] = _c
+        for _a in (_k, _e.get("turbine"), _e.get("designation")):
+            if _a is None:
+                continue
+            try:
+                if isinstance(_a, float) and np.isnan(_a):
+                    continue
+            except (TypeError, ValueError):
+                pass
+            _s = str(_a).strip()
+            if not _s:
+                continue
+            rated.setdefault(_s, _c)
+            rated.setdefault(_s.upper(), _c)
+            try:
+                rated.setdefault(_norm_turb_alias(_s), _c)
+            except Exception:
+                pass
+    plant_mw = (float(sum(seen_caps.values())) / 1000.0) if seen_caps else None
+    return rated, plant_mw
 from loaders.metadata_loader import log_unknown_turbines
 from calculators.atmospheric import normalize_wind_speed_iec
 from domain.operational_limits import resolve_reference_density
@@ -562,25 +607,7 @@ def build_daily_summary(
                 intervals_to_bool_mask as _ppc_mask,
             )
             _lim_for_det = limit_col or ext_limit_col
-            _rated_map_det = {}
-            try:
-                for _t in pd.unique(df_s['Turbine'].values) if 'Turbine' in df_s.columns else []:
-                    _v = None
-                    try:
-                        _e = (turbine_meta or {}).get(_t)
-                        if _e is None and isinstance(turbine_meta, dict):
-                            for _k, _vv in turbine_meta.items():
-                                if isinstance(_vv, dict) and (_vv.get('designation') == _t or _vv.get('turbine') == _t or str(_k) == str(_t)):
-                                    _e = _vv
-                                    break
-                        _v = float((_e or {}).get('capacity_kw', 0) or 0)
-                    except (TypeError, ValueError):
-                        _v = 0.0
-                    _rated_map_det[str(_t)] = _v if _v > 0 else float('nan')
-            except Exception:
-                _rated_map_det = {}
-            _known_caps = [v for v in _rated_map_det.values() if np.isfinite(v)]
-            _plant_mw_det = (float(np.sum(_known_caps)) / 1000.0) if _known_caps else None
+            _rated_map_det, _plant_mw_det = _resolve_ppc_rated_map(turbine_meta)
             _auto_ivs = _detect_ppc(
                 df_s, time_col, p_col, _lim_for_det,
                 derate_state_col, derate_time_col,
@@ -778,10 +805,11 @@ def build_daily_summary(
     df_s['Pure_Underperf_kW'] = np.where(b_under, tot_loss_kw, 0.0) + der_under_loss
     df_s['Pure_Underperf_kW_IEC'] = np.where(b_under_iec, tot_loss_kw_iec, 0.0) + der_under_loss_iec
 
-    # Şeffaflık: otomatik PPC tespitinden gelen kısıntının kW karşılığı
-    # (b_curt_der yalnızca ayrışıksız yolda tanımlıdır; ayrışık yolda 0 kalır).
+    # Şeffaflık: SADECE Excel'de kaydı olmayan, otomatik PPC tespitinden gelen
+    # kısıntının kW karşılığı (b_curt_der yalnızca ayrışıksız yolda tanımlıdır;
+    # ayrışık yolda 0 kalır). Excel-YAT dilimleri dahil değildir.
     try:
-        _bcd_m = np.asarray(b_curt_der, dtype=bool) & inferred_curt
+        _bcd_m = np.asarray(b_curt_der, dtype=bool) & inferred_curt & (~np.asarray(in_curt, dtype=bool))
     except NameError:
         _bcd_m = np.zeros(len(df_s), dtype=bool)
     df_s['Inferred_Curtail_Loss_kW'] = np.where(_bcd_m, curt_der_loss, 0.0)
@@ -1003,6 +1031,7 @@ def build_daily_summary(
                 'Theo_MWh', 'Theo_MWh_IEC', 'Underperf_MWh', 'Underperf_MWh_IEC',
                 'Curtail_Loss_MWh', 'Curtail_Loss_MWh_IEC', 'Curtail_Down_Loss_MWh', 'Curtail_Down_Loss_MWh_IEC',
                 'Curtail_Derate_Loss_MWh', 'Curtail_Derate_Loss_MWh_IEC',
+                'Inferred_Curtail_MWh_Standart', 'Inferred_Curtail_MWh_IEC',
                 'Derate_Loss_MWh', 'Derate_Loss_MWh_IEC', 'Micro_Down_Loss_MWh', 'Micro_Down_Loss_MWh_IEC',
                 'Event_Down_Loss_MWh', 'Event_Down_Loss_MWh_IEC',
                 'Underperf_Exp_MWh', 'Underperf_Exp_MWh_IEC', 'OEM_Poss_MWh',
@@ -1012,6 +1041,30 @@ def build_daily_summary(
             daily_full[nc] = daily_full[nc].fillna(0.0)
 
     return daily_full
+
+
+def _ppc_provenance_deps():
+    """Provenance deps_hash'e giren hesap-kodu nesneleri (tembel import, dongusuz)."""
+    deps = [
+        resolve_wind_speed_col,
+        _resolve_power_limit_cols,
+        compute_pure_normal_mask,
+        _compute_event_coverage_masks,
+        _complete_day_turbine_grid,
+    ]
+    try:
+        from calculators.unlabeled_curtailment import (
+            detect_unlabeled_fleet_curtailment_intervals as _dep_ppc,
+        )
+        deps.append(_dep_ppc)
+    except Exception:
+        pass
+    try:
+        from loaders.metadata_loader import is_active_curtailment_row_mask as _dep_msk
+        deps.append(_dep_msk)
+    except Exception:
+        pass
+    return deps
 
 
 def _source_fingerprint(objects) -> str:
@@ -1113,13 +1166,9 @@ def daily_build_provenance(plant_name, mapping=None, curves=None, turbine_meta=N
         'meta_hash': h(meta_str),
         'code_hash': h(code_str),
         # Yardimci modullerin kodu + girdi semasi: sessiz bayatliga karsi koruma.
-        'deps_hash': _source_fingerprint([
-            resolve_wind_speed_col,
-            _resolve_power_limit_cols,
-            compute_pure_normal_mask,
-            _compute_event_coverage_masks,
-            _complete_day_turbine_grid,
-        ]),
+        # Esik/kural degisikliginde eski onbellekler otomatik bayatlasin diye
+        # PPC dedektoru ve KGUP satir filtresi de parmak izine dahildir.
+        'deps_hash': _source_fingerprint(_ppc_provenance_deps()),
         'schema_hash': _schema_hash,
     }
 
@@ -1442,19 +1491,7 @@ def _build_daily_summary_from_parquet_low_mem(
         _ppc_lim = _ppc_lim_all[0] or _ppc_lim_all[1]
         _ppc_ds = next((c for c in needed_cols if any(k in c.lower() for k in ['internalderatestate', 'deratestate', 'derate_state'])), None)
         _ppc_dt = next((c for c in needed_cols if any(k in c.lower() for k in ['internalderatetime', 'deratetime', 'derate_time'])), None)
-        _ppc_rated = {}
-        try:
-            for _tk2, _vv2 in (turbine_meta or {}).items():
-                if isinstance(_vv2, dict):
-                    try:
-                        _cw = float(_vv2.get('capacity_kw', 0) or 0)
-                    except (TypeError, ValueError):
-                        _cw = 0.0
-                    if _cw > 0:
-                        _ppc_rated[str(_tk2)] = _cw
-        except Exception:
-            _ppc_rated = {}
-        _ppc_prm = (float(sum(_ppc_rated.values())) / 1000.0) if _ppc_rated else None
+        _ppc_rated, _ppc_prm = _resolve_ppc_rated_map(turbine_meta)
         _ppc_cols = [c for c in [time_col, 'Turbine' if has_turbine else None, _ppc_p, _ppc_lim, _ppc_ds, _ppc_dt] if c]
         if _ppc_p and time_col:
             _df_narrow = pd.read_parquet(scada_path, columns=_ppc_cols, use_threads=False)

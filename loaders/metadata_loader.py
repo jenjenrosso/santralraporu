@@ -213,7 +213,6 @@ def load_turbine_metadata():
             logger.debug(f"Turbine metadata json okuma atlandı: {je}")
     return {}
 
-@safe_cache_data(ttl=3600, max_entries=10)
 def is_active_curtailment_row_mask(df):
     """Talimat Excel'i satırlarından gerçek kısıntı satırlarını seçen saf vektörel maske.
 
@@ -265,6 +264,7 @@ def is_active_curtailment_row_mask(df):
             return pd.Series([], dtype=bool)
 
 
+@safe_cache_data(ttl=3600, max_entries=10)
 def load_curtailment_intervals(plant_name=None):
     import pandas as pd
     import os

@@ -83,17 +83,11 @@ def detect_unlabeled_fleet_curtailment_intervals(
         else:
             d_time = np.zeros(len(df_narrow), dtype=float)
 
-        rated = np.full(len(df_narrow), np.nan, dtype=float)
-        if rated_by_turbine:
-            try:
-                for _i, _t in enumerate(turbs):
-                    try:
-                        _v = float(rated_by_turbine.get(_t, float("nan")))
-                    except (TypeError, ValueError):
-                        _v = float("nan")
-                    rated[_i] = _v
-            except Exception:
-                pass
+        # Türbin anma gücü eşleşmesi: C-seviyesi hash join (satır döngüsü yok).
+        try:
+            rated = pd.Series(turbs).map(rated_by_turbine or {}).astype(float).to_numpy(dtype=float)
+        except Exception:
+            rated = np.full(len(df_narrow), np.nan, dtype=float)
 
         running = np.isfinite(p_act) & (p_act > 0.0)
         lim_finite = np.isfinite(p_lim)
@@ -131,40 +125,39 @@ def detect_unlabeled_fleet_curtailment_intervals(
             return empty
         cand_set = set(cand_ts)
 
-        keep_ts = []
-        for _t in cand_ts:
-            try:
-                sub = w[(w["ts"] == _t) & (w["bind"])]
-            except Exception:
-                continue
-            if sub.empty:
-                continue
-            vals = pd.to_numeric(sub["plim"], errors="coerce").dropna().to_numpy(dtype=float)
-            if vals.size == 0:
-                continue
-            _med = float(np.median(vals))
-            _hit = False
-            if _med > 0:
-                _q75, _q25 = float(np.percentile(vals, 75)), float(np.percentile(vals, 25))
-                if ((_q75 - _q25) / _med) <= 0.15:
-                    _hit = True
-            if not _hit and plant_rated_mw is not None:
-                try:
-                    _prm = float(plant_rated_mw)
-                except (TypeError, ValueError):
-                    _prm = None
-                if _prm is not None and _prm > 0:
-                    if float(np.sum(vals)) / 1000.0 <= max(12.0, 0.35 * _prm):
-                        _hit = True
-            if not _hit:
-                try:
-                    _d18r = float(sub["d18"].mean())
-                except Exception:
-                    _d18r = 0.0
-                if _d18r >= 0.70:
-                    _hit = True
-            if _hit:
-                keep_ts.append(_t)
+        # PPC tavan imzası: aday dilimlere tek geçişte daralt, sonra dilim başına
+        # tek vektörel groupby (IQR bandı VEYA düşük toplam taban VEYA d_state==18 çoğunluğu).
+        try:
+            w_bind = w[w["bind"] & w["ts"].isin(cand_set)]
+        except Exception:
+            return empty
+        if w_bind.empty:
+            return empty
+        try:
+            _gb_ts = w_bind.groupby("ts", sort=True)
+            _med = _gb_ts["plim"].median()
+            _q75 = _gb_ts["plim"].quantile(0.75)
+            _q25 = _gb_ts["plim"].quantile(0.25)
+            _tot = _gb_ts["plim"].sum()
+            _d18r = _gb_ts["d18"].mean()
+        except Exception:
+            return empty
+        try:
+            _prm = float(plant_rated_mw) if plant_rated_mw is not None else None
+        except (TypeError, ValueError):
+            _prm = None
+        try:
+            with np.errstate(invalid="ignore", divide="ignore"):
+                _iqr_ok = (_med > 0) & (((_q75 - _q25) / _med) <= 0.15)
+            if _prm is not None and _prm > 0:
+                _low_base = (_tot / 1000.0) <= max(12.0, 0.35 * _prm)
+            else:
+                _low_base = pd.Series(False, index=_med.index)
+            _d18_ok = _d18r >= 0.70
+            _hit = _iqr_ok | _low_base | _d18_ok
+            keep_ts = sorted(_hit[_hit].index.tolist())
+        except Exception:
+            return empty
         if not keep_ts:
             return empty
 
