@@ -1064,6 +1064,11 @@ def _ppc_provenance_deps():
         deps.append(_dep_msk)
     except Exception:
         pass
+    try:
+        from domain.enums import is_yat_dispatch_event_mask as _dep_yat
+        deps.append(_dep_yat)
+    except Exception:
+        pass
     return deps
 
 
@@ -1220,7 +1225,7 @@ def is_daily_summary_cache_fresh(
         str(oku_ortak("pc_mapping.parquet")),
         str(oku_ortak("PowerCurveMaster.xlsx")),
         str(oku_ortak("turbine_metadata.json")),
-        str(oku_ortak("curtailment.parquet")),
+        str(oku_ortak("curtailment_intervals.parquet")),
         str(oku_ortak("major_downtimes.db")),
     ]
     cache_mtime = os.path.getmtime(cache_path)
@@ -1690,7 +1695,7 @@ def get_or_load_daily_summary(plant_name, _df_scada=None, _df_event=None, _pc_ma
                  str(oku_ortak("pc_mapping.parquet")),
                  str(oku_ortak("PowerCurveMaster.xlsx")),
                  str(oku_ortak("turbine_metadata.json")),
-                 str(oku_ortak("curtailment.parquet")),
+                 str(oku_ortak("curtailment_intervals.parquet")),
                  str(oku_ortak("major_downtimes.db"))]
 
     is_valid = False

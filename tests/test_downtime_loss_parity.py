@@ -132,6 +132,109 @@ def test_bandirma_2026_ssot_major_plus_routine_equals_down_loss():
     assert abs((k["major_down_loss_mwh"] + k["routine_down_loss_mwh"] + k["micro_down_loss_mwh"]) - k["down_loss_mwh"]) < 0.1
 
 
+def test_kadem1_owner_rcs_ve_remote_pow_true():
+    """Kademe 1a (daraltılmış): Owner + `remote pow=0` veya metinde `utility`
+    geçen RCS True; tekil türbin RCS durdurmaları False (regresyon kilidi)."""
+    from domain.enums import YAT_EXPLICIT_CATEGORIES
+    assert "TEİAŞ Kaynaklı Duruşlar" in YAT_EXPLICIT_CATEGORIES
+    df = pd.DataFrame({
+        "Turbine": ["WTG01"] * 5,
+        "Category": ["Owner"] * 5,
+        "Event text": [
+            "Pause over RCS 13 (Remote pause by Owner)",
+            "Pause over RCS  2 (Owner)",
+            "Pause over RCS __",
+            "Pause over RCS  1 (Utility)",
+            "Remote Pow=0,Reactive possible",
+        ],
+    })
+    assert is_yat_dispatch_event_mask(df).tolist() == [False, False, False, True, True]
+    assert split_utility_and_yat_categories(df).tolist() == [
+        "Owner",
+        "Owner",
+        "Owner",
+        "YAT / RCS (Talimat)",
+        "YAT / RCS (Talimat)",
+    ]
+
+
+def test_kadem1_fcif_external_cutout_bakim_haric_true():
+    """Kademe 1b: FCIF ExternalCutOut bakım/majör dışı kategorilerde True."""
+    df = pd.DataFrame({
+        "Turbine": ["WTG01", "WTG02", "WTG03"],
+        "Category": [
+            "TEİAŞ Kaynaklı Duruşlar",
+            "Diğer Türbin Duruşları",
+            "Planlı Bakım (Şalt-OG)",
+        ],
+        "Event text": ["FCIF WTG ExternalCutOut"] * 3,
+    })
+    assert is_yat_dispatch_event_mask(df).tolist() == [True, True, False]
+    assert split_utility_and_yat_categories(df).tolist() == [
+        "TEİAŞ Kaynaklı Duruşlar",
+        "YAT / RCS (Talimat)",
+        "Planlı Bakım (Şalt-OG)",
+    ]
+
+
+def test_kadem1_state_frekans_ve_opc_true():
+    """Kademe 1c: State + frekans regülatörü / OPC uzaktan durdurma True."""
+    df = pd.DataFrame({
+        "Turbine": ["WTG01", "WTG02"],
+        "Category": ["State", "State"],
+        "Event text": ["Stop due to Active-Frequency Regulator", "Stop by OPC"],
+    })
+    assert is_yat_dispatch_event_mask(df).tolist() == [True, True]
+    assert split_utility_and_yat_categories(df).tolist() == ["YAT / RCS (Talimat)"] * 2
+
+
+def test_kadem1_koruma_kadem2_ve_arizalar_false():
+    """Kademe 2 ve gerçek arızalar False kalmalı (Arıza/Duruş)."""
+    df = pd.DataFrame({
+        "Turbine": ["WTG%02d" % (i + 1) for i in range(9)],
+        "Category": [
+            "Manufacturer",
+            "Planlı Bakım (Şalt-OG)",
+            "Utility",
+            "Owner",
+            "Manuel Duruş (HMI Manual Stop)",
+            "State",
+            "State",
+            "Manufacturer",
+            "Şalt Sahası / Nakil Hattı Kaynaklı Duruşlar",
+        ],
+        "Event text": [
+            "Pause over RCS 14 (Remote pause by Manufacturer)",
+            "FCIF WTG ExternalCutOut",
+            "Grid volt above stop lim  125%",
+            "New SERVICE state: 0,    0",
+            "HMI WTG Manual Stop",
+            "Stop by operator",
+            "Windturbine STOP",
+            "Pause",
+            "Remote stop - Owner",
+        ],
+    })
+    assert is_yat_dispatch_event_mask(df).tolist() == [False] * 9
+    assert split_utility_and_yat_categories(df).tolist() == df["Category"].tolist()
+
+
+def test_cache_dep_paths_curtailment_intervals_parquet_izler():
+    """İşletme YAT girişi <-> önbellek bağı: dep_paths gerçek dosyayı izlemeli."""
+    import inspect
+    import os
+    from config.data_paths import oku_ortak
+    from loaders import daily_summary_builder as b
+    from domain.enums import is_yat_dispatch_event_mask as _yat_fn
+
+    assert os.path.exists(str(oku_ortak("curtailment_intervals.parquet")))
+    for _fn in (b.is_daily_summary_cache_fresh, b.get_or_load_daily_summary):
+        _src = inspect.getsource(_fn)
+        assert "curtailment_intervals.parquet" in _src
+        assert 'oku_ortak("curtailment.parquet")' not in _src
+    assert _yat_fn in b._ppc_provenance_deps()
+
+
 def test_bandirma_jan_2025_scada_less_uses_event_open_meteo_and_event_availability():
     """SCADA verisi olmayan dönemde (sentetik 0 SCADA satırı) Majör + Arıza ve Availability sıfır/0.02 görünmemeli."""
     df_empty_daily = pd.DataFrame([
