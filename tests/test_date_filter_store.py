@@ -1,7 +1,13 @@
 """Saha değişiminde tarih filtresi modunun korunması için birim testler."""
 
 import datetime
-from utils.date_filter_store import compute_ytd_range, month_range, months_span, resolve_plant_switch_range
+from utils.date_filter_store import (
+    compute_ytd_range,
+    month_range,
+    months_span,
+    resolve_global_date_range,
+    resolve_plant_switch_range,
+)
 
 
 def _presets(min_d, max_d):
@@ -176,3 +182,65 @@ def test_ytd_button_click_no_streamlit_exception(tmp_path):
     assert not at.exception
     assert at.selectbox(key="date_year_sel_t").value == 2026
 
+
+# --- Global tarih SSOT okuyucu (`resolve_global_date_range`) birim testleri ---
+# data/'ya dokunulmaz, view import edilmez (kaynak-sözleşme).
+
+
+def test_global_start_end_guncellenince_yeni_aralik_doner():
+    session = {
+        "global_start_date": datetime.date(2026, 3, 1),
+        "global_end_date": datetime.date(2026, 3, 31),
+        "global_date_picker": (datetime.date(2026, 1, 1), datetime.date(2026, 12, 31)),
+    }
+    assert resolve_global_date_range(session, datetime.date(2026, 1, 1), datetime.date(2026, 12, 31)) == (
+        datetime.date(2026, 3, 1), datetime.date(2026, 3, 31),
+    )
+    # Sol menü değişince yeni aralık aynen yansır (kilitlenme yok).
+    session["global_start_date"] = datetime.date(2026, 5, 10)
+    session["global_end_date"] = datetime.date(2026, 5, 20)
+    assert resolve_global_date_range(session, datetime.date(2026, 1, 1), datetime.date(2026, 12, 31)) == (
+        datetime.date(2026, 5, 10), datetime.date(2026, 5, 20),
+    )
+
+
+def test_yalnizca_global_date_picker_varken_onu_dondurur():
+    session = {"global_date_picker": (datetime.date(2026, 2, 1), datetime.date(2026, 2, 28))}
+    assert resolve_global_date_range(session, datetime.date(2026, 1, 1), datetime.date(2026, 12, 31)) == (
+        datetime.date(2026, 2, 1), datetime.date(2026, 2, 28),
+    )
+
+
+def test_ikisi_de_yokken_fallback_doner():
+    assert resolve_global_date_range({}, datetime.date(2026, 1, 1), datetime.date(2026, 12, 31)) == (
+        datetime.date(2026, 1, 1), datetime.date(2026, 12, 31),
+    )
+
+
+def test_veri_disi_yil_kirpilmadan_aynen_doner():
+    # 2025 seçildiğinde sessizce 2026'ya düşülmez (clamp yok).
+    session = {
+        "global_start_date": datetime.date(2025, 1, 1),
+        "global_end_date": datetime.date(2025, 12, 31),
+    }
+    assert resolve_global_date_range(session, datetime.date(2026, 1, 1), datetime.date(2026, 11, 30)) == (
+        datetime.date(2025, 1, 1), datetime.date(2025, 12, 31),
+    )
+
+
+def test_ters_aralik_normalize_edilir():
+    session = {
+        "global_start_date": datetime.date(2026, 4, 30),
+        "global_end_date": datetime.date(2026, 4, 1),
+    }
+    assert resolve_global_date_range(session) == (datetime.date(2026, 4, 1), datetime.date(2026, 4, 30))
+
+
+def test_yat_sayfasi_mukerrer_widget_kaldirilmis_global_ssot_kullanir():
+    from pathlib import Path
+    src = (Path(__file__).resolve().parent.parent / "views" / "16_YAT_Talimat_Kayiplari.py").read_text(encoding="utf-8")
+    assert "yat_sel_tarih" not in src
+    assert "resolve_global_date_range" in src
+    assert "global_date_picker" in src
+    assert "Santal" not in src
+    assert "uyan talimat kaydı bulunamadı" in src

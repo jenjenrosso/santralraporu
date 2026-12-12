@@ -27,6 +27,8 @@ from theme import inject_corporate_css, render_page_header, render_section_heade
 from config.data_paths import oku_ortak
 from services.curtailment_service import load_reconciled_curtailment_dataframe
 
+from utils.date_filter_store import resolve_global_date_range
+
 logger = logging.getLogger(__name__)
 
 inject_corporate_css()
@@ -114,8 +116,15 @@ if not zengin:
     )
 
 # ------------------------------------------------------------------- filtreler
+# SSOT: tarih aralığı YALNIZCA sol menüdeki global filtreden gelir
+# (`global_date_picker` veya `global_start_date`/`global_end_date`).
+# Bu sayfada mükerrer `st.date_input` YOKTUR; global filtre değişince
+# aşağıdaki aralık aynen uyar (veri sınırlarına kırpma yapılmaz).
+min_t = df["start_dt"].min().date()
+max_t = df["start_dt"].max().date()
+start_d, end_d = resolve_global_date_range(st.session_state, min_t, max_t)
 with st.expander("🔎 Filtreler", expanded=True):
-    c1, c2, c3, c4 = st.columns([2.2, 1.8, 1.6, 1.8])
+    c1, c2, c3 = st.columns([2.6, 1.5, 1.7])
 
     santraller = sorted([s for s in df["sheet_name"].dropna().unique()])
     with c1:
@@ -124,32 +133,11 @@ with st.expander("🔎 Filtreler", expanded=True):
             key="yat_sel_santral",
         )
     with c2:
-        min_t = df["start_dt"].min().date()
-        max_t = df["start_dt"].max().date()
-        # Varsayılan aralık global tarih filtresinden başlar (veriye kırpılır).
-        _gdef = st.session_state.get('global_date_picker')
-        _init_range = (min_t, max_t)
-        try:
-            if isinstance(_gdef, (tuple, list)) and len(_gdef) >= 2 and _gdef[0] and _gdef[1]:
-                _gs = max(pd.Timestamp(_gdef[0]).date(), min_t)
-                _ge = min(pd.Timestamp(_gdef[1]).date(), max_t)
-                if _gs <= _ge:
-                    _init_range = (_gs, _ge)
-        except Exception:
-            pass
-        tarih_aralik = st.date_input(
-            "Tarih Aralığı:",
-            value=_init_range,
-            format="DD.MM.YYYY",
-            key="yat_sel_tarih",
-            help="Veriden bağımsız olarak istediğiniz başlangıç ve bitiş tarihini seçebilirsiniz.",
-        )
-    with c3:
         turler = ["Tümü"]
         if "talimat_turu" in df.columns:
             turler += sorted([t for t in df["talimat_turu"].dropna().unique() if str(t).strip()])
         sec_tur = st.selectbox("Talimat Türü:", turler, key="yat_sel_tur")
-    with c4:
+    with c3:
         hesap_modu = st.selectbox(
             "Kayıp Hesap Modu:",
             ["Net (Majör Çakışma Düşülmüş)", "Brüt (Ham Kayıt)"],
@@ -182,15 +170,19 @@ with st.expander("ℹ️ Veri Kaynağı"):
 k = df.copy()
 if sec_santral:
     k = k[k["sheet_name"].isin(sec_santral)]
-if isinstance(tarih_aralik, (tuple, list)) and len(tarih_aralik) == 2:
-    _b = pd.to_datetime(tarih_aralik[0])
-    _s = pd.to_datetime(tarih_aralik[1]) + pd.Timedelta(days=1)
+if start_d is not None and end_d is not None:
+    _b = pd.Timestamp(start_d)
+    _s = pd.Timestamp(end_d) + pd.Timedelta(days=1)
     k = k[(k["start_dt"] >= _b) & (k["start_dt"] < _s)]
 if sec_tur != "Tümü" and "talimat_turu" in k.columns:
     k = k[k["talimat_turu"].astype(str) == sec_tur]
 
 if k.empty:
-    st.warning("Seçilen filtrelere uyan talimat kaydı bulunamadı.")
+    try:
+        _aralik_bilgi = f" ({start_d:%d.%m.%Y} – {end_d:%d.%m.%Y})"
+    except Exception:
+        _aralik_bilgi = ""
+    st.warning(f"Seçilen filtrelere ve tarih aralığına{_aralik_bilgi} uyan talimat kaydı bulunamadı.")
     st.stop()
 
 # ------------------------------------------------------------------------ KPI
@@ -249,7 +241,7 @@ if kayip_col:
     fig1 = px.bar(
         g, x="sheet_name", y="kayip_mwh",
         hover_data={"sure_saat": ":.0f", "adet": True},
-        labels={"sheet_name": "Santal", "kayip_mwh": "Talimat Kaybı (MWh)"},
+        labels={"sheet_name": "Santral", "kayip_mwh": "Talimat Kaybı (MWh)"},
         color="kayip_mwh", color_continuous_scale="Reds",
     )
     fig1.update_layout(height=340, margin=dict(t=10, b=10, l=10, r=10),
@@ -263,7 +255,7 @@ if kayip_col:
                             aggfunc="sum", fill_value=0).reset_index()
     if not ay_g.empty:
         fig2 = px.bar(ay_g, x="ay", y=[c for c in ay_g.columns if c != "ay"],
-                      labels={"ay": "Ay", "value": "Kayıp (MWh)", "variable": "Santal"})
+                      labels={"ay": "Ay", "value": "Kayıp (MWh)", "variable": "Santral"})
         fig2.update_layout(height=380, barmode="stack", margin=dict(t=10, b=10, l=10, r=10),
                             xaxis_title=None)
         st.plotly_chart(fig2, width="stretch")

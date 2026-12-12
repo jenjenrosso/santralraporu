@@ -179,6 +179,50 @@ def clamp_date_range(
     return clamped
 
 
+def resolve_global_date_range(session, fallback_start=None, fallback_end=None):
+    """Sol menü global tarih filtresini tek kaynaktan okur (saf; Streamlit yok).
+
+    Öncelik: `global_start_date` + `global_end_date` ikisi de doluysa onlar;
+    değilse 2 elemanlı `global_date_picker` (tuple/list) iki ucu doluysa o;
+    ikisi de yoksa `(fallback_start, fallback_end)`.
+
+    `start > end` gelirse normalize edilir `(end, start)`. VERİ SINIRLARINA
+    KIRPMA YAPILMAZ: veri dışı bir yıl/ay seçildiğinde sessizce başka bir
+    yıla düşülmez, seçim aynen döndürülür (boş sonuç + uyarı üretilir).
+    """
+    def _to_date(v):
+        if v is None:
+            return None
+        if isinstance(v, _datetime.datetime):
+            return v.date()
+        if isinstance(v, _datetime.date):
+            return v
+        try:
+            return _datetime.date.fromisoformat(str(v).strip()[:10])
+        except Exception:
+            return None
+
+    try:
+        _gs = session.get("global_start_date") if hasattr(session, "get") else None
+        _ge = session.get("global_end_date") if hasattr(session, "get") else None
+    except Exception:
+        _gs, _ge = None, None
+    s, e = _to_date(_gs), _to_date(_ge)
+    if s is None or e is None:
+        s, e = None, None
+        try:
+            _p = session.get("global_date_picker") if hasattr(session, "get") else None
+        except Exception:
+            _p = None
+        if isinstance(_p, (tuple, list)) and len(_p) >= 2 and _p[0] and _p[1]:
+            s, e = _to_date(_p[0]), _to_date(_p[1])
+    if s is None or e is None:
+        return (fallback_start, fallback_end)
+    if s > e:
+        s, e = e, s
+    return (s, e)
+
+
 def resolve_plant_switch_range(
     session: Dict[str, Any],
     presets_by_mode: Dict[str, Tuple[Any, Any]],
