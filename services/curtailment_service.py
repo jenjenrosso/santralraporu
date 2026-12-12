@@ -74,11 +74,43 @@ def load_curtailment_dataframe() -> pd.DataFrame:
         return pd.DataFrame()
 
 
+def _event_mtimes_sig() -> str:
+    """İlgili rüzgâr santrallerinin event.parquet mtime parmak izi (önbellek anahtarı)."""
+    import hashlib
+
+    try:
+        from config.plant_registry import list_plants
+        from config.data_paths import oku_event
+    except Exception:
+        return ""
+    parts = []
+    try:
+        for p in list_plants():
+            pid = str((p or {}).get("id", "") or "").strip()
+            if not pid:
+                continue
+            try:
+                ep = str(oku_event(pid))
+            except Exception:
+                continue
+            if os.path.exists(ep):
+                try:
+                    parts.append(f"{pid}={os.path.getmtime(ep):.0f}")
+                except OSError:
+                    continue
+    except Exception:
+        return ""
+    if not parts:
+        return ""
+    return hashlib.sha1("|".join(sorted(parts)).encode("utf-8")).hexdigest()[:16]
+
+
 def load_reconciled_curtailment_dataframe() -> pd.DataFrame:
     """
     Tüm talimat kayıtlarını aktif/geçmiş majör komponent duruşlarıyla 2 kademeli
     (SCADA + Güç Eğrisi → MW Ağırlıklı Oran) uzlaştırılmış olarak (mtime önbellekli) döner.
     Ham brüt sütunlar korunur; ek olarak `major_cakisma_dusum_mwh` ve `net_talimat_kayip_mwh` eklenir.
+    Normal arıza/bakım düşümü (`include_routine_faults=True`) dahildir.
     """
     from services.curtailment_major_reconciler import load_reconciled_curtailment_cached
 
@@ -92,7 +124,7 @@ def load_reconciled_curtailment_dataframe() -> pd.DataFrame:
         wal_path = m_path + "-wal"
         if os.path.exists(wal_path):
             m_mtime = max(m_mtime, os.path.getmtime(wal_path))
-        return load_reconciled_curtailment_cached(p_path, c_mtime, m_path, m_mtime)
+        return load_reconciled_curtailment_cached(p_path, c_mtime, m_path, m_mtime, _event_mtimes_sig())
     except Exception as exc:
         logger.warning("Majör-talimat uzlaştırması atlandı, ham veri dönülüyor: %s", exc)
         return load_curtailment_dataframe()
@@ -490,6 +522,89 @@ def add_curtailment_entry(
 
     clear_curtailment_caches()
     return True, f"'{santral_adi}' için {duration_hours:.1f} saatlik {talimat_turu} talimatı başarıyla kaydedildi."
+
+
+def update_curtailment_entry(
+    index: int,
+    santral_adi: str,
+    start_dt: datetime.datetime,
+    end_dt: datetime.datetime,
+    talimat_turu: str,
+    kayip_mwh: float = 0.0,
+    kgup_mwh: float = 0.0,
+    talimat_mwh: float = 0.0,
+    possible_power_mwh: float = 0.0,
+    osos_uretim_mwh: float = 0.0,
+    aciklama: str = "",
+    duzenleyen_kullanici: str = "Saha Operatörü"
+) -> Tuple[bool, str]:
+    """Mevcut bir kısıntı/derate kaydını yerinde günceller (satır sayısı değişmez).
+
+    Doğrulamalar `add_curtailment_entry` ile birebir aynıdır; satır aynı kanonik
+    sütun şemasıyla yazılır, `kaynak` alanı `web_form_edit (...)` damgalanır
+    (Excel yenilemesinde `web_form*` koruma kalkanı korur).
+    """
+    p_path = get_parquet_path()
+    df = load_curtailment_dataframe()
+    if df.empty or index < 0 or index >= len(df):
+        return False, "Düzenlenecek kayıt bulunamadı."
+    if not santral_adi:
+        return False, "Santral adı boş olamaz."
+    if start_dt >= end_dt:
+        return False, "Bitiş zamanı başlangıç zamanından sonra olmalıdır."
+    if (end_dt - start_dt).total_seconds() > 3600.0 + 1e-6:
+        return False, "Talimat süresi en fazla 1 saat (60 dk) olabilir. 1 saati aşan talimatları saatlik dilimler halinde giriniz."
+    if talimat_turu not in VALID_TALIMAT_TURLERI and not talimat_turu.strip():
+        return False, "Geçerli bir talimat türü seçilmelidir."
+
+    _backup_parquet(p_path)
+
+    s_dt = pd.to_datetime(start_dt)
+    e_dt = pd.to_datetime(end_dt)
+    duration_hours = max(0.1, (e_dt - s_dt).total_seconds() / 3600.0)
+
+    tur_n = _norm_talimat_turu(talimat_turu)
+    yat_val = talimat_mwh if "yat" in tur_n else None
+    enerji_val = talimat_mwh if any(k in tur_n for k in ("enerji ticaret", "curtailment", "derate", "kisinti", "kisit")) else None
+    yal_val = talimat_mwh if "yal" in tur_n else None
+
+    pos_val = float(possible_power_mwh) if possible_power_mwh > 0 else (float(kgup_mwh + kayip_mwh) if (kgup_mwh > 0 or kayip_mwh > 0) else None)
+    osos_val = float(osos_uretim_mwh) if osos_uretim_mwh > 0 else (float(max(0.0, kgup_mwh - kayip_mwh)) if (kgup_mwh > 0 and kayip_mwh > 0) else None)
+
+    _eski_uyari = ""
+    try:
+        _eski_uyari = str(df.loc[index, "uyari"]) if "uyari" in df.columns and pd.notna(df.loc[index, "uyari"]) else ""
+    except Exception:
+        _eski_uyari = ""
+    if _eski_uyari.lower() in ("nan", "none"):
+        _eski_uyari = ""
+
+    df.loc[index, "sheet_name"] = str(santral_adi).strip()
+    df.loc[index, "start_dt"] = s_dt
+    df.loc[index, "end_dt"] = e_dt
+    df.loc[index, "tarih"] = int(s_dt.timestamp() * 1_000_000)
+    df.loc[index, "baslangic_saat"] = float(s_dt.hour + s_dt.minute / 60.0)
+    # 23:00-00:00 bitişi 0.0 değil 24.0 kaydedilir.
+    df.loc[index, "bitis_saat"] = float(24.0 if (e_dt.hour == 0 and e_dt.minute == 0 and e_dt.normalize() > s_dt.normalize()) else (e_dt.hour + e_dt.minute / 60.0))
+    df.loc[index, "possible_power_mwh"] = pos_val
+    df.loc[index, "kgup_mwh"] = float(kgup_mwh) if kgup_mwh > 0 else None
+    df.loc[index, "yat_talimati_mwh"] = yat_val
+    df.loc[index, "enerji_ticaret_curtailment_mwh"] = enerji_val
+    df.loc[index, "yal_talimati_mwh"] = yal_val
+    df.loc[index, "osos_uretim_mwh"] = osos_val
+    df.loc[index, "talimat_suresi_saat"] = round(duration_hours, 2)
+    df.loc[index, "saatlik_kayip_mwh"] = float(kayip_mwh) if kayip_mwh > 0 else None
+    df.loc[index, "yat_kgup_orani"] = f"Talimat: {talimat_mwh:.1f} MW" if talimat_mwh > 0 else "Manuel / EPİAŞ Otomasyon"
+    df.loc[index, "uyari"] = str(aciklama).strip() if str(aciklama or "").strip() else (_eski_uyari or f"Düzenleyen: {duzenleyen_kullanici}")
+    df.loc[index, "talimat_turu"] = str(talimat_turu).strip()
+    df.loc[index, "kaynak"] = f"web_form_edit ({duzenleyen_kullanici})"
+
+    df = df.sort_values(by=["start_dt", "sheet_name"]).reset_index(drop=True)
+    from infrastructure.parquet_store import save_parquet_atomic
+    save_parquet_atomic(df, p_path)
+
+    clear_curtailment_caches()
+    return True, f"'{santral_adi}' için {s_dt:%d.%m %H:%M}-{e_dt:%H:%M} talimatı güncellendi."
 
 
 def delete_curtailment_entry(index: int) -> Tuple[bool, str]:

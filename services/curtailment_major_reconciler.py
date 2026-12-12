@@ -243,6 +243,218 @@ def _merge_intervals_ns(intervals: List[Tuple[int, int, Optional[float]]]) -> Li
     return merged
 
 
+def _subtract_intervals_ns(
+    base_ivs: List[Tuple[int, int]],
+    subtract_ivs: List[Tuple[int, int]],
+) -> List[Tuple[int, int]]:
+    """Birleşmiş `base_ivs` nanosecond aralık listesinden çakışan `subtract_ivs`
+    aralıklarını matematiksel olarak çıkarır (tam kapsam, kısmi kırpma, ortadan
+    bölme, ayrık aralıklar). Sonuç sıralı ve çakışmasızdır."""
+    base = sorted([(int(s), int(e)) for s, e, *_r in (base_ivs or []) if int(e) > int(s)])
+    subs = sorted([(int(s), int(e)) for s, e, *_r in (subtract_ivs or []) if int(e) > int(s)])
+    if not base:
+        return []
+    if not subs:
+        return base
+    merged_subs: List[Tuple[int, int]] = []
+    for s, e in subs:
+        if merged_subs and s <= merged_subs[-1][1]:
+            merged_subs[-1] = (merged_subs[-1][0], max(merged_subs[-1][1], e))
+        else:
+            merged_subs.append((s, e))
+    out: List[Tuple[int, int]] = []
+    for bs, be in base:
+        cur = bs
+        for ss, se in merged_subs:
+            if se <= cur:
+                continue
+            if ss >= be:
+                break
+            if ss > cur:
+                out.append((cur, min(ss, be)))
+            cur = max(cur, se)
+            if cur >= be:
+                break
+        if cur < be:
+            out.append((cur, be))
+    return out
+
+
+# Normal arıza/bakım düşümünden HARİÇ tutulacak belirsiz uzaktan/operatör
+# durdurma metinleri (case-insensitive alt-string; YAT kendini-silme koruması).
+_ROUTINE_EXCLUDE_TEXTS = (
+    "pause over rcs",
+    "stop by opc",
+    "stop by operator",
+    "hmi wtg manual stop",
+    "hmi wtg customer stop",
+    "remote stop - owner",
+    "windturbine stop",
+    "windturbine pause",
+    "remote pow=0",
+    "demand to stop by an external device",
+    "bat shield",
+)
+
+
+def _is_deductible_routine_event_mask(df_ev: pd.DataFrame) -> np.ndarray:
+    """Gerçek elektriksel/mekanik arıza, şebeke gerilim/frekans arızası ve
+    planlı/plansız bakımları True işaretler; YAT/RCS/mikro/belirsiz durdurmaları hariç tutar."""
+    import numpy as _np
+
+    if df_ev is None or getattr(df_ev, "empty", True):
+        return _np.zeros(0, dtype=bool)
+    n = len(df_ev)
+    if "Category" not in df_ev.columns:
+        return _np.zeros(n, dtype=bool)
+
+    txt_col = "Event text" if "Event text" in df_ev.columns else ("Event" if "Event" in df_ev.columns else None)
+    if txt_col is None:
+        txt = pd.Series("", index=df_ev.index, dtype=object)
+    else:
+        txt = df_ev[txt_col].fillna("").astype(str)
+    tlow = txt.str.lower()
+    excl_text = _np.zeros(n, dtype=bool)
+    for _pat in _ROUTINE_EXCLUDE_TEXTS:
+        try:
+            excl_text |= tlow.str.contains(_pat, na=False).to_numpy(dtype=bool)
+        except Exception:
+            continue
+    try:
+        excl_text |= (tlow.str.strip() == "pause").to_numpy(dtype=bool)
+    except Exception:
+        pass
+
+    # Süresi 60 sn'nin altındaki mikro olaylar hariç
+    micro = _np.zeros(n, dtype=bool)
+    try:
+        _dur_col = next((c for c in df_ev.columns if "duration" in str(c).lower()), None)
+        if _dur_col is not None:
+            _lc = str(_dur_col).lower()
+            if "min" in _lc:
+                _dur_s = pd.to_numeric(df_ev[_dur_col], errors="coerce").to_numpy(dtype=float) * 60.0
+            elif "hour" in _lc or "saat" in _lc:
+                _dur_s = pd.to_numeric(df_ev[_dur_col], errors="coerce").to_numpy(dtype=float) * 3600.0
+            else:
+                _dur_s = pd.to_numeric(
+                    pd.to_timedelta(df_ev[_dur_col].astype(str), errors="coerce").dt.total_seconds(),
+                    errors="coerce",
+                ).to_numpy(dtype=float)
+            micro = np.isfinite(_dur_s) & (_dur_s < 60.0)
+    except Exception:
+        pass
+
+    # YAT / RCS / TEİAŞ talimatı olan TÜM olaylar hariç (kendini-silme koruması)
+    try:
+        from domain.enums import is_yat_dispatch_event_mask
+        _is_yat = np.asarray(is_yat_dispatch_event_mask(df_ev), dtype=bool)
+        if len(_is_yat) != n:
+            _is_yat = _np.zeros(n, dtype=bool)
+    except Exception:
+        _is_yat = _np.zeros(n, dtype=bool)
+
+    return ~(excl_text | micro | _is_yat)
+
+
+def _routine_event_time_cols(columns) -> Tuple[Optional[str], Optional[str], Optional[str], Optional[str], Optional[str]]:
+    """Event tablosundan (turbin, baslangic, bitis, kategori, metin) kolon adlarını çözer."""
+    cols = list(columns)
+    turb_col = next((c for c in cols if str(c).lower() in ("turbine", "türbin", "turbin")), None)
+    tf = next((c for c in cols if "time from" in str(c).lower() or str(c).lower().strip() in ("start", "baslangic")), None)
+    if tf is None:
+        tf = next((c for c in cols if "start" in str(c).lower() and "dt" not in str(c).lower()), None)
+    tt = next((c for c in cols if "time to" in str(c).lower() or str(c).lower().strip() in ("end", "bitis")), None)
+    if tt is None:
+        tt = next((c for c in cols if "end" in str(c).lower() and "dt" not in str(c).lower()), None)
+    cat_col = next((c for c in cols if str(c).lower() == "category" or "kategori" in str(c).lower()), None)
+    txt_col = next((c for c in cols if str(c) == "Event text"), None)
+    if txt_col is None:
+        txt_col = next((c for c in cols if str(c).lower() == "event"), None)
+    return turb_col, tf, tt, cat_col, txt_col
+
+
+def _build_routine_recs(df_ev: pd.DataFrame) -> List[Dict[str, Any]]:
+    """Düşülebilir normal arıza/bakım olaylarından plant-içi rec listesi üretir."""
+    recs: List[Dict[str, Any]] = []
+    if df_ev is None or getattr(df_ev, "empty", True):
+        return recs
+    turb_col, tf, tt, _cat, _txt = _routine_event_time_cols(df_ev.columns)
+    if not turb_col or not tf or not tt:
+        return recs
+    try:
+        keep = np.asarray(_is_deductible_routine_event_mask(df_ev), dtype=bool)
+        if len(keep) != len(df_ev):
+            return recs
+        sub = df_ev.iloc[keep]
+        if sub.empty:
+            return recs
+        s_s = pd.to_datetime(sub[tf], errors="coerce")
+        e_s = pd.to_datetime(sub[tt], errors="coerce")
+        ok = s_s.notna() & e_s.notna() & (e_s > s_s)
+        for t, sv, ev_ in zip(
+            sub.loc[ok, turb_col].astype(str).str.strip().to_numpy(),
+            _series_to_ns(s_s.loc[ok]),
+            _series_to_ns(e_s.loc[ok]),
+        ):
+            if not t:
+                continue
+            recs.append({"turbine": t, "start_ns": int(sv), "end_ns": int(ev_)})
+    except Exception as exc:
+        logger.debug("Rutin arıza rec listesi atlandı: %s", exc)
+    return recs
+
+
+def _load_routine_fault_index(
+    plant_ids: List[str],
+    min_ts: pd.Timestamp,
+    max_ts: pd.Timestamp,
+) -> Dict[str, List[Dict[str, Any]]]:
+    """Yalnızca çakışan rüzgâr santrallerinin `event.parquet` dosyalarından dar
+    sütunları okuyup düşülebilir normal arıza/bakım rec listesi döner.
+    Dosya yoksa veya o tarihte event yoksa sessizce boş döner (uydurma yok)."""
+    index: Dict[str, List[Dict[str, Any]]] = {}
+    try:
+        lo = pd.Timestamp(min_ts) - pd.Timedelta(days=1)
+        hi = pd.Timestamp(max_ts) + pd.Timedelta(days=1)
+    except Exception:
+        return index
+    if pd.isna(lo) or pd.isna(hi) or hi <= lo:
+        return index
+    try:
+        import pyarrow.parquet as pq
+        from config.data_paths import oku_event
+    except Exception:
+        return index
+    for pid in dict.fromkeys([str(p) for p in (plant_ids or []) if str(p).strip()]):
+        try:
+            epath = str(oku_event(pid))
+        except Exception:
+            continue
+        if not os.path.exists(epath):
+            continue
+        try:
+            pf = pq.ParquetFile(epath)
+            cols = pf.schema.names
+            turb_col, tf, tt, _cat, _txt = _routine_event_time_cols(cols)
+            if not turb_col or not tf or not tt:
+                continue
+            need = [c for c in [turb_col, tf, tt, _cat, _txt] if c]
+            df = pd.read_parquet(epath, columns=need, use_threads=False)
+            if df.empty:
+                continue
+            s_s = pd.to_datetime(df[tf], errors="coerce")
+            e_s = pd.to_datetime(df[tt], errors="coerce")
+            df = df[s_s.notna() & e_s.notna() & (s_s >= lo) & (e_s <= hi) & (e_s > s_s)]
+            if df.empty:
+                continue
+            recs = _build_routine_recs(df)
+            if recs:
+                index[pid] = recs
+        except Exception as exc:
+            logger.debug("Rutin arıza event okuma atlandı (%s): %s", pid, exc)
+    return index
+
+
 def _prepare_major_index(
     df_major: pd.DataFrame,
     now_dt: Optional[datetime.datetime] = None,
@@ -290,6 +502,8 @@ def reconcile_curtailment_with_major_downtimes(
     df_major: Optional[pd.DataFrame] = None,
     now_dt: Optional[datetime.datetime] = None,
     use_scada: bool = True,
+    include_routine_faults: bool = False,
+    routine_events_by_plant: Optional[Dict[str, pd.DataFrame]] = None,
 ) -> pd.DataFrame:
     """
     Verilen talimat DataFrame'ine (ham sütunları ASLA bozmadan) aşağıdaki sütunları ekler:
@@ -300,6 +514,17 @@ def reconcile_curtailment_with_major_downtimes(
     - `major_cakisma_dusum_mwh` (float): Çift sayımı önlemek için brüt talimat kaybından düşülen pay (MWh)
     - `net_talimat_kayip_mwh` (float): Mükerrerlikten arındırılmış net talimat kaybı (MWh)
     - `major_hesap_yontemi` (str): "Çakışma Yok" | "SCADA" | "MW Oranı" | "SCADA + MW Oranı"
+    - `ariza_aktif_turbin_sayisi` (int) / `ariza_aktif_turbinler` (str):
+      Normal arıza/bakım çakışma türbinleri (majör kapsamı `_subtract_intervals_ns`
+      ile çıkarılır — aynı türbin/saat ASLA iki kez düşülmez)
+    - `ariza_cakisma_dusum_mwh` (float): `min(kalan_brüt, rutin_potansiyel)` normal arıza düşümü
+    - `toplam_cakisma_dusum_mwh` (float): `major + ariza` toplam düşüm
+    - `net_tam_talimat_kayip_mwh` (float): `max(0, brüt - major - ariza)` tam net kayıp
+    - `ariza_hesap_yontemi` (str): "Çakışma Yok" | "SCADA" | "MW Oranı" | "SCADA + MW Oranı"
+
+    `include_routine_faults=False` ve `routine_events_by_plant=None` iken eski
+    7 sütun BİREBİR korunur; yeni sütunlar 0 / `"Çakışma Yok"` /
+    `net_tam = net` olarak üretilir.
     """
     if df_curtailment is None or df_curtailment.empty:
         return df_curtailment
@@ -336,6 +561,14 @@ def reconcile_curtailment_with_major_downtimes(
     dusum_mwh_arr = np.zeros(n_rows, dtype=np.float64)
     net_loss_arr = brut_loss.copy()
     yontem_arr = ["Çakışma Yok"] * n_rows
+    # Normal arıza/bakım düşümü dizileri (rutin kapalıysa varsayılanlarda kalır)
+    ariza_sayisi = np.zeros(n_rows, dtype=np.int32)
+    ariza_turbinler = [""] * n_rows
+    ariza_dusum_arr = np.zeros(n_rows, dtype=np.float64)
+    toplam_dusum_arr = np.zeros(n_rows, dtype=np.float64)
+    net_tam_arr = brut_loss.copy()
+    ariza_yontem_arr = ["Çakışma Yok"] * n_rows
+    rutin_dokundu = np.zeros(n_rows, dtype=bool)
 
     if df_major is None:
         try:
@@ -346,7 +579,10 @@ def reconcile_curtailment_with_major_downtimes(
             df_major = pd.DataFrame()
 
     major_by_plant = _prepare_major_index(df_major, now_dt=now_dt)
-    if not major_by_plant:
+    # Rutin modu kapalıysa ve majör kayıt yoksa varsayılanlarla dön.
+    # Rutin mod açıksa majör kaydı olmasa da rutin çakışmalar işlenir.
+    routine_mode = bool(include_routine_faults) or (routine_events_by_plant is not None)
+    if not major_by_plant and not routine_mode:
         out["major_aktif_turbin_sayisi"] = aktif_sayisi
         out["major_aktif_turbinler"] = aktif_turbinler
         out["major_potansiyel_mwh"] = major_pot_mwh_arr
@@ -354,6 +590,12 @@ def reconcile_curtailment_with_major_downtimes(
         out["major_cakisma_dusum_mwh"] = dusum_mwh_arr
         out["net_talimat_kayip_mwh"] = np.round(net_loss_arr, 2)
         out["major_hesap_yontemi"] = yontem_arr
+        out["ariza_aktif_turbin_sayisi"] = ariza_sayisi
+        out["ariza_aktif_turbinler"] = ariza_turbinler
+        out["ariza_cakisma_dusum_mwh"] = ariza_dusum_arr
+        out["toplam_cakisma_dusum_mwh"] = toplam_dusum_arr
+        out["net_tam_talimat_kayip_mwh"] = np.round(net_loss_arr, 2)
+        out["ariza_hesap_yontemi"] = ariza_yontem_arr
         return out
 
     # Sheet -> (plant_id, plant_capacity_mw) önbelleği
@@ -369,7 +611,30 @@ def reconcile_curtailment_with_major_downtimes(
     valid_dt_mask = s_dt_s.notna().to_numpy() & e_dt_s.notna().to_numpy()
 
     row_overlaps: Dict[int, Tuple[str, float, Dict[str, List[Tuple[int, int, Optional[float]]]]]] = {}
+    routine_overlaps: Dict[int, Tuple[str, float, Dict[str, List[Tuple[int, int]]]]] = {}
     scada_requests: Dict[str, Tuple[set, int, int]] = {}
+
+    # Normal arıza/bakım indeksi (rutin mod açıksa): verilen sözlükten ya da
+    # ilgili santrallerin event.parquet dosyalarından tek seferde kurulur.
+    routine_index: Dict[str, List[Dict[str, Any]]] = {}
+    if routine_mode:
+        if routine_events_by_plant is not None:
+            try:
+                for _rpid, _rdf in (routine_events_by_plant or {}).items():
+                    _recs = _build_routine_recs(_rdf)
+                    if _recs:
+                        routine_index[str(_rpid)] = _recs
+            except Exception as exc:
+                logger.debug("Rutin event sözlüğü atlandı: %s", exc)
+        else:
+            try:
+                _pids = sorted({pid for pid, _cap in sheet_map.values() if pid})
+                if _pids and bool(valid_dt_mask.any()):
+                    _gmin = pd.Timestamp(int(np.min(s_ns_arr[valid_dt_mask])))
+                    _gmax = pd.Timestamp(int(np.max(e_ns_arr[valid_dt_mask])))
+                    routine_index = _load_routine_fault_index(_pids, _gmin, _gmax)
+            except Exception as exc:
+                logger.debug("Rutin arıza indeksi atlandı: %s", exc)
 
     for i in range(n_rows):
         if not valid_dt_mask[i]:
@@ -379,11 +644,11 @@ def reconcile_curtailment_with_major_downtimes(
         if e_ns <= s_ns:
             continue
         pid, plant_cap_mw = sheet_map.get(sheet_names[i], (None, 0.0))
-        if not pid or pid not in major_by_plant:
+        if not pid:
             continue
 
         by_turb: Dict[str, List[Tuple[int, int, Optional[float]]]] = {}
-        for m in major_by_plant[pid]:
+        for m in major_by_plant.get(pid, []):
             if m["start_ns"] < e_ns and m["end_ns"] > s_ns:
                 ov_s = max(s_ns, m["start_ns"])
                 ov_e = min(e_ns, m["end_ns"])
@@ -400,7 +665,26 @@ def reconcile_curtailment_with_major_downtimes(
                     t_set.update(by_turb.keys())
                     scada_requests[pid] = (t_set, min(cur_min, s_ns), max(cur_max, e_ns))
 
-    if not row_overlaps:
+        # Normal arıza/bakım çakışması (majörden bağımsız; majör kapsamı 3. geçişte çıkarılır)
+        if routine_mode and routine_index and pid and pid in routine_index:
+            r_by_turb: Dict[str, List[Tuple[int, int]]] = {}
+            for r in routine_index[pid]:
+                if r["start_ns"] < e_ns and r["end_ns"] > s_ns:
+                    ov_s = max(s_ns, r["start_ns"])
+                    ov_e = min(e_ns, r["end_ns"])
+                    if ov_e > ov_s:
+                        r_by_turb.setdefault(r["turbine"], []).append((ov_s, ov_e))
+            if r_by_turb:
+                routine_overlaps[i] = (pid, plant_cap_mw, r_by_turb)
+                if use_scada:
+                    if pid not in scada_requests:
+                        scada_requests[pid] = (set(r_by_turb.keys()), s_ns, e_ns)
+                    else:
+                        t_set, cur_min, cur_max = scada_requests[pid]
+                        t_set.update(r_by_turb.keys())
+                        scada_requests[pid] = (t_set, min(cur_min, s_ns), max(cur_max, e_ns))
+
+    if not row_overlaps and not routine_overlaps:
         out["major_aktif_turbin_sayisi"] = aktif_sayisi
         out["major_aktif_turbinler"] = aktif_turbinler
         out["major_potansiyel_mwh"] = major_pot_mwh_arr
@@ -408,6 +692,12 @@ def reconcile_curtailment_with_major_downtimes(
         out["major_cakisma_dusum_mwh"] = dusum_mwh_arr
         out["net_talimat_kayip_mwh"] = np.round(net_loss_arr, 2)
         out["major_hesap_yontemi"] = yontem_arr
+        out["ariza_aktif_turbin_sayisi"] = ariza_sayisi
+        out["ariza_aktif_turbinler"] = ariza_turbinler
+        out["ariza_cakisma_dusum_mwh"] = ariza_dusum_arr
+        out["toplam_cakisma_dusum_mwh"] = toplam_dusum_arr
+        out["net_tam_talimat_kayip_mwh"] = np.round(net_loss_arr, 2)
+        out["ariza_hesap_yontemi"] = ariza_yontem_arr
         return out
 
     # 2. Geçiş: Çakışan türbinler için güç eğrilerini ve SCADA potansiyel güç serilerini tek seferde hazırla
@@ -469,10 +759,16 @@ def reconcile_curtailment_with_major_downtimes(
                     pot_kw_arr = np.interp(np.nan_to_num(_w_eff, nan=0.0), ws_c, pw_c, left=0.0, right=0.0)
                     scada_pot_cache[(pid, turb)] = (ts_arr, pot_kw_arr)
     else:
+        _need_pc = set()
         for _, (pid, _, by_turb) in row_overlaps.items():
             for turb in by_turb:
-                if (pid, turb) not in pc_cache:
-                    pc_cache[(pid, turb)] = _resolve_turbine_power_curve(pid, turb)
+                _need_pc.add((pid, turb))
+        for _, (pid, _, r_by_turb) in routine_overlaps.items():
+            for turb in r_by_turb:
+                _need_pc.add((pid, turb))
+        for pid, turb in _need_pc:
+            if (pid, turb) not in pc_cache:
+                pc_cache[(pid, turb)] = _resolve_turbine_power_curve(pid, turb)
 
     # 3. Geçiş: Her çakışan satır için 2 kademeli düşümü hesapla
     for i, (pid, plant_cap_mw, by_turb) in row_overlaps.items():
@@ -553,6 +849,71 @@ def reconcile_curtailment_with_major_downtimes(
         elif used_ratio:
             yontem_arr[i] = "MW Oranı"
 
+    # 3b. Geçiş: Normal arıza/bakım düşümü (majör kapsamı çıkarılmış, çift-düşümsüz)
+    for i, (pid, plant_cap_mw, r_by_turb) in routine_overlaps.items():
+        sure_h = float(sure_arr[i])
+        g_pos_mw = float(gross_possible_mw[i]) if np.isfinite(gross_possible_mw[i]) and gross_possible_mw[i] > 0 else 0.0
+        g_loss_mwh = float(brut_loss[i])
+        fallback_base_mw = g_pos_mw if g_pos_mw > 0 else (g_loss_mwh / max(sure_h, 1e-6))
+        _base_major = row_overlaps.get(i)
+        _major_bt = _base_major[2] if _base_major else {}
+        dusum_major = float(dusum_mwh_arr[i])
+
+        r_used_scada = False
+        r_used_ratio = False
+        row_routine_pot_mwh = 0.0
+        r_turbs = []
+        for turb in sorted(r_by_turb.keys()):
+            merged_r = _merge_intervals_ns([(s, e, None) for s, e in r_by_turb[turb]])
+            m_merged = _merge_intervals_ns(_major_bt.get(turb, []))
+            free = _subtract_intervals_ns(
+                [(s, e) for s, e, _ in merged_r],
+                [(s, e) for s, e, _ in m_merged],
+            )
+            if not free:
+                continue
+            _, _, rated_kw = pc_cache.get((pid, turb), (None, None, 0.0))
+            turb_mw = max(0.1, rated_kw / 1000.0)
+            cap_share = min(1.0, turb_mw / plant_cap_mw) if plant_cap_mw > 0 else 0.0
+            sc_pair = scada_pot_cache.get((pid, turb))
+            for ov_s, ov_e in free:
+                ov_h = (ov_e - ov_s) / 3.6e12  # nanosecond -> hour
+                if ov_h <= 0:
+                    continue
+                ov_frac = min(1.0, ov_h / max(sure_h, 1e-6))
+                got_scada = False
+                if sc_pair is not None:
+                    ts_arr, pot_kw_arr = sc_pair
+                    idx_l = int(np.searchsorted(ts_arr, ov_s, side="left"))
+                    idx_r = int(np.searchsorted(ts_arr, ov_e, side="left"))
+                    if idx_r > idx_l:
+                        slice_kw = pot_kw_arr[idx_l:idx_r]
+                        mean_lost_mw = float(np.mean(np.clip(slice_kw, 0.0, None))) / 1000.0
+                        row_routine_pot_mwh += mean_lost_mw * ov_h
+                        r_used_scada = True
+                        got_scada = True
+                if not got_scada:
+                    row_routine_pot_mwh += (fallback_base_mw * cap_share * 1.0) * (sure_h * ov_frac)
+                    r_used_ratio = True
+            r_turbs.append(turb)
+
+        kalan = max(0.0, g_loss_mwh - dusum_major)
+        ariza_raw = min(kalan, row_routine_pot_mwh)
+        ariza_sayisi[i] = len(r_turbs)
+        ariza_turbinler[i] = ", ".join(sorted(r_turbs))
+        ariza_dusum_arr[i] = round(ariza_raw, 2)
+        rutin_dokundu[i] = True
+        if r_used_scada and r_used_ratio:
+            ariza_yontem_arr[i] = "SCADA + MW Oranı"
+        elif r_used_scada:
+            ariza_yontem_arr[i] = "SCADA"
+        elif r_used_ratio:
+            ariza_yontem_arr[i] = "MW Oranı"
+        net_tam_arr[i] = round(max(0.0, g_loss_mwh - dusum_major - ariza_raw), 2)
+
+    toplam_dusum_arr = np.round(dusum_mwh_arr + ariza_dusum_arr, 2)
+    net_tam_arr = np.where(rutin_dokundu, np.round(net_tam_arr, 2), np.round(net_loss_arr, 2))
+
     out["major_aktif_turbin_sayisi"] = aktif_sayisi
     out["major_aktif_turbinler"] = aktif_turbinler
     out["major_potansiyel_mwh"] = major_pot_mwh_arr
@@ -560,6 +921,12 @@ def reconcile_curtailment_with_major_downtimes(
     out["major_cakisma_dusum_mwh"] = dusum_mwh_arr
     out["net_talimat_kayip_mwh"] = np.round(net_loss_arr, 2)
     out["major_hesap_yontemi"] = yontem_arr
+    out["ariza_aktif_turbin_sayisi"] = ariza_sayisi
+    out["ariza_aktif_turbinler"] = ariza_turbinler
+    out["ariza_cakisma_dusum_mwh"] = ariza_dusum_arr
+    out["toplam_cakisma_dusum_mwh"] = toplam_dusum_arr
+    out["net_tam_talimat_kayip_mwh"] = net_tam_arr
+    out["ariza_hesap_yontemi"] = ariza_yontem_arr
     return out
 
 
@@ -605,22 +972,87 @@ def preview_single_interval_major_overlap(
     }
 
 
+def _is_hydro_sheet(sheet_name: Any, plant_id: Optional[str]) -> bool:
+    """HES/Aksu/YAHES eleme (anomali dedektörü yalnızca rüzgâr santrallerine bakar)."""
+    _s = _ascii_fold(sheet_name)
+    _p = _ascii_fold(plant_id)
+    return any(k in _s or k in _p for k in ("hes", "hpp", "hidro"))
+
+
+def detect_curtailment_capacity_anomalies(df_curt: pd.DataFrame) -> pd.DataFrame:
+    """Kurulu gücü aşan şüpheli talimat satırlarını özetler (veri değiştirilmez).
+
+    Kurulu gücü bilinen rüzgâr santrallerinde
+    `saatlik_kayip_mwh > cap_mw * max(sure_saat, 1.0) * 1.15` koşulunu aşan
+    satırlar (örn. kWh->MWh birim hatası) uyarı için döndürülür.
+    """
+    cols = ["sheet_name", "plant_id", "start_dt", "saatlik_kayip_mwh",
+            "talimat_suresi_saat", "cap_mw", "esik_mwh"]
+    if df_curt is None or getattr(df_curt, "empty", True):
+        return pd.DataFrame(columns=cols)
+    rows = []
+    for _idx, row in df_curt.iterrows():
+        try:
+            loss = float(row.get("saatlik_kayip_mwh", 0) or 0)
+        except (TypeError, ValueError):
+            continue
+        if not np.isfinite(loss) or loss <= 0:
+            continue
+        sheet = str(row.get("sheet_name", "") or "")
+        pid, cap = resolve_plant_identity(sheet)
+        try:
+            cap = float(cap or 0)
+        except (TypeError, ValueError):
+            cap = 0.0
+        if pid is None or not np.isfinite(cap) or cap <= 0:
+            continue
+        if _is_hydro_sheet(sheet, pid):
+            continue
+        try:
+            sure = float(row.get("talimat_suresi_saat", 0) or 0)
+        except (TypeError, ValueError):
+            sure = 0.0
+        if not np.isfinite(sure) or sure <= 0:
+            try:
+                _s = pd.to_datetime(row.get("start_dt"), errors="coerce")
+                _e = pd.to_datetime(row.get("end_dt"), errors="coerce")
+                sure = float((_e - _s).total_seconds() / 3600.0)
+            except Exception:
+                sure = 0.0
+        if not np.isfinite(sure) or sure <= 0:
+            sure = 1.0
+        esik = cap * max(sure, 1.0) * 1.15
+        if loss > esik:
+            rows.append({
+                "sheet_name": sheet,
+                "plant_id": pid,
+                "start_dt": pd.to_datetime(row.get("start_dt"), errors="coerce"),
+                "saatlik_kayip_mwh": loss,
+                "talimat_suresi_saat": round(float(sure), 2),
+                "cap_mw": round(float(cap), 2),
+                "esik_mwh": round(float(esik), 2),
+            })
+    return pd.DataFrame(rows, columns=cols)
+
+
 @safe_cache_data(show_spinner=False, ttl=300, max_entries=4)
 def load_reconciled_curtailment_cached(
     curtailment_path: str,
     curtailment_mtime: float,
     major_db_path: str,
     major_db_mtime: float,
+    event_mtimes_sig: str = "",
 ) -> pd.DataFrame:
     """
-    `curtailment_intervals.parquet` ve `major_downtimes.db` dosya zaman damgalarıyla
-    önbelleklenmiş 2 kademeli çakışma uzlaştırması (~0 ms cache hit).
-    Herhangi bir dosyaya yeni kayıt girildiğinde önbellek otomatik yenilenir.
+    `curtailment_intervals.parquet`, `major_downtimes.db` ve ilgili rüzgâr
+    santrallerinin `event.parquet` dosya zaman damgalarıyla önbelleklenmiş
+    2 kademeli çakışma uzlaştırması (~0 ms cache hit) — normal arıza/bakım
+    düşümü dahil. Herhangi bir dosyaya yeni kayıt girildiğinde önbellek otomatik yenilenir.
     """
-    del curtailment_mtime, major_db_mtime  # cache invalidation keys
+    del curtailment_mtime, major_db_mtime, event_mtimes_sig  # cache invalidation keys
     if not os.path.exists(curtailment_path):
         return pd.DataFrame()
     df_c = pd.read_parquet(curtailment_path)
     df_c["start_dt"] = pd.to_datetime(df_c["start_dt"], errors="coerce")
     df_c["end_dt"] = pd.to_datetime(df_c["end_dt"], errors="coerce")
-    return reconcile_curtailment_with_major_downtimes(df_c, use_scada=True)
+    return reconcile_curtailment_with_major_downtimes(df_c, use_scada=True, include_routine_faults=True)

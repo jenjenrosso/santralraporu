@@ -25,7 +25,7 @@ import streamlit as st
 
 from theme import inject_corporate_css, render_page_header, render_section_header, render_metric_card
 from config.data_paths import oku_ortak
-from services.curtailment_service import load_reconciled_curtailment_dataframe
+from services.curtailment_service import load_reconciled_curtailment_dataframe, clear_curtailment_caches
 
 from utils.date_filter_store import resolve_global_date_range
 
@@ -81,7 +81,8 @@ def _excel_parquet_yenile():
         spec = importlib.util.spec_from_file_location("_yat_builder", script)
         mod = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(mod)
-        tum, _hedef = mod.excel_parquet_uret(mod.Path(mod.oku_ortak(mod.EXCEL_AD)), dry_run=False)
+        tum, _hedef = mod.excel_parquet_uret(mod.Path(oku_ortak(EXCEL_AD)), dry_run=False)
+        clear_curtailment_caches()
         return True, f"{len(tum)} satır parquet'a aktarıldı."
     except Exception as exc:
         logger.exception("YAT parquet yenileme hatası")
@@ -140,10 +141,10 @@ with st.expander("🔎 Filtreler", expanded=True):
     with c3:
         hesap_modu = st.selectbox(
             "Kayıp Hesap Modu:",
-            ["Net (Majör Çakışma Düşülmüş)", "Brüt (Ham Kayıt)"],
+            ["Net (Majör + Normal Arıza Düşülmüş)", "Net (Yalnızca Majör Düşülmüş)", "Brüt (Ham Kayıt)"],
             index=0,
             key="yat_hesap_modu",
-            help="Net mod: Aynı saatte aktif majör duruştaki türbinlerin payını (SCADA → MW Oranı) düşerek mükerrer sayımı önler.",
+            help="Net mod: Aynı saatte aktif majör/normal arıza duruşundaki türbinlerin payını (SCADA → MW Oranı) düşerek mükerrer sayımı önler.",
         )
 
 kaynak_yolu = str(oku_ortak(EXCEL_AD))
@@ -186,44 +187,85 @@ if k.empty:
     st.stop()
 
 # ------------------------------------------------------------------------ KPI
-net_mod = hesap_modu.startswith("Net")
-has_reconciled = ("net_talimat_kayip_mwh" in k.columns) and ("major_cakisma_dusum_mwh" in k.columns)
-kayip_col = (
-    "net_talimat_kayip_mwh"
-    if (net_mod and has_reconciled)
-    else ("saatlik_kayip_mwh" if "saatlik_kayip_mwh" in k.columns else None)
+mode_net_tam = hesap_modu.startswith("Net (Majör + Normal")
+mode_net_major = hesap_modu.startswith("Net (Yalnızca Majör")
+has_reconciled = (
+    ("net_talimat_kayip_mwh" in k.columns)
+    and ("major_cakisma_dusum_mwh" in k.columns)
 )
+has_routine = "net_tam_talimat_kayip_mwh" in k.columns and "ariza_cakisma_dusum_mwh" in k.columns
+if mode_net_tam and has_routine:
+    kayip_col = "net_tam_talimat_kayip_mwh"
+elif mode_net_major and has_reconciled:
+    kayip_col = "net_talimat_kayip_mwh"
+elif has_reconciled and "saatlik_kayip_mwh" in k.columns:
+    kayip_col = "saatlik_kayip_mwh"
+else:
+    kayip_col = "saatlik_kayip_mwh" if "saatlik_kayip_mwh" in k.columns else None
 sure_col = "talimat_suresi_saat" if "talimat_suresi_saat" in k.columns else None
 
 toplam_brut = float(k["saatlik_kayip_mwh"].fillna(0).sum()) if "saatlik_kayip_mwh" in k.columns else 0.0
 toplam_dusum = float(k["major_cakisma_dusum_mwh"].fillna(0).sum()) if has_reconciled else 0.0
-toplam_net = float(k["net_talimat_kayip_mwh"].fillna(0).sum()) if has_reconciled else toplam_brut
-toplam_kayip = toplam_net if (net_mod and has_reconciled) else toplam_brut
+toplam_ariza_dusum = float(k["ariza_cakisma_dusum_mwh"].fillna(0).sum()) if has_routine else 0.0
+toplam_net_major = float(k["net_talimat_kayip_mwh"].fillna(0).sum()) if has_reconciled else toplam_brut
+toplam_net_tam = float(k["net_tam_talimat_kayip_mwh"].fillna(0).sum()) if has_routine else toplam_net_major
+if mode_net_tam and has_routine:
+    toplam_kayip, _lbl = toplam_net_tam, "Net Talimat Kaybı (Tam)"
+elif mode_net_major and has_reconciled:
+    toplam_kayip, _lbl = toplam_net_major, "Net Talimat Kaybı (Majör)"
+else:
+    toplam_kayip, _lbl = toplam_brut, "Brüt Talimat Kaybı"
 toplam_saat = float(k[sure_col].fillna(0).sum()) if sure_col else 0.0
 etkilenen = int(k["sheet_name"].nunique())
 
-k1, k2, k3, k4 = st.columns(4)
+# Fiziksel limit anomali uyarısı (veriyi gizlice değiştirmez; sadece uyarır)
+try:
+    from services.curtailment_major_reconciler import detect_curtailment_capacity_anomalies
+    _anoms = detect_curtailment_capacity_anomalies(k)
+except Exception:
+    _anoms = None
+if _anoms is not None and not _anoms.empty:
+    _a_ornek = "; ".join(
+        f"{r['sheet_name']} {pd.Timestamp(r['start_dt']):%d.%m.%Y %H:%M} "
+        f"({r['saatlik_kayip_mwh']:,.1f} MWh > eşik {r['esik_mwh']:,.1f} MWh)"
+        for _, r in _anoms.head(5).iterrows()
+    )
+    st.warning(
+        f"⚠️ **Fiziksel Limit Uyarısı:** Seçili aralıkta kurulu gücü aşan **{len(_anoms)}** şüpheli "
+        f"talimat kaydı var (örn. kWh→MWh birim hatası olabilir): {_a_ornek}. "
+        f"Bu kayıtlar gizlenmedi; Excel kaynağını düzeltip parquet'i yenileyin."
+    )
+
+k1, k2, k3, k4, k5 = st.columns(5)
 with k1:
-    _lbl = "Net Talimat Kaybı" if (net_mod and has_reconciled) else "Brüt Talimat Kaybı"
-    _sub = f"MWh (Brüt: {toplam_brut:,.1f})" if (net_mod and has_reconciled and toplam_dusum > 0) else "MWh"
+    _sub = f"MWh (Brüt: {toplam_brut:,.1f})" if (toplam_kayip != toplam_brut and (toplam_dusum > 0 or toplam_ariza_dusum > 0)) else "MWh"
     render_metric_card(_lbl, f"{toplam_kayip:,.1f}", _sub, "red" if toplam_kayip > 0 else "green")
 with k2:
     _ov_cnt = int((k["major_cakisma_dusum_mwh"].fillna(0) > 0).sum()) if has_reconciled else 0
     render_metric_card("Majör Çakışma Düşümü", f"-{toplam_dusum:,.1f}", f"MWh ({_ov_cnt:,} saatlik kayıt)", "orange" if toplam_dusum > 0 else "green")
 with k3:
-    render_metric_card("Toplam Talimat Süresi", f"{toplam_saat:,.0f}", "saat", "blue")
+    _ar_cnt = int((k["ariza_cakisma_dusum_mwh"].fillna(0) > 0).sum()) if has_routine else 0
+    render_metric_card("Normal Arıza / Bakım Düşümü", f"-{toplam_ariza_dusum:,.1f}", f"MWh ({_ar_cnt:,} saatlik kayıt)", "orange" if toplam_ariza_dusum > 0 else "green")
 with k4:
+    render_metric_card("Toplam Talimat Süresi", f"{toplam_saat:,.0f}", "saat", "blue")
+with k5:
     render_metric_card("Kapsam", f"{etkilenen} Santral", f"{len(k):,} saatlik kayıt", "purple")
 
-if has_reconciled and toplam_dusum > 0:
+if has_reconciled and (toplam_dusum > 0 or toplam_ariza_dusum > 0):
     _sc_cnt = int((k["major_hesap_yontemi"] == "SCADA").sum())
     _mw_cnt = int((k["major_hesap_yontemi"] == "MW Oranı").sum())
     _mx_cnt = int((k["major_hesap_yontemi"] == "SCADA + MW Oranı").sum())
+    _ariza_bilgi = (
+        f"Normal arıza/bakım çakışmasından **{toplam_ariza_dusum:,.1f} MWh** "
+        f"({_ar_cnt:,} kayıt) düşüldü; "
+        if has_routine and toplam_ariza_dusum > 0 else ""
+    )
     st.info(
         f"🛡️ **Mükerrer Kayıp Koruması Aktif:** Seçili aralıkta **{_ov_cnt:,}** talimat kaydında aktif majör komponent duruşu tespit edildi. "
         f"Brüt **{toplam_brut:,.1f} MWh** talimat kaybından **{toplam_dusum:,.1f} MWh** majör çakışma payı düşülerek "
-        f"**Net {toplam_net:,.1f} MWh** hesaplandı "
-        f"*(Yöntem dağılımı — SCADA+Güç Eğrisi: {_sc_cnt:,}, MW Oranı: {_mw_cnt:,}, Hibrit: {_mx_cnt:,})*."
+        f"**Net {toplam_net_major:,.1f} MWh** hesaplandı {_ariza_bilgi}"
+        f"*(Yöntem dağılımı — SCADA+Güç Eğrisi: {_sc_cnt:,}, MW Oranı: {_mw_cnt:,}, Hibrit: {_mx_cnt:,}). "
+        f"Henüz `event.parquet` yüklenmemiş en güncel günlerde yalnızca Majör düşümü uygulanır.*"
     )
 
 # --------------------------------------------------------------- santral kırılım
@@ -301,6 +343,9 @@ for kaynak, etiket in (("kgup_mwh", "KGÜP (MWh)"), ("yat_talimati_mwh", "YAT Ta
                        ("saatlik_kayip_mwh", "Brüt Kayıp (MWh)"),
                        ("major_cakisma_dusum_mwh", "Majör Düşüm (MWh)"),
                        ("net_talimat_kayip_mwh", "Net Kayıp (MWh)"),
+                       ("ariza_cakisma_dusum_mwh", "Normal Arıza Düşüm (MWh)"),
+                       ("net_tam_talimat_kayip_mwh", "Net Kayıp (Tam, MWh)"),
+                       ("ariza_aktif_turbinler", "Çakışan Arıza Türbinleri"),
                        ("major_aktif_turbinler", "Çakışan Majör Türbinler"),
                        ("major_hesap_yontemi", "Hesap Yöntemi"),
                        ("talimat_turu", "Talimat Türü"),
@@ -313,7 +358,8 @@ sira = ["sheet_name", "Tarih", "Başlangıç", "Bitiş", "Talimat Türü", "KGÜ
         "YAT Talimatı (MWh)", "YAL Talimatı (MWh)", "Enerji Ticareti (MWh)",
         "Possible Power Brüt (MW)", "Emre Amade Possible (MW)", "Talimat Süresi (saat)",
         "Brüt Kayıp (MWh)", "Majör Düşüm (MWh)", "Net Kayıp (MWh)",
-        "Çakışan Majör Türbinler", "Hesap Yöntemi", "Yat/KGÜP", "Uyarı"]
+        "Normal Arıza Düşüm (MWh)", "Net Kayıp (Tam, MWh)",
+        "Çakışan Majör Türbinler", "Çakışan Arıza Türbinleri", "Hesap Yöntemi", "Yat/KGÜP", "Uyarı"]
 var = [c for c in sira if c in goster.columns]
 goster = goster[var].rename(columns={"sheet_name": "Santral"})
 
@@ -323,6 +369,8 @@ st.dataframe(
         "Brüt Kayıp (MWh)": st.column_config.NumberColumn(format="%.2f"),
         "Majör Düşüm (MWh)": st.column_config.NumberColumn(format="%.2f"),
         "Net Kayıp (MWh)": st.column_config.NumberColumn(format="%.2f"),
+        "Normal Arıza Düşüm (MWh)": st.column_config.NumberColumn(format="%.2f"),
+        "Net Kayıp (Tam, MWh)": st.column_config.NumberColumn(format="%.2f"),
         "KGÜP (MWh)": st.column_config.NumberColumn(format="%.2f"),
         "Talimat Süresi (saat)": st.column_config.NumberColumn(format="%.2f"),
         "Possible Power Brüt (MW)": st.column_config.NumberColumn(format="%.2f"),

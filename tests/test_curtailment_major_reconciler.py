@@ -175,3 +175,148 @@ def test_net_loss_never_negative():
 
     assert rec["major_cakisma_dusum_mwh"] == pytest.approx(5.0, abs=0.01)
     assert rec["net_talimat_kayip_mwh"] == pytest.approx(0.0, abs=0.01)
+
+
+def _yat_slot(brut=60.0, possible=100.0, sheet="Saros"):
+    return pd.DataFrame([{
+        "sheet_name": sheet,
+        "start_dt": pd.Timestamp("2026-11-28 10:00:00"),
+        "end_dt": pd.Timestamp("2026-11-28 11:00:00"),
+        "talimat_turu": "YAT TALİMATI",
+        "talimat_suresi_saat": 1.0,
+        "possible_power_mwh": possible,
+        "kgup_mwh": possible,
+        "yat_talimati_mwh": brut,
+        "osos_uretim_mwh": possible - brut,
+        "saatlik_kayip_mwh": brut,
+    }])
+
+
+def _routine_df(rows):
+    """Sentetik rutin event DataFrame'i (gerçek event.parquet şeması)."""
+    return pd.DataFrame([{
+        "Turbine": t,
+        "Category": cat,
+        "Event text": txt,
+        "Time from": pd.Timestamp(s),
+        "Time to": pd.Timestamp(e),
+        "Duration (Min)": dur,
+    } for t, cat, txt, s, e, dur in rows])
+
+
+def test_subtract_intervals_ns_tam_kapsam_kirpma_bolme():
+    from services.curtailment_major_reconciler import _subtract_intervals_ns
+    # Tam kapsam
+    assert _subtract_intervals_ns([(100, 200)], [(0, 300)]) == []
+    # Kısmi kırpma (sol + sağ)
+    assert _subtract_intervals_ns([(100, 200)], [(150, 300)]) == [(100, 150)]
+    assert _subtract_intervals_ns([(100, 200)], [(0, 150)]) == [(150, 200)]
+    # Ortadan bölme
+    assert _subtract_intervals_ns([(100, 200)], [(130, 160)]) == [(100, 130), (160, 200)]
+    # Ayrık aralıklar
+    assert _subtract_intervals_ns([(100, 200)], [(0, 50), (300, 400)]) == [(100, 200)]
+    assert _subtract_intervals_ns([(100, 200), (300, 400)], [(150, 350)]) == [(100, 150), (350, 400)]
+    # Boş girdiler
+    assert _subtract_intervals_ns([], [(0, 10)]) == []
+    assert _subtract_intervals_ns([(100, 200)], []) == [(100, 200)]
+
+
+def test_routine_fault_deduchurur_net_tam_duser():
+    """Normal arıza (Manufacturer / Scheduled maintenance) YAT saatinde düşüm üretir."""
+    from services.curtailment_major_reconciler import reconcile_curtailment_with_major_downtimes
+    df_c = _yat_slot(brut=60.0, possible=100.0)
+    rutin = _routine_df([
+        ("WTG06", "Manufacturer", "Gearbox oil pump fault", "2026-11-28 10:00:00", "2026-11-28 11:00:00", 60.0),
+        ("WTG10", "Scheduled maintenance", "Planlı bakım çalışması", "2026-11-28 10:00:00", "2026-11-28 11:00:00", 60.0),
+    ])
+    rec = reconcile_curtailment_with_major_downtimes(
+        df_c, df_major=pd.DataFrame(), use_scada=False,
+        routine_events_by_plant={"9 - Saros WPP": rutin},
+    ).iloc[0]
+    # 2 türbin x 5.5 MW / 148.5 MW x 100 MWh = 7.407 MWh
+    assert rec["ariza_cakisma_dusum_mwh"] == pytest.approx(7.41, abs=0.05)
+    assert rec["ariza_aktif_turbin_sayisi"] == 2
+    assert rec["ariza_hesap_yontemi"] == "MW Oranı"
+    assert rec["net_tam_talimat_kayip_mwh"] == pytest.approx(60.0 - 7.41, abs=0.05)
+    assert rec["toplam_cakisma_dusum_mwh"] == pytest.approx(7.41, abs=0.05)
+    # Eski sütunlar aynen korunur (majör yok)
+    assert rec["major_cakisma_dusum_mwh"] == 0.0
+    assert rec["net_talimat_kayip_mwh"] == pytest.approx(60.0, abs=0.01)
+
+
+def test_cift_dusum_korumasi_major_kapsaminda_ariza_sifir():
+    """Aynı türbinde majör + normal arıza çakışırsa majör kapsamı için arıza 0 kalır."""
+    df_c = _yat_slot(brut=100.0, possible=148.5)
+    df_m = pd.DataFrame([{
+        "plant_id": "9 - Saros WPP", "turbine": "WTG06", "event_type": "Tam Duruş",
+        "power_limit_kw": None, "start_ts": "2026-11-28 10:00:00",
+        "end_ts": "2026-11-28 11:00:00", "is_ongoing": 0, "status": "Tamamlandı",
+    }])
+    rutin = _routine_df([
+        ("WTG06", "Manufacturer", "Gearbox fault", "2026-11-28 10:00:00", "2026-11-28 11:00:00", 60.0),
+    ])
+    rec = reconcile_curtailment_with_major_downtimes(
+        df_c, df_major=df_m, now_dt=datetime.datetime(2026, 11, 29, 15, 0),
+        use_scada=False, routine_events_by_plant={"9 - Saros WPP": rutin},
+    ).iloc[0]
+    # Majör: 5.5/148.5 x 148.5 x 1.0 = 5.5 MWh; arıza aynı kapsamda 0 olmalı
+    assert rec["major_cakisma_dusum_mwh"] == pytest.approx(5.5, abs=0.05)
+    assert rec["ariza_cakisma_dusum_mwh"] == 0.0
+    assert rec["toplam_cakisma_dusum_mwh"] == pytest.approx(5.5, abs=0.05)
+    assert rec["net_tam_talimat_kayip_mwh"] == pytest.approx(94.5, abs=0.05)
+
+
+def test_yat_kendini_silme_korumasi_ariza_sifir():
+    """YAT saatindeki RCS/OPC/operatör durdurmaları arıza düşümü üretmez."""
+    df_c = _yat_slot(brut=60.0, possible=100.0)
+    rutin = _routine_df([
+        ("WTG01", "Owner", "Pause over RCS 13 (Remote pause by Owner)", "2026-11-28 10:00:00", "2026-11-28 11:00:00", 60.0),
+        ("WTG02", "State", "Stop by OPC", "2026-11-28 10:00:00", "2026-11-28 11:00:00", 60.0),
+        ("WTG03", "Manuel Duruş (HMI Manual Stop)", "HMI WTG Manual Stop", "2026-11-28 10:00:00", "2026-11-28 11:00:00", 60.0),
+        ("WTG04", "Şalt Sahası / Nakil Hattı Kaynaklı Duruşlar", "Remote stop - Owner", "2026-11-28 10:00:00", "2026-11-28 11:00:00", 60.0),
+        ("WTG05", "State", "Stop due to Active-Frequency Regulator", "2026-11-28 10:00:00", "2026-11-28 11:00:00", 60.0),
+        ("WTG06", "Manufacturer", "Pause", "2026-11-28 10:00:00", "2026-11-28 11:00:00", 60.0),
+        ("WTG07", "Utility", "Remote Pow=0,Reactive possible", "2026-11-28 10:00:00", "2026-11-28 11:00:00", 60.0),
+    ])
+    rec = reconcile_curtailment_with_major_downtimes(
+        df_c, df_major=pd.DataFrame(), use_scada=False,
+        routine_events_by_plant={"9 - Saros WPP": rutin},
+    ).iloc[0]
+    assert rec["ariza_cakisma_dusum_mwh"] == 0.0
+    assert rec["ariza_aktif_turbin_sayisi"] == 0
+    assert rec["net_tam_talimat_kayip_mwh"] == pytest.approx(60.0, abs=0.01)
+
+
+def test_fiziksel_tavan_major_artı_ariza_brutu_asamaz():
+    """major + arıza <= brüt ve net_tam >= 0 her zaman sağlanır."""
+    df_c = _yat_slot(brut=5.0, possible=100.0)
+    df_m = pd.DataFrame([{
+        "plant_id": "9 - Saros WPP", "turbine": "WTG06", "event_type": "Tam Duruş",
+        "power_limit_kw": None, "start_ts": "2026-11-20 00:00:00",
+        "end_ts": None, "is_ongoing": 1, "status": "Aktif",
+    }])
+    rutin = _routine_df([
+        ("WTG10", "Manufacturer", "Gearbox fault", "2026-11-28 10:00:00", "2026-11-28 11:00:00", 60.0),
+    ])
+    rec = reconcile_curtailment_with_major_downtimes(
+        df_c, df_major=df_m, now_dt=datetime.datetime(2026, 11, 29, 15, 0),
+        use_scada=False, routine_events_by_plant={"9 - Saros WPP": rutin},
+    ).iloc[0]
+    assert rec["major_cakisma_dusum_mwh"] + rec["ariza_cakisma_dusum_mwh"] <= 5.0 + 1e-9
+    assert rec["toplam_cakisma_dusum_mwh"] <= 5.0 + 1e-9
+    assert rec["net_tam_talimat_kayip_mwh"] >= 0.0
+
+
+def test_detect_curtailment_capacity_anomalies_fuat():
+    """Fuat 761 MWh/saat yakalanır, 25 MWh/saat normal satır yakalanmaz."""
+    from services.curtailment_major_reconciler import detect_curtailment_capacity_anomalies
+    df = pd.DataFrame([
+        {"sheet_name": "Fuat", "start_dt": pd.Timestamp("2026-05-16 10:00:00"),
+         "saatlik_kayip_mwh": 761.0, "talimat_suresi_saat": 1.0},
+        {"sheet_name": "Fuat", "start_dt": pd.Timestamp("2026-05-16 11:00:00"),
+         "saatlik_kayip_mwh": 25.0, "talimat_suresi_saat": 1.0},
+    ])
+    anoms = detect_curtailment_capacity_anomalies(df)
+    assert len(anoms) == 1
+    assert anoms.iloc[0]["sheet_name"] == "Fuat"
+    assert anoms.iloc[0]["saatlik_kayip_mwh"] == 761.0

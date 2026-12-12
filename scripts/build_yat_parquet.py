@@ -35,6 +35,8 @@ ROOT = Path(__file__).resolve().parent.parent
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
+from config.data_paths import oku_ortak, yazima_hazirla  # noqa: E402 (betik + import uyumluluğu)
+
 EXCEL_AD = "Talimat Kaynaklı Üretim Kayıpları (2).xlsx"
 PARQUET_AD = "curtailment_intervals.parquet"
 
@@ -120,7 +122,7 @@ def _saat_parca(seri, tarih_serisi):
     return gun + saat
 
 
-def excel_parquet_uret(excel_path: Path, dry_run: bool = False):
+def excel_parquet_uret(excel_path: Path, dry_run: bool = False, preserve_web_entries: bool = True):
     import numpy as np
     import pandas as pd
 
@@ -213,7 +215,6 @@ def excel_parquet_uret(excel_path: Path, dry_run: bool = False):
     if dry_run:
         return tum, None
 
-    from config.data_paths import oku_ortak, yazima_hazirla
     hedef = yazima_hazirla(oku_ortak(PARQUET_AD))
     if hedef.exists():
         yedek = hedef.with_name(hedef.stem + "_backup_" +
@@ -221,7 +222,36 @@ def excel_parquet_uret(excel_path: Path, dry_run: bool = False):
         shutil.copy2(hedef, yedek)
         print(f"  [i] Yedek alındı: {yedek.name}")
 
-    tum.to_parquet(hedef, index=False)
+    # Web kalkanı: mevcut parquet'teki web_form / web_form_edit satırları korunur.
+    # Excel yenilemesi bu kayıtları EZEMEZ; çakışan eski Excel satırları çıkarılır.
+    if preserve_web_entries and hedef.exists():
+        try:
+            mevcut = pd.read_parquet(hedef)
+            if "kaynak" in mevcut.columns and not mevcut.empty:
+                web = mevcut[mevcut["kaynak"].astype(str).str.startswith("web_form")].copy()
+                if not web.empty:
+                    web["start_dt"] = pd.to_datetime(web["start_dt"], errors="coerce")
+                    web = web.dropna(subset=["start_dt"])
+                    tum["start_dt"] = pd.to_datetime(tum["start_dt"], errors="coerce")
+                    web_anahtar = set(
+                        zip(web["sheet_name"].astype(str).str.strip(),
+                            web["start_dt"].astype(str))
+                    )
+                    tum_anahtar = (
+                        tum["sheet_name"].astype(str).str.strip() + "|" +
+                        tum["start_dt"].astype(str)
+                    )
+                    cakisan = tum_anahtar.isin({f"{s}|{t}" for s, t in web_anahtar}).sum()
+                    tum = tum[~tum_anahtar.isin({f"{s}|{t}" for s, t in web_anahtar})]
+                    web = web.reindex(columns=tum.columns)
+                    tum = pd.concat([tum, web], ignore_index=True)
+                    tum = tum.sort_values(["sheet_name", "start_dt"]).reset_index(drop=True)
+                    print(f"  [web-koruma] {len(web)} web kaydı korundu, {cakisan} çakışan Excel satırı çıkarıldı.")
+        except Exception as exc:
+            print(f"  [!] Web koruma atlandı (Excel çıktısı aynen yazılır): {exc}")
+
+    from infrastructure.parquet_store import save_parquet_atomic
+    save_parquet_atomic(tum, str(hedef))
     print(f"  [OK] Yazildi: {hedef} ({hedef.stat().st_size / 1024:.1f} KB)")
     return tum, hedef
 
@@ -235,7 +265,6 @@ if __name__ == "__main__":
     if args.excel:
         excel_yol = Path(args.excel)
     else:
-        from config.data_paths import oku_ortak
         excel_yol = Path(oku_ortak(EXCEL_AD))
 
     print(f"Excel: {excel_yol}")

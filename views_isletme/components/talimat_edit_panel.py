@@ -1,0 +1,187 @@
+"""İşletme — Mevcut YAT / Kısıntı Talimat Kaydını Düzenleme Paneli.
+
+`views_isletme/7_Talimat_Girisleri.py` şişirilmeden çağrılan modüler UI bileşeni:
+`render_talimat_edit_panel(df_table, df_scope, secili_santral, current_user)`.
+"""
+import datetime
+
+import pandas as pd
+import streamlit as st
+
+from services.curtailment_service import (
+    VALID_TALIMAT_TURLERI,
+    calculate_curtailment_loss_exact,
+    update_curtailment_entry,
+)
+
+_MAKS_SECENEK = 500
+
+
+def _f(x, nd=2):
+    try:
+        v = float(x)
+    except (TypeError, ValueError):
+        return 0.0
+    try:
+        import math
+        if not math.isfinite(v):
+            return 0.0
+    except Exception:
+        pass
+    return round(v, nd)
+
+
+def render_talimat_edit_panel(df_table, df_scope, secili_santral, current_user):
+    """Filtrelenmiş tablo satırlarından birini yerinde düzenlemeyi sağlar."""
+    with st.expander("✏️ Mevcut Talimat Kaydını Düzenle", expanded=False):
+        if df_scope is None or df_scope.empty or df_table is None or df_table.empty:
+            st.info("Düzenlenecek talimat kaydı bulunmuyor.")
+            return
+
+        # df_table zaten en yeni üstte sıralıdır; ilk 500 satır sunulur.
+        secim_df = df_table.head(_MAKS_SECENEK)
+        if len(df_table) > _MAKS_SECENEK:
+            st.caption(
+                f"ℹ️ {len(df_table):,} kayıt var; ilk {_MAKS_SECENEK} gösteriliyor. "
+                "Aradığınız kayıt yoksa tarih/santral filtresini daraltın."
+            )
+
+        secim_ops = []
+        for _i, r in secim_df.iterrows():
+            try:
+                _oid = int(r["_Orig_Index"])
+            except (TypeError, ValueError, KeyError):
+                continue
+            secim_ops.append((
+                _oid,
+                f"{r.get('Tarih', '?')} {r.get('Başlangıç Saati', '?')}-{r.get('Bitiş Saati', '?')} | "
+                f"{r.get('Santral', r.get('sheet_name', secili_santral))} | "
+                f"{r.get('Talimat Tipi', '?')} | Kayıp: {r.get('SAATLİK KAYIP', '?')}",
+            ))
+        if not secim_ops:
+            st.info("Düzenlenecek talimat kaydı bulunmuyor.")
+            return
+
+        secili_tup = st.selectbox(
+            "Düzenlenecek Talimatı Seçin:",
+            secim_ops,
+            format_func=lambda x: x[1],
+            key="sel_edit_row_scoped",
+        )
+        orig_idx = int(secili_tup[0])
+        try:
+            row = df_scope.loc[orig_idx]
+        except Exception:
+            st.error("Seçili kayıt bulunamadı; tabloyu yenileyip tekrar deneyin.")
+            return
+
+        _s0 = pd.to_datetime(row.get("start_dt"))
+        _e0 = pd.to_datetime(row.get("end_dt"))
+        _tur0 = str(row.get("talimat_turu", "") or "").strip()
+        _tur_ops = list(VALID_TALIMAT_TURLERI)
+        if _tur0 and _tur0 not in _tur_ops:
+            _tur_ops = _tur_ops + [_tur0]
+
+        with st.form(key=f"form_edit_yat_{orig_idx}"):
+            c_tar, c_bsaat, c_esaat = st.columns([1.2, 1.0, 1.0])
+            with c_tar:
+                e_tarih = st.date_input(
+                    "Tarih *", value=_s0.date(), format="DD.MM.YYYY",
+                    key=f"edit_yat_tarih_{orig_idx}",
+                )
+            with c_bsaat:
+                e_b_saat = st.time_input(
+                    "Başlangıç Saati *", value=_s0.time().replace(second=0, microsecond=0),
+                    step=60, key=f"edit_yat_bsaat_{orig_idx}",
+                )
+            with c_esaat:
+                e_e_saat = st.time_input(
+                    "Bitiş Saati *", value=_e0.time().replace(second=0, microsecond=0),
+                    step=60, key=f"edit_yat_esaat_{orig_idx}",
+                )
+            e_tur = st.selectbox(
+                "Talimat Tipi *", _tur_ops,
+                index=_tur_ops.index(_tur0) if _tur0 in _tur_ops else 0,
+                key=f"edit_yat_tur_{orig_idx}",
+            )
+            c_pos, c_kgup, c_tal, c_osos = st.columns(4)
+            with c_pos:
+                e_pos = st.number_input(
+                    "Possible Power (MW) *", min_value=0.0,
+                    value=_f(row.get("possible_power_mwh")), step=0.5, format="%.2f",
+                    key=f"edit_yat_pos_{orig_idx}",
+                )
+            with c_kgup:
+                e_kgup = st.number_input(
+                    "KGÜP (MW) *", min_value=0.0,
+                    value=_f(row.get("kgup_mwh")), step=0.5, format="%.2f",
+                    key=f"edit_yat_kgup_{orig_idx}",
+                )
+            with c_tal:
+                _sinir0 = 0.0
+                for _ct in ("yat_talimati_mwh", "enerji_ticaret_curtailment_mwh", "yal_talimati_mwh"):
+                    try:
+                        if _ct in row and pd.notna(row[_ct]):
+                            _sinir0 = float(row[_ct])
+                            break
+                    except (TypeError, ValueError):
+                        continue
+                e_tal = st.number_input(
+                    "Talimat Miktarı (MW) *", min_value=0.0,
+                    value=_f(_sinir0), step=0.5, format="%.2f",
+                    key=f"edit_yat_tal_{orig_idx}",
+                )
+            with c_osos:
+                e_osos = st.number_input(
+                    "OSOS Üretim (MWh) *", min_value=0.0,
+                    value=_f(row.get("osos_uretim_mwh")), step=0.5, format="%.2f",
+                    key=f"edit_yat_osos_{orig_idx}",
+                )
+            e_acik = st.text_input(
+                "Açıklama", value=str(row.get("uyari", "") or ""),
+                key=f"edit_yat_acik_{orig_idx}",
+            )
+            oto_hesap = st.checkbox(
+                "Saatlik Kaybı Formülle Otomatik Yeniden Hesapla",
+                value=True, key=f"edit_yat_oto_{orig_idx}",
+                help="Kapalıysa aşağıdaki manuel değer yazılır.",
+            )
+            e_kayip = st.number_input(
+                "Saatlik Kayıp (MWh) *", min_value=0.0,
+                value=_f(row.get("saatlik_kayip_mwh")), step=0.5, format="%.2f",
+                key=f"edit_yat_kayip_{orig_idx}",
+            )
+            btn_kaydet = st.form_submit_button("💾 Değişiklikleri Kaydet", type="primary")
+
+        if btn_kaydet:
+            s_dt = datetime.datetime.combine(e_tarih, e_b_saat)
+            e_dt = datetime.datetime.combine(e_tarih, e_e_saat)
+            if e_dt <= s_dt:
+                e_dt += datetime.timedelta(days=1)
+            sure_saat = max(0.0, (e_dt - s_dt).total_seconds() / 3600.0)
+            if oto_hesap:
+                kayip_yaz, _lbl = calculate_curtailment_loss_exact(
+                    talimat_turu=e_tur, possible_mwh=e_pos, kgup_mwh=e_kgup,
+                    talimat_mw=e_tal, osos_mwh=e_osos, sure_saat=sure_saat,
+                )
+            else:
+                kayip_yaz = float(e_kayip)
+            ok, msg = update_curtailment_entry(
+                index=orig_idx,
+                santral_adi=secili_santral,
+                start_dt=s_dt,
+                end_dt=e_dt,
+                talimat_turu=e_tur,
+                kayip_mwh=kayip_yaz,
+                kgup_mwh=e_kgup,
+                talimat_mwh=e_tal,
+                possible_power_mwh=e_pos,
+                osos_uretim_mwh=e_osos,
+                aciklama=e_acik,
+                duzenleyen_kullanici=current_user or "Saha Operatörü",
+            )
+            if ok:
+                st.success(f"✅ {msg}")
+                st.rerun()
+            else:
+                st.error(f"❌ {msg}")

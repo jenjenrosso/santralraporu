@@ -23,6 +23,7 @@ from utils.role_manager import has_all_plants_access
 from theme import inject_corporate_css, render_page_header, render_section_header, render_metric_card
 from services.curtailment_service import load_reconciled_curtailment_dataframe, add_curtailment_entry, delete_curtailment_entry, duplicate_curtailment_entry, calculate_curtailment_loss_exact, _norm_talimat_turu, VALID_TALIMAT_TURLERI
 from services.curtailment_major_reconciler import preview_single_interval_major_overlap
+from views_isletme.components.talimat_edit_panel import render_talimat_edit_panel
 
 logger = logging.getLogger(__name__)
 
@@ -615,6 +616,11 @@ else:
                     df_export.to_excel(writer, index=False, sheet_name=secili_santral[:31])
                 st.session_state["_talimat_xl_cache"] = (_xl_sig, xl_buf.getvalue())
                 st.rerun()
+
+    # Satır Seçerek Düzenleme Paneli (modüler bileşen; ekle/kopyala/sil akışlarına dokunmaz)
+    st.markdown("<div style='margin-top: 15px;'></div>", unsafe_allow_html=True)
+    _duzenleyen = st.session_state.get("username") or logged_user.get("username") or "Saha Operatörü"
+    render_talimat_edit_panel(df_table, df_scope, secili_santral, _duzenleyen)
 
     # Satır Seçerek Kopyalama ve Silme Panelleri
     st.markdown("<div style='margin-top: 15px;'></div>", unsafe_allow_html=True)
