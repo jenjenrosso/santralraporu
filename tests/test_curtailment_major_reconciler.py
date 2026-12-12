@@ -320,3 +320,100 @@ def test_detect_curtailment_capacity_anomalies_fuat():
     assert len(anoms) == 1
     assert anoms.iloc[0]["sheet_name"] == "Fuat"
     assert anoms.iloc[0]["saatlik_kayip_mwh"] == 761.0
+
+
+def _routine_no_dur_df(rows):
+    """Duration kolonu OLMAYAN rutin event DataFrame'i (dar parquet okuma hali)."""
+    return pd.DataFrame([{
+        "Turbine": t, "Category": cat, "Event text": txt,
+        "Time from": pd.Timestamp(s), "Time to": pd.Timestamp(e),
+    } for t, cat, txt, s, e in rows])
+
+
+def test_duration_yokken_30sn_elenir_120sn_dusulur():
+    """Duration kolonu yokken süre Time from/to farkından türetilir."""
+    from services.curtailment_major_reconciler import reconcile_curtailment_with_major_downtimes
+    df_c = _yat_slot(brut=60.0, possible=100.0)
+    rutin = _routine_no_dur_df([
+        ("WTG01", "Manufacturer", "Gearbox oil pump fault", "2026-11-28 10:00:00", "2026-11-28 10:00:30"),
+        ("WTG02", "Manufacturer", "Gearbox oil pump fault", "2026-11-28 10:00:00", "2026-11-28 10:02:00"),
+    ])
+    rec = reconcile_curtailment_with_major_downtimes(
+        df_c, df_major=pd.DataFrame(), use_scada=False,
+        routine_events_by_plant={"9 - Saros WPP": rutin},
+    ).iloc[0]
+    # Yalnız 120 sn'lik WTG02 düşülür (enerji-orantılı):
+    # 100 x (5.5/148.5) x (120/3600) = 0.1235 MWh; 30 sn'lik WTG01 elenir.
+    assert rec["ariza_cakisma_dusum_mwh"] == pytest.approx(0.12, abs=0.01)
+    assert rec["ariza_aktif_turbinler"] == "WTG02"
+    assert rec["net_tam_talimat_kayip_mwh"] == pytest.approx(60.0 - 0.12, abs=0.05)
+
+
+def test_pencereden_once_baslayan_uzun_ariza_kacirilmaz(monkeypatch, tmp_path):
+    """3 gün önce başlayıp YAT saatine sarkan arıza kesişimle yakalanır."""
+    import pandas as pd
+    import config.data_paths as dp
+    from services.curtailment_major_reconciler import _load_routine_fault_index
+
+    ep = tmp_path / "event.parquet"
+    pd.DataFrame([{
+        "Turbine": "WTG06", "Category": "Manufacturer", "Event text": "Gearbox fault",
+        "Time from": pd.Timestamp("2026-11-25 10:00:00"),
+        "Time to": pd.Timestamp("2026-11-28 10:30:00"),
+        "Duration (Min)": 4320.0,
+    }]).to_parquet(ep, index=False)
+    monkeypatch.setattr(dp, "oku_event", lambda pid: str(ep))
+
+    idx = _load_routine_fault_index(
+        ["9 - Saros WPP"],
+        pd.Timestamp("2026-11-28 10:00:00"),
+        pd.Timestamp("2026-11-28 11:00:00"),
+    )
+    assert "9 - Saros WPP" in idx
+    assert len(idx["9 - Saros WPP"]) == 1
+    assert idx["9 - Saros WPP"][0]["turbine"] == "WTG06"
+
+
+def test_bozuk_end_dt_satiri_pencereye_kirpar():
+    """sure=1.0 ama end-start=12h ise çakışma 12:00-13:00 ile sınırlanır."""
+    from services.curtailment_major_reconciler import reconcile_curtailment_with_major_downtimes
+    df_c = pd.DataFrame([{
+        "sheet_name": "Saros",
+        "start_dt": pd.Timestamp("2026-11-28 12:00:00"),
+        "end_dt": pd.Timestamp("2026-11-29 00:00:00"),
+        "talimat_turu": "YAT TALİMATI",
+        "talimat_suresi_saat": 1.0,
+        "possible_power_mwh": 100.0,
+        "kgup_mwh": 100.0,
+        "yat_talimati_mwh": 60.0,
+        "osos_uretim_mwh": 40.0,
+        "saatlik_kayip_mwh": 60.0,
+    }])
+    rutin = _routine_df([
+        ("WTG06", "Manufacturer", "Gearbox fault", "2026-11-28 16:00:00", "2026-11-28 16:30:00", 30.0),
+        ("WTG07", "Scheduled maintenance", "Planlı bakım", "2026-11-28 12:30:00", "2026-11-28 12:45:00", 15.0),
+    ])
+    rec = reconcile_curtailment_with_major_downtimes(
+        df_c, df_major=pd.DataFrame(), use_scada=False,
+        routine_events_by_plant={"9 - Saros WPP": rutin},
+    ).iloc[0]
+    # 16:00 arızası pencere dışı -> 0; 12:30 arızası 0.25h düşer
+    assert "WTG06" not in rec["ariza_aktif_turbinler"]
+    assert rec["ariza_aktif_turbinler"] == "WTG07"
+    assert rec["ariza_cakisma_dusum_mwh"] == pytest.approx(100.0 * (5.5 / 148.5) * 0.25, abs=0.05)
+
+
+def test_ge_information_manual_stop_dusmez():
+    """GE `Information | Manual Stop` operatör durdurması düşüm üretmez."""
+    from services.curtailment_major_reconciler import reconcile_curtailment_with_major_downtimes
+    df_c = _yat_slot(brut=60.0, possible=100.0)
+    rutin = _routine_df([
+        ("WTG01", "Information", "Manual Stop", "2026-11-28 10:00:00", "2026-11-28 11:00:00", 60.0),
+    ])
+    rec = reconcile_curtailment_with_major_downtimes(
+        df_c, df_major=pd.DataFrame(), use_scada=False,
+        routine_events_by_plant={"9 - Saros WPP": rutin},
+    ).iloc[0]
+    assert rec["ariza_cakisma_dusum_mwh"] == 0.0
+    assert rec["ariza_aktif_turbin_sayisi"] == 0
+    assert rec["net_tam_talimat_kayip_mwh"] == pytest.approx(60.0, abs=0.01)

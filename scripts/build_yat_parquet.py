@@ -110,13 +110,19 @@ def _sayi(seri):
     return pd.to_numeric(seri, errors="coerce")
 
 
-def _saat_parca(seri, tarih_serisi):
-    """'Bitiş Saati' 1900-01-01 gibi gelirse 24:00 kabul edilir (Excel kayması)."""
+def _saat_parca(seri, tarih_serisi, is_end=False):
+    """'Bitiş Saati' 1900-01-01 gibi gelirse saat parçası korunur; yalnızca
+    parça tam gece yarısı ("00:00:00") ve bitiş kolonuysa 24:00 kabul edilir
+    (Excel kayması). Örn. '1900-01-03 13:00:00' -> 13:00 (ASLA 24:00 değil!)."""
     import pandas as pd
 
     ham = seri.astype(str).str.strip()
-    # Excel'in 1900 kayması: '1900-01-05 01:00:00' -> 24:00 (5 gün = 120 saat olmamalı)
-    ham = ham.where(~ham.str.startswith("1900"), "24:00:00")
+    # Önce 1900-kaymalı hücrelerden saat parçasını (HH:MM:SS) çıkar.
+    mask_1900 = ham.str.startswith("1900")
+    ham = ham.where(~mask_1900, ham.str[-8:])
+    # YALNIZCA tam gece yarısı bitişi 24:00 olur.
+    if is_end:
+        ham = ham.where(ham != "00:00:00", "24:00:00")
     gun = pd.to_datetime(tarih_serisi, errors="coerce").dt.normalize()
     saat = pd.to_timedelta(ham.where(ham.str.len() >= 8, ham.str[-8:]), errors="coerce")
     return gun + saat
@@ -161,7 +167,10 @@ def excel_parquet_uret(excel_path: Path, dry_run: bool = False, preserve_web_ent
         _tarih_kol = _kolon("tarih")
         tarih = pd.to_datetime(df[_tarih_kol], errors="coerce") if _tarih_kol else pd.NaT
         start_dt = _saat_parca(df.get(_kolon("baslangic saati"), pd.Series(index=df.index, dtype="object")), tarih)
-        end_dt = _saat_parca(df.get(_kolon("bitis saati"), pd.Series(index=df.index, dtype="object")), tarih)
+        end_dt = _saat_parca(df.get(_kolon("bitis saati"), pd.Series(index=df.index, dtype="object")), tarih, is_end=True)
+        # Gerçek gece yarısı geçişleri (örn. 23:00 -> 00:00 / 00:30): bitişe +1 gün.
+        _gece = end_dt.notna() & start_dt.notna() & (end_dt <= start_dt)
+        end_dt = end_dt.where(~_gece, end_dt + pd.Timedelta(days=1))
 
         kayit = pd.DataFrame({
             "sheet_name": saha,

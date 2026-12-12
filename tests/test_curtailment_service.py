@@ -201,3 +201,20 @@ def test_yat_sayfasi_yenileme_butonu_web_form_korumali():
     assert "mod.oku_ortak" not in src
     assert "oku_ortak(EXCEL_AD)" in src
     assert "clear_curtailment_caches" in src
+
+
+def test_saat_parca_1900_kaymasi():
+    """1900-kaymalı saatlerde parça korunur; yalnızca 00:00:00 bitiş 24:00 olur."""
+    import pandas as pd
+    import scripts.build_yat_parquet as byp
+
+    tarih = pd.Series(["2026-05-16"])
+    # '1900-01-03 13:00:00' bitiş olsa bile 13:00 kalır (ASLA 24:00 değil!)
+    s1 = byp._saat_parca(pd.Series(["1900-01-03 13:00:00"]), tarih, is_end=True)
+    assert s1.iloc[0] == pd.Timestamp("2026-05-16 13:00:00")
+    # Başlangıç kolonu da aynı parçayı verir
+    s1b = byp._saat_parca(pd.Series(["1900-01-03 13:00:00"]), tarih, is_end=False)
+    assert s1b.iloc[0] == pd.Timestamp("2026-05-16 13:00:00")
+    # Tam gece yarısı bitiş -> ertesi gün 00:00
+    s2 = byp._saat_parca(pd.Series(["1900-01-01 00:00:00"]), tarih, is_end=True)
+    assert s2.iloc[0] == pd.Timestamp("2026-05-17 00:00:00")

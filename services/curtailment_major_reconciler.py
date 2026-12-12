@@ -322,10 +322,12 @@ def _is_deductible_routine_event_mask(df_ev: pd.DataFrame) -> np.ndarray:
             continue
     try:
         excl_text |= (tlow.str.strip() == "pause").to_numpy(dtype=bool)
+        excl_text |= (tlow.str.strip() == "manual stop").to_numpy(dtype=bool)
     except Exception:
         pass
 
-    # Süresi 60 sn'nin altındaki mikro olaylar hariç
+    # Süresi 60 sn'nin altındaki mikro olaylar hariç. `Duration` kolonu yoksa
+    # (dar parquet okumada gelmez!) başlangıç-bitiş zamanlarından türet.
     micro = _np.zeros(n, dtype=bool)
     try:
         _dur_col = next((c for c in df_ev.columns if "duration" in str(c).lower()), None)
@@ -340,7 +342,15 @@ def _is_deductible_routine_event_mask(df_ev: pd.DataFrame) -> np.ndarray:
                     pd.to_timedelta(df_ev[_dur_col].astype(str), errors="coerce").dt.total_seconds(),
                     errors="coerce",
                 ).to_numpy(dtype=float)
-            micro = np.isfinite(_dur_s) & (_dur_s < 60.0)
+        else:
+            _tcol, _fcol, _ecol, _ccol, _xcol = _routine_event_time_cols(df_ev.columns)
+            if _fcol is not None and _ecol is not None:
+                _ss = pd.to_datetime(df_ev[_fcol], errors="coerce")
+                _ee = pd.to_datetime(df_ev[_ecol], errors="coerce")
+                _dur_s = (_ee - _ss).dt.total_seconds().to_numpy(dtype=float)
+            else:
+                _dur_s = np.full(n, np.inf)
+        micro = np.isfinite(_dur_s) & (_dur_s < 60.0)
     except Exception:
         pass
 
@@ -391,12 +401,13 @@ def _build_routine_recs(df_ev: pd.DataFrame) -> List[Dict[str, Any]]:
         s_s = pd.to_datetime(sub[tf], errors="coerce")
         e_s = pd.to_datetime(sub[tt], errors="coerce")
         ok = s_s.notna() & e_s.notna() & (e_s > s_s)
-        for t, sv, ev_ in zip(
-            sub.loc[ok, turb_col].astype(str).str.strip().to_numpy(),
-            _series_to_ns(s_s.loc[ok]),
-            _series_to_ns(e_s.loc[ok]),
-        ):
+        s_ns_all = _series_to_ns(s_s.loc[ok])
+        e_ns_all = _series_to_ns(e_s.loc[ok])
+        turbs_all = sub.loc[ok, turb_col].astype(str).str.strip().to_numpy()
+        for t, sv, ev_ in zip(turbs_all, s_ns_all, e_ns_all):
             if not t:
+                continue
+            if (int(ev_) - int(sv)) < 60_000_000_000:
                 continue
             recs.append({"turbine": t, "start_ns": int(sv), "end_ns": int(ev_)})
     except Exception as exc:
@@ -444,7 +455,9 @@ def _load_routine_fault_index(
                 continue
             s_s = pd.to_datetime(df[tf], errors="coerce")
             e_s = pd.to_datetime(df[tt], errors="coerce")
-            df = df[s_s.notna() & e_s.notna() & (s_s >= lo) & (e_s <= hi) & (e_s > s_s)]
+            # Doğru aralık kesişimi: pencere öncesi başlayıp YAT saatine sarkan
+            # uzun arızalar kesilmesin; tamamen dışarıdakiler elensin.
+            df = df[s_s.notna() & e_s.notna() & (s_s < hi) & (e_s > lo) & (e_s > s_s)]
             if df.empty:
                 continue
             recs = _build_routine_recs(df)
@@ -636,6 +649,19 @@ def reconcile_curtailment_with_major_downtimes(
             except Exception as exc:
                 logger.debug("Rutin arıza indeksi atlandı: %s", exc)
 
+    # Rutin kayıtları santral başına NumPy dizilerine çevir (vektörel eşleşme)
+    routine_np: Dict[str, Tuple[np.ndarray, np.ndarray, np.ndarray]] = {}
+    if routine_mode and routine_index:
+        for _pid, _recs in routine_index.items():
+            try:
+                routine_np[str(_pid)] = (
+                    np.array([int(r["start_ns"]) for r in _recs], dtype=np.int64),
+                    np.array([int(r["end_ns"]) for r in _recs], dtype=np.int64),
+                    np.array([str(r["turbine"]) for r in _recs], dtype=object),
+                )
+            except Exception:
+                continue
+
     for i in range(n_rows):
         if not valid_dt_mask[i]:
             continue
@@ -646,12 +672,22 @@ def reconcile_curtailment_with_major_downtimes(
         pid, plant_cap_mw = sheet_map.get(sheet_names[i], (None, 0.0))
         if not pid:
             continue
+        # Bozuk end_dt koruması (parquet'teki 1900-kaymalı satırlar): geçerli
+        # `talimat_suresi_saat` (0, 1.5] aralığındayken ve ham pencere
+        # (sure_h + 0.25 sa) aşıyorsa çakışma penceresi gerçek dilime kırpılır.
+        eff_e_ns = e_ns
+        try:
+            _sh = float(sure_arr[i])
+        except (TypeError, ValueError):
+            _sh = 0.0
+        if np.isfinite(_sh) and 0.0 < _sh <= 1.5 and (e_ns - s_ns) > int((_sh + 0.25) * 3.6e12):
+            eff_e_ns = s_ns + int(_sh * 3.6e12)
 
         by_turb: Dict[str, List[Tuple[int, int, Optional[float]]]] = {}
         for m in major_by_plant.get(pid, []):
-            if m["start_ns"] < e_ns and m["end_ns"] > s_ns:
+            if m["start_ns"] < eff_e_ns and m["end_ns"] > s_ns:
                 ov_s = max(s_ns, m["start_ns"])
-                ov_e = min(e_ns, m["end_ns"])
+                ov_e = min(eff_e_ns, m["end_ns"])
                 if ov_e > ov_s:
                     by_turb.setdefault(m["turbine"], []).append((ov_s, ov_e, m["power_limit_kw"]))
 
@@ -659,30 +695,38 @@ def reconcile_curtailment_with_major_downtimes(
             row_overlaps[i] = (pid, plant_cap_mw, by_turb)
             if use_scada:
                 if pid not in scada_requests:
-                    scada_requests[pid] = (set(by_turb.keys()), s_ns, e_ns)
+                    scada_requests[pid] = (set(by_turb.keys()), s_ns, eff_e_ns)
                 else:
                     t_set, cur_min, cur_max = scada_requests[pid]
                     t_set.update(by_turb.keys())
-                    scada_requests[pid] = (t_set, min(cur_min, s_ns), max(cur_max, e_ns))
+                    scada_requests[pid] = (t_set, min(cur_min, s_ns), max(cur_max, eff_e_ns))
 
         # Normal arıza/bakım çakışması (majörden bağımsız; majör kapsamı 3. geçişte çıkarılır)
-        if routine_mode and routine_index and pid and pid in routine_index:
-            r_by_turb: Dict[str, List[Tuple[int, int]]] = {}
-            for r in routine_index[pid]:
-                if r["start_ns"] < e_ns and r["end_ns"] > s_ns:
-                    ov_s = max(s_ns, r["start_ns"])
-                    ov_e = min(e_ns, r["end_ns"])
+        # Vektörel ön eleme: santral kayıtları NumPy dizisindedir, yalnızca eşleşenler gezilir.
+        if routine_mode and pid in routine_np:
+            _rs, _re, _rt = routine_np[pid]
+            try:
+                idx_hit = np.flatnonzero((_rs < eff_e_ns) & (_re > s_ns))
+            except Exception:
+                idx_hit = np.array([], dtype=np.int64)
+            if len(idx_hit):
+                r_by_turb: Dict[str, List[Tuple[int, int]]] = {}
+                for _j in idx_hit:
+                    _rsj = int(_rs[_j])
+                    _rej = int(_re[_j])
+                    ov_s = s_ns if s_ns > _rsj else _rsj
+                    ov_e = eff_e_ns if eff_e_ns < _rej else _rej
                     if ov_e > ov_s:
-                        r_by_turb.setdefault(r["turbine"], []).append((ov_s, ov_e))
-            if r_by_turb:
-                routine_overlaps[i] = (pid, plant_cap_mw, r_by_turb)
-                if use_scada:
-                    if pid not in scada_requests:
-                        scada_requests[pid] = (set(r_by_turb.keys()), s_ns, e_ns)
-                    else:
-                        t_set, cur_min, cur_max = scada_requests[pid]
-                        t_set.update(r_by_turb.keys())
-                        scada_requests[pid] = (t_set, min(cur_min, s_ns), max(cur_max, e_ns))
+                        r_by_turb.setdefault(str(_rt[_j]), []).append((ov_s, ov_e))
+                if r_by_turb:
+                    routine_overlaps[i] = (pid, plant_cap_mw, r_by_turb)
+                    if use_scada:
+                        if pid not in scada_requests:
+                            scada_requests[pid] = (set(r_by_turb.keys()), s_ns, eff_e_ns)
+                        else:
+                            t_set, cur_min, cur_max = scada_requests[pid]
+                            t_set.update(r_by_turb.keys())
+                            scada_requests[pid] = (t_set, min(cur_min, s_ns), max(cur_max, eff_e_ns))
 
     if not row_overlaps and not routine_overlaps:
         out["major_aktif_turbin_sayisi"] = aktif_sayisi

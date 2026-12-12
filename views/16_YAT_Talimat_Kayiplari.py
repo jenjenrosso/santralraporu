@@ -263,7 +263,8 @@ if has_reconciled and (toplam_dusum > 0 or toplam_ariza_dusum > 0):
     st.info(
         f"🛡️ **Mükerrer Kayıp Koruması Aktif:** Seçili aralıkta **{_ov_cnt:,}** talimat kaydında aktif majör komponent duruşu tespit edildi. "
         f"Brüt **{toplam_brut:,.1f} MWh** talimat kaybından **{toplam_dusum:,.1f} MWh** majör çakışma payı düşülerek "
-        f"**Net {toplam_net_major:,.1f} MWh** hesaplandı {_ariza_bilgi}"
+        f"**Net (Majör) {toplam_net_major:,.1f} MWh** hesaplandı {_ariza_bilgi}"
+        f"**Net (Tam) {toplam_net_tam:,.1f} MWh** "
         f"*(Yöntem dağılımı — SCADA+Güç Eğrisi: {_sc_cnt:,}, MW Oranı: {_mw_cnt:,}, Hibrit: {_mx_cnt:,}). "
         f"Henüz `event.parquet` yüklenmemiş en güncel günlerde yalnızca Majör düşümü uygulanır.*"
     )
