@@ -2,13 +2,14 @@
 Majör Komponent Duruşları — Yönetici Analitik & 2×2 Grafik Panosu
 -----------------------------------------------------------------
 `master_assets.db` (turbines tablosu) ile otomatik OEM/Model eşleştirmesi yapar,
-yönetici filtreleri (Santral, Türbin Modeli, Komponent, Kayıt Tipi, Durum, Yıl)
+yönetici filtreleri (Santral, Türbin, Türbin Modeli, Komponent, Kayıt Tipi, Durum, Yıl)
 ile 2×2 Plotly grafiklerini ve altındaki tabloyu tek kaynak üzerinden senkronlar.
 """
 from __future__ import annotations
 
 import datetime
-from typing import Dict, Tuple
+import math
+from typing import Dict, List, Tuple
 
 import pandas as pd
 import plotly.graph_objects as go
@@ -164,6 +165,44 @@ def enrich_major_downtimes_df(df_all: pd.DataFrame, now_dt: datetime.datetime) -
     return df
 
 
+def _finite_num(value, default=0.0) -> float:
+    """Tooltip/customdata için NaN-güvenli sayıya çevirir (NaN/None/inf -> default)."""
+    try:
+        f = float(value)
+    except (TypeError, ValueError):
+        return float(default)
+    return f if math.isfinite(f) else float(default)
+
+
+def build_oem_donut_payload(df_view: pd.DataFrame, m_col: str, oem_fleet_counts: Dict[str, int], normalize_wtg: bool):
+    """OEM donut grafiği için (labels, values, customdata, center_text) üretir (saf, test edilebilir).
+
+    customdata öğeleri her zaman sonlu sayılardır: filo eşleşmesi bulunamazsa
+    (`fn <= 0`) grafikteki seçili türbin sayısına düşülür; NaN bilgi asla
+    tooltip'e sızmaz.
+    """
+    s_oem_raw = _agg_series(df_view, "turbine_oem", m_col)
+    items: List[Tuple[str, float, int, float]] = []
+    for oem_name, raw_v in s_oem_raw.items():
+        try:
+            fn = int((oem_fleet_counts or {}).get(oem_name, 0) or 0)
+        except (TypeError, ValueError):
+            fn = 0
+        if fn <= 0:
+            try:
+                fn = int(pd.unique(df_view.loc[df_view["turbine_oem"] == oem_name, "turbine"].astype(str)).size)
+            except Exception:
+                fn = 0
+        rv = _finite_num(raw_v, 0.0)
+        pw = (rv / fn) if fn > 0 else rv
+        items.append((str(oem_name), rv, int(fn), float(pw)))
+    items.sort(key=lambda x: x[3] if normalize_wtg else x[1], reverse=True)
+    labels = [x[0] for x in items]
+    values = [x[3] if normalize_wtg else x[1] for x in items]
+    customdata = [(x[1], x[2], x[3]) for x in items]
+    return labels, values, customdata
+
+
 def _metric_spec(metric_label: str) -> Tuple[str, str, str]:
     """(metric_col_or_count, unit_suffix, fmt_str)"""
     if metric_label == "Toplam Süre (Saat)":
@@ -226,7 +265,7 @@ def render_major_filters_and_charts(df_all: pd.DataFrame, now_dt: datetime.datet
     comps_avail = sorted(df_enr["component_group"].dropna().unique().tolist())
     years_avail = sorted([int(y) for y in df_enr["year"].dropna().unique().tolist() if int(y) > 0], reverse=True)
 
-    f1, f2, f3 = st.columns([1.2, 1.2, 1.3])
+    f1, f2, f3, f4 = st.columns([1.2, 1.0, 1.2, 1.3])
     with f1:
         if not _charts_see_all and len(plants_avail) <= 1:
             sel_plants = list(plants_avail)
@@ -246,6 +285,31 @@ def render_major_filters_and_charts(df_all: pd.DataFrame, now_dt: datetime.datet
                 key="md_an_flt_plants",
             )
     with f2:
+        # Türbin listesi seçili santrallere göre daralır (örn. Koru T6).
+        _turb_base = df_enr
+        if sel_plants:
+            _turb_base = df_enr[df_enr["plant_id"].isin(sel_plants)]
+
+        def _turb_key(t):
+            import re as _re_t
+            _m = _re_t.search(r"(\d+)\s*$", str(t))
+            return (0, int(_m.group(1)), str(t)) if _m else (1, 0, str(t))
+
+        turbs_avail = sorted(
+            {str(t).strip() for t in _turb_base["turbine"].dropna().tolist() if str(t).strip()},
+            key=_turb_key,
+        )
+        sel_turbs = st.multiselect(
+            "🔢 Türbin:",
+            options=turbs_avail,
+            default=[],
+            placeholder="Tüm Türbinler",
+            key="md_an_flt_turbs",
+            help="Örn. T6 (WTG06): yalnızca seçili türbinlerin majör duruşları listelenir.",
+        )
+        # Bayat seçim (santral değişince listede kalmayan türbin) sessizce düşer.
+        sel_turbs = [t for t in (sel_turbs or []) if t in set(turbs_avail)]
+    with f3:
         sel_models = st.multiselect(
             "🌀 Türbin Modeli:",
             options=models_avail,
@@ -253,7 +317,7 @@ def render_major_filters_and_charts(df_all: pd.DataFrame, now_dt: datetime.datet
             placeholder="Tüm Modeller",
             key="md_an_flt_models",
         )
-    with f3:
+    with f4:
         sel_comps = st.multiselect(
             "🔧 Komponent:",
             options=comps_avail,
@@ -298,6 +362,8 @@ def render_major_filters_and_charts(df_all: pd.DataFrame, now_dt: datetime.datet
     df_view = df_enr
     if sel_plants:
         df_view = df_view[df_view["plant_id"].isin(sel_plants)]
+    if sel_turbs:
+        df_view = df_view[df_view["turbine"].astype(str).str.strip().isin(sel_turbs)]
     if sel_models:
         df_view = df_view[df_view["turbine_model"].isin(sel_models)]
     if sel_comps:
@@ -669,16 +735,9 @@ def render_major_filters_and_charts(df_all: pd.DataFrame, now_dt: datetime.datet
 
         # GRAFİK 5: Türbin Markasına (OEM) Göre Majör Hasarlar (Donut)
         with row3_c1:
-            s_oem_raw = _agg_series(df_view, "turbine_oem", m_col)
-            oem_items = []
-            for oem_name, raw_v in s_oem_raw.items():
-                fn = int(oem_fleet_counts.get(oem_name, 0))
-                per_wtg = (float(raw_v) / fn) if fn > 0 else float(raw_v)
-                oem_items.append((str(oem_name), float(raw_v), fn, per_wtg))
-            oem_items.sort(key=lambda x: x[3] if normalize_by_wtg else x[1], reverse=True)
-
-            donut_vals_oem = [x[3] if normalize_by_wtg else x[1] for x in oem_items]
-            donut_lbls_oem = [x[0] for x in oem_items]
+            donut_lbls_oem, donut_vals_oem, _cd_oem = build_oem_donut_payload(
+                df_view, m_col, oem_fleet_counts, normalize_by_wtg
+            )
             oem_center_txt = (
                 f"<b>{sum(donut_vals_oem):.2f}</b><br><span style='font-size:10px;color:#64748b;'>{m_unit}/WTG</span>"
                 if normalize_by_wtg
@@ -697,7 +756,7 @@ def render_major_filters_and_charts(df_all: pd.DataFrame, now_dt: datetime.datet
                 textinfo="label+percent",
                 textposition="outside",
                 textfont=dict(size=11),
-                customdata=[(x[1], x[2], x[3]) for x in oem_items],
+                customdata=_cd_oem,
                 hovertemplate=(
                     f"<b>%{{label}}</b><br>"
                     f"Toplam: <b>%{{customdata[0]:{m_fmt}}} {m_unit}</b><br>"
