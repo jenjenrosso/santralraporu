@@ -4,7 +4,10 @@ import math
 
 import pandas as pd
 
-from views.components.major_downtime_charts import build_oem_donut_payload
+from views.components.major_downtime_charts import (
+    build_oem_donut_hovertexts,
+    build_oem_donut_payload,
+)
 
 
 def _koru_benzeri():
@@ -46,7 +49,32 @@ def test_oem_donut_filo_eslesmesi_yoksa_gorunumdeki_turbin_sayisina_duser():
 def test_oem_donut_nan_girdi_sizmiyor():
     df = _koru_benzeri()
     df.loc[0, "lost_mwh"] = float("nan")
-    _, _, custom = build_oem_donut_payload(df, "lost_mwh", {"Vestas": 126}, False)
+    labels, values, custom = build_oem_donut_payload(df, "lost_mwh", {"Vestas": 126}, False)
     for row in custom:
         for v in row:
             assert math.isfinite(float(v)), "tooltip NaN içermemeli"
+    ht = build_oem_donut_hovertexts(labels, custom, ",.1f", "MWh")
+    assert len(ht) == 1 and "NaN" not in ht[0]
+
+
+def test_oem_donut_hovertext_koru_senaryosu():
+    """1B hovertext: Koru senaryosunda beklenen metinler, NaN yok."""
+    labels, _values, custom = build_oem_donut_payload(_koru_benzeri(), "_count", {"Vestas": 126}, False)
+    ht = build_oem_donut_hovertexts(labels, custom, ",.0f", "adet")
+    assert len(ht) == 1
+    assert "Vestas" in ht[0]
+    assert "18 adet" in ht[0]
+    assert "126 adet" in ht[0]
+    assert "0.14" in ht[0]
+    assert "NaN" not in ht[0]
+
+
+def test_oem_donut_pie_hovertext_kullanir_customdata_index_yok():
+    """Kaynak sözleşmesi: go.Pie bloğunda %{customdata[ geçemez, %{hovertext} kullanılır."""
+    from pathlib import Path
+    src = (Path(__file__).resolve().parent.parent / "views" / "components" / "major_downtime_charts.py").read_text(encoding="utf-8")
+    i = src.find("fig_oem = go.Figure(go.Pie(")
+    assert i != -1
+    seg = src[i:i + 1500]
+    assert "%{customdata[" not in seg
+    assert "%{hovertext}" in seg

@@ -203,6 +203,33 @@ def build_oem_donut_payload(df_view: pd.DataFrame, m_col: str, oem_fleet_counts:
     return labels, values, customdata
 
 
+def build_oem_donut_hovertexts(labels, customdata, m_fmt, m_unit):
+    """OEM donut için 1B önceden biçimlendirilmiş hovertext listesi üretir.
+
+    Plotly.js `go.Pie` trace'leri Bar/Scatter'dan farklı olarak 2B
+    `customdata[i]` indekslemesini desteklemez (`%{customdata[0]}` tüm diziyi
+    alır, sayısal formatlayıcı `NaN` basar). Bu yüzden df02890 standardıyla
+    aynı 1B `hovertext` yaklaşımı kullanılır.
+    """
+    import html as _html
+
+    out = []
+    for lbl, cd in zip(list(labels or []), list(customdata or [])):
+        try:
+            tot = _finite_num(cd[0], 0.0)
+            fn = int(cd[1])
+            pw = _finite_num(cd[2], 0.0)
+        except (TypeError, ValueError, IndexError):
+            tot, fn, pw = 0.0, 0, 0.0
+        out.append(
+            f"<b>{_html.escape(str(lbl))}</b><br>"
+            f"Toplam: <b>{tot:{m_fmt}} {m_unit}</b><br>"
+            f"Filodaki Türbin: <b>{fn} adet</b><br>"
+            f"Türbin Başına: <b>{pw:.2f} {m_unit}/WTG</b>"
+        )
+    return out
+
+
 def _metric_spec(metric_label: str) -> Tuple[str, str, str]:
     """(metric_col_or_count, unit_suffix, fmt_str)"""
     if metric_label == "Toplam Süre (Saat)":
@@ -738,6 +765,7 @@ def render_major_filters_and_charts(df_all: pd.DataFrame, now_dt: datetime.datet
             donut_lbls_oem, donut_vals_oem, _cd_oem = build_oem_donut_payload(
                 df_view, m_col, oem_fleet_counts, normalize_by_wtg
             )
+            _oem_hovertexts = build_oem_donut_hovertexts(donut_lbls_oem, _cd_oem, m_fmt, m_unit)
             oem_center_txt = (
                 f"<b>{sum(donut_vals_oem):.2f}</b><br><span style='font-size:10px;color:#64748b;'>{m_unit}/WTG</span>"
                 if normalize_by_wtg
@@ -756,14 +784,8 @@ def render_major_filters_and_charts(df_all: pd.DataFrame, now_dt: datetime.datet
                 textinfo="label+percent",
                 textposition="outside",
                 textfont=dict(size=11),
-                customdata=_cd_oem,
-                hovertemplate=(
-                    f"<b>%{{label}}</b><br>"
-                    f"Toplam: <b>%{{customdata[0]:{m_fmt}}} {m_unit}</b><br>"
-                    f"Filodaki Türbin: <b>%{{customdata[1]}} adet</b><br>"
-                    f"Türbin Başına: <b>%{{customdata[2]:.2f}} {m_unit}/WTG</b><br>"
-                    f"Pasta Payı: <b>%{{percent}}</b><extra></extra>"
-                ),
+                hovertext=_oem_hovertexts,
+                hovertemplate="%{hovertext}<br>Pasta Payı: <b>%{percent}</b><extra></extra>",
             ))
             fig_oem.update_layout(
                 title=dict(text=oem_title, font=dict(size=14, color="#0f172a")),
