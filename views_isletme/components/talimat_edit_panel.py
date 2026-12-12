@@ -1,7 +1,11 @@
 """İşletme — Mevcut YAT / Kısıntı Talimat Kaydını Düzenleme Paneli.
 
 `views_isletme/7_Talimat_Girisleri.py` şişirilmeden çağrılan modüler UI bileşeni:
-`render_talimat_edit_panel(df_table, df_scope, secili_santral, current_user)`.
+`render_talimat_edit_panel(df_table, df_scope, secili_santral, current_user,
+preselected_idx=None, use_expander=True)`.
+
+`preselected_idx` verilirse (tablo satır seçiminden) seçim kutusu atlanır ve
+doğrudan o kayıt açılır; verilmezse eski seçim kutusu davranışı korunur.
 """
 import datetime
 
@@ -15,6 +19,7 @@ from services.curtailment_service import (
 )
 
 _MAKS_SECENEK = 500
+_OK_FLAG = "_talimat_edit_ok_msg"
 
 
 def _f(x, nd=2):
@@ -31,49 +36,72 @@ def _f(x, nd=2):
     return round(v, nd)
 
 
-def render_talimat_edit_panel(df_table, df_scope, secili_santral, current_user):
+def _form_temizle(orig_idx):
+    """Kaydet sonrası eski widget state'i yapışmasın diye form anahtarlarını temizle."""
+    _sonek = f"_{orig_idx}"
+    for _k in [k for k in list(st.session_state.keys())
+               if k.startswith("edit_yat_") and k.endswith(_sonek)]:
+        try:
+            del st.session_state[_k]
+        except Exception:
+            pass
+
+
+def render_talimat_edit_panel(df_table, df_scope, secili_santral, current_user,
+                              preselected_idx=None, use_expander=True):
     """Filtrelenmiş tablo satırlarından birini yerinde düzenlemeyi sağlar."""
-    with st.expander("✏️ Mevcut Talimat Kaydını Düzenle", expanded=False):
+    def _icerik():
+        _ok = st.session_state.pop(_OK_FLAG, None)
+        if _ok:
+            st.success(f"✅ {_ok}")
+
         if df_scope is None or df_scope.empty or df_table is None or df_table.empty:
             st.info("Düzenlenecek talimat kaydı bulunmuyor.")
             return
 
-        # df_table zaten en yeni üstte sıralıdır; ilk 500 satır sunulur.
-        secim_df = df_table.head(_MAKS_SECENEK)
-        if len(df_table) > _MAKS_SECENEK:
-            st.caption(
-                f"ℹ️ {len(df_table):,} kayıt var; ilk {_MAKS_SECENEK} gösteriliyor. "
-                "Aradığınız kayıt yoksa tarih/santral filtresini daraltın."
-            )
-
-        secim_ops = []
-        for _i, r in secim_df.iterrows():
+        if preselected_idx is not None:
             try:
-                _oid = int(r["_Orig_Index"])
-            except (TypeError, ValueError, KeyError):
-                continue
-            secim_ops.append((
-                _oid,
-                f"{r.get('Tarih', '?')} {r.get('Başlangıç Saati', '?')}-{r.get('Bitiş Saati', '?')} | "
-                f"{r.get('Santral', r.get('sheet_name', secili_santral))} | "
-                f"{r.get('Talimat Tipi', '?')} | Kayıp: {r.get('SAATLİK KAYIP', '?')}",
-            ))
-        if not secim_ops:
-            st.info("Düzenlenecek talimat kaydı bulunmuyor.")
-            return
+                orig_idx = int(preselected_idx)
+                row = df_scope.loc[orig_idx]
+            except Exception:
+                st.warning("Seçili kayıt bulunamadı; tablodan yeniden seçin.")
+                return
+        else:
+            # Seçim kutusu yedeği (tablo seçimi yoksa)
+            secim_df = df_table.head(_MAKS_SECENEK)
+            if len(df_table) > _MAKS_SECENEK:
+                st.caption(
+                    f"ℹ️ {len(df_table):,} kayıt var; ilk {_MAKS_SECENEK} gösteriliyor. "
+                    "Aradığınız kayıt yoksa tarih/santral filtresini daraltın."
+                )
+            secim_ops = []
+            for _i, r in secim_df.iterrows():
+                try:
+                    _oid = int(r["_Orig_Index"])
+                except (TypeError, ValueError, KeyError):
+                    continue
+                secim_ops.append((
+                    _oid,
+                    f"{r.get('Tarih', '?')} {r.get('Başlangıç Saati', '?')}-{r.get('Bitiş Saati', '?')} | "
+                    f"{r.get('Santral', r.get('sheet_name', secili_santral))} | "
+                    f"{r.get('Talimat Tipi', '?')} | Kayıp: {r.get('SAATLİK KAYIP', '?')}",
+                ))
+            if not secim_ops:
+                st.info("Düzenlenecek talimat kaydı bulunmuyor.")
+                return
 
-        secili_tup = st.selectbox(
-            "Düzenlenecek Talimatı Seçin:",
-            secim_ops,
-            format_func=lambda x: x[1],
-            key="sel_edit_row_scoped",
-        )
-        orig_idx = int(secili_tup[0])
-        try:
-            row = df_scope.loc[orig_idx]
-        except Exception:
-            st.error("Seçili kayıt bulunamadı; tabloyu yenileyip tekrar deneyin.")
-            return
+            secili_tup = st.selectbox(
+                "Düzenlenecek Talimatı Seçin:",
+                secim_ops,
+                format_func=lambda x: x[1],
+                key="sel_edit_row_scoped",
+            )
+            orig_idx = int(secili_tup[0])
+            try:
+                row = df_scope.loc[orig_idx]
+            except Exception:
+                st.error("Seçili kayıt bulunamadı; tabloyu yenileyip tekrar deneyin.")
+                return
 
         _s0 = pd.to_datetime(row.get("start_dt"))
         _e0 = pd.to_datetime(row.get("end_dt"))
@@ -137,8 +165,11 @@ def render_talimat_edit_panel(df_table, df_scope, secili_santral, current_user):
                     value=_f(row.get("osos_uretim_mwh")), step=0.5, format="%.2f",
                     key=f"edit_yat_osos_{orig_idx}",
                 )
+            _acik_raw = str(row.get("uyari", "") or "")
+            if _acik_raw.strip().lower() in ("nan", "none"):
+                _acik_raw = ""
             e_acik = st.text_input(
-                "Açıklama", value=str(row.get("uyari", "") or ""),
+                "Açıklama", value=_acik_raw,
                 key=f"edit_yat_acik_{orig_idx}",
             )
             oto_hesap = st.checkbox(
@@ -181,7 +212,14 @@ def render_talimat_edit_panel(df_table, df_scope, secili_santral, current_user):
                 duzenleyen_kullanici=current_user or "Saha Operatörü",
             )
             if ok:
-                st.success(f"✅ {msg}")
+                _form_temizle(orig_idx)
+                st.session_state[_OK_FLAG] = msg
                 st.rerun()
             else:
                 st.error(f"❌ {msg}")
+
+    if use_expander:
+        with st.expander("✏️ Mevcut Talimat Kaydını Düzenle", expanded=False):
+            _icerik()
+    else:
+        _icerik()

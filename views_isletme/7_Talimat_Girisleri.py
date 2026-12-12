@@ -199,10 +199,21 @@ with col_bar2:
         )
 
 # ==============================================================================
+# SEKME YAPISI (Majör giriş ekranı mimarisi): giriş ve liste/düzenleme ayrı.
+# ==============================================================================
+tab_add, tab_list = st.tabs(
+    [
+        "➕ Yeni Talimat Ekle",
+        "📋 Kayıtlı Talimatlar & Düzenle",
+    ]
+)
+
+# ==============================================================================
 # ➕ YENİ TALİMAT EKLEME PANELİ — TÜM HÜCRELER TEK SATIRDA (SINGLE ROW ENTRY)
 # Sütunlar: Tarih | Talimat Tipi | Başlangıç Saati | Bitiş Saati | Talimat Süresi | Possible Power | KGÜP | OSOS Üretim | SAATLİK KAYIP | Açıklama
 # ==============================================================================
-with st.expander("➕ Yeni Talimat Ekle", expanded=True):
+with tab_add:
+    st.caption("Yeni operasyonel talimat kaydını buradan girin; kayıtlı talimatlar diğer sekmede listelenir ve düzenlenir.")
     yeni_sinir = float(st.session_state.get("_val_sinir", 0.0))
 
     st.markdown("""
@@ -488,181 +499,204 @@ with st.expander("➕ Yeni Talimat Ekle", expanded=True):
 
 st.markdown("<div style='margin-bottom: 10px;'></div>", unsafe_allow_html=True)
 
-# ==============================================================================
-# 📋 SİSTEMDE KAYITLI TALİMATLAR TABLOSU
-# Sıralama: Tarih | Talimat Tipi | Başlangıç Saati | Bitiş Saati | Talimat Süresi | Possible Power | KGÜP | OSOS Üretim | SAATLİK KAYIP | Açıklama
-# ==============================================================================
-render_section_header(f"📑 {secili_santral} — Sistemde Kayıtlı Talimatlar")
+with tab_list:
+    # ==============================================================================
+    # 📋 SİSTEMDE KAYITLI TALİMATLAR TABLOSU + TABLO ÜZERİNDEN DÜZENLEME
+    # Sıralama: Tarih | Talimat Tipi | Başlangıç Saati | Bitiş Saati | Talimat Süresi | Possible Power | KGÜP | OSOS Üretim | SAATLİK KAYIP | Açıklama
+    # ==============================================================================
+    render_section_header(f"📑 {secili_santral} — Sistemde Kayıtlı Talimatlar")
 
-if df_scope.empty:
-    st.info(f"{secili_santral} santraline ait henüz bir talimat kaydı bulunmuyor. Yukarıdaki satırdan yeni talimat ekleyebilirsiniz.")
-else:
-    # Filtre Alanı
-    f_col1, f_col2 = st.columns([4.0, 4.0])
-    with f_col1:
-        mevcut_turler = ["Tümü"] + sorted([t for t in df_scope["talimat_turu"].dropna().unique().tolist() if str(t).strip()])
-        sec_tur = st.selectbox("Talimat Türü Filtresi", mevcut_turler, index=0, key="table_filt_tur")
-    with f_col2:
-        sadece_fiili = st.checkbox("Sadece Fiili Kısıntıları Göster (Talimat Yok hariç)", value=False, key="table_filt_fiili")
-
-    df_f = df_scope.copy()
-    if sec_tur != "Tümü" and "talimat_turu" in df_f.columns:
-        df_f = df_f[df_f["talimat_turu"] == sec_tur]
-    if sadece_fiili and "talimat_turu" in df_f.columns:
-        df_f = df_f[df_f["talimat_turu"].astype(str).str.lower() != "talimat yok"]
-
-    st.caption(f"{secili_santral} için toplam **{len(df_f):,}** kayıt listeleniyor.")
-
-    # Vektörel Tablo Hazırlığı (Satır bazlı .apply(axis=1) olmadan)
-    def _fmt_num_col(series: pd.Series) -> list[str]:
-        vals = pd.to_numeric(series, errors="coerce").to_numpy(dtype=float)
-        return [f"{v:.2f}" if np.isfinite(v) else "-" for v in vals]
-
-    # Talimat Miktarı: ilk dolu sütunu vektörel al (yat -> enerji_ticaret -> yal)
-    _tal_cols = [c for c in ("yat_talimati_mwh", "enerji_ticaret_curtailment_mwh", "yal_talimati_mwh") if c in df_f.columns]
-    if _tal_cols:
-        _tal_first = df_f[_tal_cols].apply(pd.to_numeric, errors="coerce").bfill(axis=1).iloc[:, 0]
-        _tal_formatted = _fmt_num_col(_tal_first)
+    if df_scope.empty:
+        st.info(f"{secili_santral} santraline ait henüz bir talimat kaydı bulunmuyor. Yukarıdaki satırdan yeni talimat ekleyebilirsiniz.")
     else:
-        _tal_formatted = ["-"] * len(df_f)
+        # Filtre Alanı
+        f_col1, f_col2 = st.columns([4.0, 4.0])
+        with f_col1:
+            mevcut_turler = ["Tümü"] + sorted([t for t in df_scope["talimat_turu"].dropna().unique().tolist() if str(t).strip()])
+            sec_tur = st.selectbox("Talimat Türü Filtresi", mevcut_turler, index=0, key="table_filt_tur")
+        with f_col2:
+            sadece_fiili = st.checkbox("Sadece Fiili Kısıntıları Göster (Talimat Yok hariç)", value=False, key="table_filt_fiili")
 
-    # SAATLİK KAYIP Hücre Formatı (Vektörel)
-    _tur_upper = df_f["talimat_turu"].fillna("").astype(str).str.upper().to_numpy()
-    _kayip_num = pd.to_numeric(df_f["saatlik_kayip_mwh"], errors="coerce").to_numpy(dtype=float)
-    _kayip_formatted = [
-        "YAL Talimatı Uygulanmıştır"
-        if "YAL" in t_u
-        else ("Üretim Kaybı Yoktur" if (not np.isfinite(kv) or kv <= 0.0) else f"{kv:.2f}")
-        for t_u, kv in zip(_tur_upper, _kayip_num)
-    ]
+        df_f = df_scope.copy()
+        if sec_tur != "Tümü" and "talimat_turu" in df_f.columns:
+            df_f = df_f[df_f["talimat_turu"] == sec_tur]
+        if sadece_fiili and "talimat_turu" in df_f.columns:
+            df_f = df_f[df_f["talimat_turu"].astype(str).str.lower() != "talimat yok"]
 
-    _start_dt_s = pd.to_datetime(df_f["start_dt"], errors="coerce")
-    _end_dt_s = pd.to_datetime(df_f["end_dt"], errors="coerce")
-    _sure_vals = pd.to_numeric(df_f["talimat_suresi_saat"], errors="coerce").to_numpy(dtype=float)
-    _sure_formatted = [format_sure_insan(v) if np.isfinite(v) else "-" for v in _sure_vals]
+        st.caption(f"{secili_santral} için toplam **{len(df_f):,}** kayıt listeleniyor.")
 
-    table_data = {"_Orig_Index": df_f.index.to_numpy()}
-    if not is_technician:
-        table_data["Santral"] = df_f["sheet_name"].to_numpy()
+        # Vektörel Tablo Hazırlığı (Satır bazlı .apply(axis=1) olmadan)
+        def _fmt_num_col(series: pd.Series) -> list[str]:
+            vals = pd.to_numeric(series, errors="coerce").to_numpy(dtype=float)
+            return [f"{v:.2f}" if np.isfinite(v) else "-" for v in vals]
 
-    table_data["Tarih"] = _start_dt_s.dt.strftime("%d.%m.%Y").to_numpy()
-    table_data["Talimat Tipi"] = df_f["talimat_turu"].to_numpy()
-    table_data["Başlangıç Saati"] = _start_dt_s.dt.strftime("%H:%M").to_numpy()
-    table_data["Bitiş Saati"] = _end_dt_s.dt.strftime("%H:%M").to_numpy()
-    table_data["Talimat Süresi"] = _sure_formatted
-    table_data["Possible Power"] = _fmt_num_col(df_f["possible_power_mwh"])
-    table_data["KGÜP"] = _fmt_num_col(df_f["kgup_mwh"])
-    table_data["Talimat Miktarı"] = _tal_formatted
-    table_data["OSOS Üretim"] = _fmt_num_col(df_f["osos_uretim_mwh"])
-    table_data["SAATLİK KAYIP"] = _kayip_formatted
-    if "major_cakisma_dusum_mwh" in df_f.columns and "net_talimat_kayip_mwh" in df_f.columns:
-        _dusum_vals = pd.to_numeric(df_f["major_cakisma_dusum_mwh"], errors="coerce").fillna(0.0).to_numpy(dtype=float)
-        _net_vals = pd.to_numeric(df_f["net_talimat_kayip_mwh"], errors="coerce").fillna(0.0).to_numpy(dtype=float)
-        table_data["Majör Düşüm (MWh)"] = [f"-{v:.2f}" if v > 0 else "-" for v in _dusum_vals]
-        table_data["Net Kayıp (MWh)"] = [
+        # Talimat Miktarı: ilk dolu sütunu vektörel al (yat -> enerji_ticaret -> yal)
+        _tal_cols = [c for c in ("yat_talimati_mwh", "enerji_ticaret_curtailment_mwh", "yal_talimati_mwh") if c in df_f.columns]
+        if _tal_cols:
+            _tal_first = df_f[_tal_cols].apply(pd.to_numeric, errors="coerce").bfill(axis=1).iloc[:, 0]
+            _tal_formatted = _fmt_num_col(_tal_first)
+        else:
+            _tal_formatted = ["-"] * len(df_f)
+
+        # SAATLİK KAYIP Hücre Formatı (Vektörel)
+        _tur_upper = df_f["talimat_turu"].fillna("").astype(str).str.upper().to_numpy()
+        _kayip_num = pd.to_numeric(df_f["saatlik_kayip_mwh"], errors="coerce").to_numpy(dtype=float)
+        _kayip_formatted = [
             "YAL Talimatı Uygulanmıştır"
             if "YAL" in t_u
-            else ("Üretim Kaybı Yoktur" if (not np.isfinite(nv) or nv <= 0.0) else f"{nv:.2f}")
-            for t_u, nv in zip(_tur_upper, _net_vals)
+            else ("Üretim Kaybı Yoktur" if (not np.isfinite(kv) or kv <= 0.0) else f"{kv:.2f}")
+            for t_u, kv in zip(_tur_upper, _kayip_num)
         ]
-        _m_turbs = df_f["major_aktif_turbinler"].fillna("").astype(str).to_numpy()
-        _m_yontem = df_f["major_hesap_yontemi"].fillna("").astype(str).to_numpy()
-        table_data["Majör Çakışma"] = [
-            f"{tb} ({yn})" if tb else "-"
-            for tb, yn in zip(_m_turbs, _m_yontem)
-        ]
-    table_data["Açıklama"] = df_f["uyari"].fillna("").astype(str).replace({"None": "", "none": "", "nan": "", "NaN": ""}).to_numpy()
-    table_data["_sort_dt"] = _start_dt_s.to_numpy()
 
-    df_table = pd.DataFrame(table_data)
+        _start_dt_s = pd.to_datetime(df_f["start_dt"], errors="coerce")
+        _end_dt_s = pd.to_datetime(df_f["end_dt"], errors="coerce")
+        _sure_vals = pd.to_numeric(df_f["talimat_suresi_saat"], errors="coerce").to_numpy(dtype=float)
+        _sure_formatted = [format_sure_insan(v) if np.isfinite(v) else "-" for v in _sure_vals]
 
-    # En yeni kayıt en üstte (kronolojik sıralama)
-    df_table = df_table.sort_values(by="_sort_dt", ascending=False).drop(columns=["_sort_dt"]).reset_index(drop=True)
-    df_export = df_table.drop(columns=["_Orig_Index"])
+        table_data = {"_Orig_Index": df_f.index.to_numpy()}
+        if not is_technician:
+            table_data["Santral"] = df_f["sheet_name"].to_numpy()
 
-    st.dataframe(
-        df_export,
-        width="stretch",
-        height=450
-    )
+        table_data["Tarih"] = _start_dt_s.dt.strftime("%d.%m.%Y").to_numpy()
+        table_data["Talimat Tipi"] = df_f["talimat_turu"].to_numpy()
+        table_data["Başlangıç Saati"] = _start_dt_s.dt.strftime("%H:%M").to_numpy()
+        table_data["Bitiş Saati"] = _end_dt_s.dt.strftime("%H:%M").to_numpy()
+        table_data["Talimat Süresi"] = _sure_formatted
+        table_data["Possible Power"] = _fmt_num_col(df_f["possible_power_mwh"])
+        table_data["KGÜP"] = _fmt_num_col(df_f["kgup_mwh"])
+        table_data["Talimat Miktarı"] = _tal_formatted
+        table_data["OSOS Üretim"] = _fmt_num_col(df_f["osos_uretim_mwh"])
+        table_data["SAATLİK KAYIP"] = _kayip_formatted
+        if "major_cakisma_dusum_mwh" in df_f.columns and "net_talimat_kayip_mwh" in df_f.columns:
+            _dusum_vals = pd.to_numeric(df_f["major_cakisma_dusum_mwh"], errors="coerce").fillna(0.0).to_numpy(dtype=float)
+            _net_vals = pd.to_numeric(df_f["net_talimat_kayip_mwh"], errors="coerce").fillna(0.0).to_numpy(dtype=float)
+            table_data["Majör Düşüm (MWh)"] = [f"-{v:.2f}" if v > 0 else "-" for v in _dusum_vals]
+            table_data["Net Kayıp (MWh)"] = [
+                "YAL Talimatı Uygulanmıştır"
+                if "YAL" in t_u
+                else ("Üretim Kaybı Yoktur" if (not np.isfinite(nv) or nv <= 0.0) else f"{nv:.2f}")
+                for t_u, nv in zip(_tur_upper, _net_vals)
+            ]
+            _m_turbs = df_f["major_aktif_turbinler"].fillna("").astype(str).to_numpy()
+            _m_yontem = df_f["major_hesap_yontemi"].fillna("").astype(str).to_numpy()
+            table_data["Majör Çakışma"] = [
+                f"{tb} ({yn})" if tb else "-"
+                for tb, yn in zip(_m_turbs, _m_yontem)
+            ]
+        table_data["Açıklama"] = df_f["uyari"].fillna("").astype(str).replace({"None": "", "none": "", "nan": "", "NaN": ""}).to_numpy()
+        table_data["_sort_dt"] = _start_dt_s.to_numpy()
 
-    # Dışa Aktarma Butonları (Lazy Excel — sayfa açılışında openpyxl çalışmaz!)
-    c_down_csv, c_down_xl, c_space = st.columns([2.0, 2.2, 3.8])
-    with c_down_csv:
-        csv_bytes = df_export.to_csv(index=False).encode('utf-8-sig')
-        st.download_button(
-            label="📥 Tabloyu CSV İndir",
-            data=csv_bytes,
-            file_name=f"talimatlar_{secili_santral}_{datetime.date.today()}.csv",
-            mime="text/csv",
-            width="stretch"
+        df_table = pd.DataFrame(table_data)
+
+        # En yeni kayıt en üstte (kronolojik sıralama)
+        df_table = df_table.sort_values(by="_sort_dt", ascending=False).drop(columns=["_sort_dt"]).reset_index(drop=True)
+        df_export = df_table.drop(columns=["_Orig_Index"])
+
+        _tbl_key = f"talimat_list_table_{secili_santral}"
+        st.dataframe(
+            df_export,
+            width="stretch",
+            height=450,
+            on_select="rerun",
+            selection_mode="single-row",
+            key=_tbl_key,
         )
-    with c_down_xl:
-        _xl_sig = (secili_santral, sec_tur, bool(sadece_fiili), int(len(df_export)), str(df_export["Tarih"].iloc[0]) if not df_export.empty else "")
-        _xl_ready = st.session_state.get("_talimat_xl_cache")
-        if _xl_ready is not None and _xl_ready[0] == _xl_sig:
+        _sec_state = st.session_state.get(_tbl_key, {}) or {}
+        _sec_rows = ((_sec_state.get("selection") or {}).get("rows")) or []
+        _sec_orig_idx = None
+        if _sec_rows:
+            try:
+                _sec_orig_idx = int(df_table.iloc[int(_sec_rows[0])]["_Orig_Index"])
+            except Exception:
+                _sec_orig_idx = None
+
+        # Dışa Aktarma Butonları (Lazy Excel — sayfa açılışında openpyxl çalışmaz!)
+        c_down_csv, c_down_xl, c_space = st.columns([2.0, 2.2, 3.8])
+        with c_down_csv:
+            csv_bytes = df_export.to_csv(index=False).encode('utf-8-sig')
             st.download_button(
-                label="📥 Excel Dosyasını İndir (.xlsx)",
-                data=_xl_ready[1],
-                file_name=f"talimatlar_{secili_santral}_{datetime.date.today()}.xlsx",
-                mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-                width="stretch",
-                key="btn_dl_talimat_xl_ready",
+                label="📥 Tabloyu CSV İndir",
+                data=csv_bytes,
+                file_name=f"talimatlar_{secili_santral}_{datetime.date.today()}.csv",
+                mime="text/csv",
+                width="stretch"
             )
-        else:
-            if st.button("📊 Excel Dosyasını Hazırla (.xlsx)", width="stretch", key="btn_prep_talimat_xl"):
-                xl_buf = io.BytesIO()
-                with pd.ExcelWriter(xl_buf, engine='openpyxl') as writer:
-                    df_export.to_excel(writer, index=False, sheet_name=secili_santral[:31])
-                st.session_state["_talimat_xl_cache"] = (_xl_sig, xl_buf.getvalue())
-                st.rerun()
-
-    # Satır Seçerek Düzenleme Paneli (modüler bileşen; ekle/kopyala/sil akışlarına dokunmaz)
-    st.markdown("<div style='margin-top: 15px;'></div>", unsafe_allow_html=True)
-    _duzenleyen = st.session_state.get("username") or logged_user.get("username") or "Saha Operatörü"
-    render_talimat_edit_panel(df_table, df_scope, secili_santral, _duzenleyen)
-
-    # Satır Seçerek Kopyalama ve Silme Panelleri
-    st.markdown("<div style='margin-top: 15px;'></div>", unsafe_allow_html=True)
-    c_pan_dup, c_pan_del = st.columns(2)
-
-    with c_pan_dup:
-        with st.expander(f"📋 {secili_santral} İçin Seçili Talimatı Sonraki Saate Kopyala (+1 Saat)"):
-            secim_ops = []
-            for i, r in df_table.head(30).iterrows():
-                secim_ops.append((int(r["_Orig_Index"]), f"{r['Tarih']} {r['Başlangıç Saati']}-{r['Bitiş Saati']} | {r['Talimat Tipi']} | Kayıp: {r['SAATLİK KAYIP']}"))
-            
-            if secim_ops:
-                secili_tup = st.selectbox(
-                    "Kopyalanacak Talimatı Seçin:",
-                    secim_ops,
-                    format_func=lambda x: x[1],
-                    key="sel_clone_row_scoped"
+        with c_down_xl:
+            _xl_sig = (secili_santral, sec_tur, bool(sadece_fiili), int(len(df_export)), str(df_export["Tarih"].iloc[0]) if not df_export.empty else "")
+            _xl_ready = st.session_state.get("_talimat_xl_cache")
+            if _xl_ready is not None and _xl_ready[0] == _xl_sig:
+                st.download_button(
+                    label="📥 Excel Dosyasını İndir (.xlsx)",
+                    data=_xl_ready[1],
+                    file_name=f"talimatlar_{secili_santral}_{datetime.date.today()}.xlsx",
+                    mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                    width="stretch",
+                    key="btn_dl_talimat_xl_ready",
                 )
-                if st.button("🚀 Bu Talimatı Sonraki Saate Kopyala", type="secondary", width="stretch", key="btn_clone_selected_scoped"):
-                    secili_orig_idx = secili_tup[0]
-                    with st.spinner("Seçili talimat ertesi saate kopyalanıyor..."):
-                        ok_c, msg_c = duplicate_curtailment_entry(secili_orig_idx)
-                    if ok_c:
-                        st.success(f"✅ {msg_c}")
-                        st.rerun()
-                    else:
-                        st.error(f"❌ {msg_c}")
+            else:
+                if st.button("📊 Excel Dosyasını Hazırla (.xlsx)", width="stretch", key="btn_prep_talimat_xl"):
+                    xl_buf = io.BytesIO()
+                    with pd.ExcelWriter(xl_buf, engine='openpyxl') as writer:
+                        df_export.to_excel(writer, index=False, sheet_name=secili_santral[:31])
+                    st.session_state["_talimat_xl_cache"] = (_xl_sig, xl_buf.getvalue())
+                    st.rerun()
 
-    with c_pan_del:
-        with st.expander("🗑️ Hatalı Kaydı Sil"):
-            if not df_scope.empty:
-                silme_ops = []
-                for idx_orig in df_scope.index[-20:]:
-                    r_sil_candidate = df_scope.loc[idx_orig]
-                    silme_ops.append((int(idx_orig), f"No: {idx_orig} | {r_sil_candidate['start_dt']:%d.%m %H:%M} | {r_sil_candidate['talimat_turu']}"))
+        # Tablodan Seçerek Düzenleme (modüler bileşen; ekle/kopyala/sil akışlarına dokunmaz)
+        st.markdown("<div style='margin-top: 15px;'></div>", unsafe_allow_html=True)
+        _ok_msg = st.session_state.pop("_talimat_edit_ok_msg", None)
+        if _ok_msg:
+            st.success(f"✅ {_ok_msg}")
+        _duzenleyen = st.session_state.get("username") or logged_user.get("username") or "Saha Operatörü"
+        if _sec_orig_idx is None:
+            st.caption("👆 Düzenlemek için yukarıdaki tablodan bir satır seçin.")
+        else:
+            st.markdown("#### ✏️ Seçili Talimat Kaydını Düzenle")
+            render_talimat_edit_panel(
+                df_table, df_scope, secili_santral, _duzenleyen,
+                preselected_idx=_sec_orig_idx, use_expander=False,
+            )
+
+        # Satır Seçerek Kopyalama ve Silme Panelleri
+        st.markdown("<div style='margin-top: 15px;'></div>", unsafe_allow_html=True)
+        c_pan_dup, c_pan_del = st.columns(2)
+
+        with c_pan_dup:
+            with st.expander(f"📋 {secili_santral} İçin Seçili Talimatı Sonraki Saate Kopyala (+1 Saat)"):
+                secim_ops = []
+                for i, r in df_table.head(30).iterrows():
+                    secim_ops.append((int(r["_Orig_Index"]), f"{r['Tarih']} {r['Başlangıç Saati']}-{r['Bitiş Saati']} | {r['Talimat Tipi']} | Kayıp: {r['SAATLİK KAYIP']}"))
+            
+                if secim_ops:
+                    secili_tup = st.selectbox(
+                        "Kopyalanacak Talimatı Seçin:",
+                        secim_ops,
+                        format_func=lambda x: x[1],
+                        key="sel_clone_row_scoped"
+                    )
+                    if st.button("🚀 Bu Talimatı Sonraki Saate Kopyala", type="secondary", width="stretch", key="btn_clone_selected_scoped"):
+                        secili_orig_idx = secili_tup[0]
+                        with st.spinner("Seçili talimat ertesi saate kopyalanıyor..."):
+                            ok_c, msg_c = duplicate_curtailment_entry(secili_orig_idx)
+                        if ok_c:
+                            st.success(f"✅ {msg_c}")
+                            st.rerun()
+                        else:
+                            st.error(f"❌ {msg_c}")
+
+        with c_pan_del:
+            with st.expander("🗑️ Hatalı Kaydı Sil"):
+                if not df_scope.empty:
+                    silme_ops = []
+                    for idx_orig in df_scope.index[-20:]:
+                        r_sil_candidate = df_scope.loc[idx_orig]
+                        silme_ops.append((int(idx_orig), f"No: {idx_orig} | {r_sil_candidate['start_dt']:%d.%m %H:%M} | {r_sil_candidate['talimat_turu']}"))
                 
-                sec_del = st.selectbox("Silinecek Talimatı Seçin:", silme_ops, format_func=lambda x: x[1], key="sel_del_row")
-                if st.button("🚨 Seçili Kaydı Kalıcı Olarak Sil", type="primary", key="btn_sil_direkt_scoped"):
-                    del_orig_idx = sec_del[0]
-                    ok_d, msg_d = delete_curtailment_entry(del_orig_idx)
-                    if ok_d:
-                        st.success(f"✅ {msg_d}")
-                        st.rerun()
-                    else:
-                        st.error(f"❌ {msg_d}")
+                    sec_del = st.selectbox("Silinecek Talimatı Seçin:", silme_ops, format_func=lambda x: x[1], key="sel_del_row")
+                    if st.button("🚨 Seçili Kaydı Kalıcı Olarak Sil", type="primary", key="btn_sil_direkt_scoped"):
+                        del_orig_idx = sec_del[0]
+                        ok_d, msg_d = delete_curtailment_entry(del_orig_idx)
+                        if ok_d:
+                            st.success(f"✅ {msg_d}")
+                            st.rerun()
+                        else:
+                            st.error(f"❌ {msg_d}")
