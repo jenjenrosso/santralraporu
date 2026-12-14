@@ -20,6 +20,27 @@ from services.plant_data_service import (
 )
 
 try:
+    from config.scada_column_profiles import profile_covers as _profile_covers
+except Exception:  # pragma: no cover
+    def _profile_covers(_loaded, _wanted):
+        # Sözleşme modülü yoksa güvenli tarafta kal: her zaman yeniden yükle.
+        return False
+
+# M3: istenen profil sayfa bazlı çözülür (sayfa menüsü çizilmeden ÖNCEki
+# etikete göre; bir adım gecikme kapsama kuralıyla tolere edilir).
+# Tanınmayan sayfa "full" alır (fail-safe). Modül düzeyi yedek:
+_WANTED_SCADA_PROFILE = "full"
+
+
+def _wanted_profile_for_sidebar(key_suffix, page_label):
+    """O anki sidebar sayfası için istenen SCADA profili (ad ya da ad listesi)."""
+    try:
+        from config.scada_column_profiles import wanted_scada_profile as _wsp
+        return _wsp(key_suffix, page_label)
+    except Exception:
+        return "full"
+
+try:
     from config.plant_registry import get_default_plant_id as _default_plant_id
 except Exception:  # pragma: no cover
     def _default_plant_id() -> str:
@@ -109,7 +130,7 @@ def render_plant_selector_and_load_data(key_suffix: str, load_data: bool = True,
     plant_changed = (st.session_state.get('_loaded_plant') != active_plant)
     if not load_data or (not load_scada and not load_event):
         if plant_changed:
-            for _k in ('df_scada', 'df_event', 'df_scada_recent'):
+            for _k in ('df_scada', 'df_event', 'df_scada_recent', '_loaded_scada_profile'):
                 st.session_state.pop(_k, None)
             try:
                 clear_all_caches()
@@ -120,6 +141,18 @@ def render_plant_selector_and_load_data(key_suffix: str, load_data: bool = True,
 
     scada_missing = load_scada and ('df_scada' not in st.session_state or st.session_state.get('df_scada') is None or getattr(st.session_state.get('df_scada'), 'empty', False))
     event_missing = load_event and ('df_event' not in st.session_state or st.session_state.get('df_event') is None or getattr(st.session_state.get('df_event'), 'empty', False))
+
+    # M2 profil izleme: yüklü profil isteneni kapsamıyorsa (dar -> geniş geçiş)
+    # yeniden yüklenir; yüklü profil daha genişse disk okuması atlanır.
+    # M3: istenen profil o anki sidebar sayfasından çözülür (fail-safe "full").
+    _page_label_now = st.session_state.get(_menu_key) if _menu_key else None
+    _WANTED_SCADA_PROFILE = _wanted_profile_for_sidebar(key_suffix, _page_label_now)
+    _loaded_profile = st.session_state.get('_loaded_scada_profile')
+    _profile_yetersiz = bool(
+        load_scada
+        and _loaded_profile is not None
+        and not _profile_covers(_loaded_profile, _WANTED_SCADA_PROFILE)
+    )
 
     eff_start = None
     eff_end = None
@@ -198,7 +231,7 @@ def render_plant_selector_and_load_data(key_suffix: str, load_data: bool = True,
     except Exception:
         eff_start, eff_end, range_gap = None, None, False
 
-    if plant_changed or scada_missing or event_missing or range_gap or mode_changed:
+    if plant_changed or scada_missing or event_missing or range_gap or mode_changed or _profile_yetersiz:
         if plant_changed or mode_changed or range_gap:
             st.session_state.pop('df_daily_summary', None)
             st.session_state.pop('_daily_summary_plant', None)
@@ -207,6 +240,7 @@ def render_plant_selector_and_load_data(key_suffix: str, load_data: bool = True,
             st.session_state.pop('df_scada', None)
             st.session_state.pop('df_event', None)
             st.session_state.pop('df_scada_recent', None)
+            st.session_state.pop('_loaded_scada_profile', None)
             if mode_changed:
                 st.session_state.pop('global_date_picker_an_initialized', None)
             st.session_state.pop('_loaded_range_start', None)
@@ -227,9 +261,16 @@ def render_plant_selector_and_load_data(key_suffix: str, load_data: bool = True,
         st.session_state['_loaded_mode'] = mode
 
         if load_scada:
-            df_scada, df_recent = load_scada_for_plant(active_plant, start_date=eff_start, end_date=eff_end)
+            # Yalnızca profil yükseltmesi gerekiyorsa aynı pencere yeniden okunur;
+            # aralık/tesis/mode değişmediyse eff_* değerleri aynen korunur.
+            if _profile_yetersiz and not (plant_changed or mode_changed or range_gap or scada_missing):
+                eff_start = st.session_state.get('_loaded_range_start') or eff_start
+                eff_end = st.session_state.get('_loaded_range_end') or eff_end
+            df_scada, df_recent = load_scada_for_plant(active_plant, start_date=eff_start, end_date=eff_end,
+                                                       column_profile=_WANTED_SCADA_PROFILE)
             if df_scada is not None:
                 st.session_state['df_scada'] = df_scada
+                st.session_state['_loaded_scada_profile'] = _WANTED_SCADA_PROFILE
                 if df_recent is not None:
                     st.session_state['df_scada_recent'] = df_recent
                 else:
@@ -237,6 +278,7 @@ def render_plant_selector_and_load_data(key_suffix: str, load_data: bool = True,
             else:
                 st.session_state.pop('df_scada', None)
                 st.session_state.pop('df_scada_recent', None)
+                st.session_state.pop('_loaded_scada_profile', None)
 
         if load_event:
             df_event = load_event_for_plant(active_plant, apply_overrides=apply_event_overrides)

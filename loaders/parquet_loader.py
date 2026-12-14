@@ -75,18 +75,38 @@ def get_parquet_date_bounds(path: str):
     except Exception:
         return None, None
 
-def load_parquet_cached(path: str, start_date=None, end_date=None, columns=None, copy: bool = True) -> pd.DataFrame:
-    """Önbellekli parquet okuma: anahtar = yol + dosya-mtime + filtreler.
+def load_parquet_cached(path: str, start_date=None, end_date=None, columns=None, copy: bool = True, column_profile: str = "full") -> pd.DataFrame:
+    """Önbellekli parquet okuma: anahtar = yol + dosya-mtime + filtreler + sutunlar.
 
     Faz 3: dosya değişince mtime anahtarı ıskalar (bayat okuma yok);
     varsayılan olarak `.copy()` ile izole edilir (çağıran mutasyonu
     önbelleği kirletemez). Salt-okunur hızlı yol için `copy=False` verilebilir.
+
+    M2 dar sütun: `columns` açık verilirse aynen o kullanılır (eski davranış).
+    Verilmezse ve `column_profile != "full"` ise şema okunup profile göre
+    çözümlenmiş sütunlar diskten okunur; önbellek anahtarı çözümlenmiş
+    sütun demetini içerdiği için dar profil ile "full" profil birbirini
+    ASLA ezmez.
     """
     try:
         mtime_ns = os.stat(path).st_mtime_ns
     except OSError:
         return pd.DataFrame()
     cols = tuple(columns) if columns is not None else None
+    if cols is None:
+        from config.scada_column_profiles import normalize_profile_name as _np, resolve_columns_for_profile as _rp
+        _names = column_profile if isinstance(column_profile, (list, tuple, set, frozenset)) else [column_profile]
+        _names = [_np(n) for n in _names]
+        if "full" not in _names:
+            try:
+                import pyarrow.parquet as _pq
+                _snames = list(_pq.ParquetFile(path).schema_arrow.names)
+            except Exception:
+                _snames = []
+            if _snames:
+                _res = _rp(_snames, list(column_profile) if isinstance(column_profile, (list, tuple, set, frozenset)) else column_profile)
+                # Bos cozumleme = guvensiz daraltma yapma, tam okumaya dus.
+                cols = tuple(_res) if _res else None
     df = _cached_parquet_read(
         path,
         mtime_ns,
