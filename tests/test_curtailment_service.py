@@ -376,3 +376,12 @@ def test_audit_kwh_hatasini_yakalar():
     out = audit_curtailment_dataframe(df)
     assert not out.empty
     assert "possible_osos_tutarsizligi" in set(out["issue_type"])
+
+
+def test_talimat_listesi_tarih_filtreli_ust_kopyasiz():
+    """Kaynak sözleşmesi: üst hızlı kopya butonu yok, santral-bazlı tarih filtresi var."""
+    import os as _os
+    _p = _os.path.join(_os.path.dirname(__file__), "..", "views_isletme", "7_Talimat_Girisleri.py")
+    src = open(_p, encoding="utf-8").read()
+    assert "btn_quick_clone_top" not in src
+    assert "table_filt_tarih_" in src
