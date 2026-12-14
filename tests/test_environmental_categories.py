@@ -91,13 +91,16 @@ def test_kus_gocu_flock_scada_tam_durus_ile_true():
 
 
 def test_kus_gocu_kisitli_calisma_gecis_elenir():
-    # Aynı çapraz-OEM 2 dk geçiş ama SCADA kısıtlı çalışıyor (420 kW / limit 415) → False
+    # 2 dk'lık çapraz-OEM geçiş: olay dilimlerinde güç hiç <=50'ye inmezken
+    # komşu dilimlerde sürekli kısmi limit → kısıtlı çalışma, tam duruş değil.
     df, t0, t1 = _kus_surusu(basla="2026-04-26 10:15:00", dur=2.0)
     turbs = df["Turbine"].tolist()
     rows = []
     for t in turbs:
-        rows.append({"PCTimeStamp": t0.floor("10min"), "Turbine": t,
-                     "ActivePower_kW": 420.0, "ActivePowerLimit_kW": 415.0})
+        for ts, lim in (("2026-04-26 10:00:00", 414.0), ("2026-04-26 10:10:00", 415.0),
+                        ("2026-04-26 10:20:00", 415.0), ("2026-04-26 10:30:00", 442.0)):
+            rows.append({"PCTimeStamp": pd.Timestamp(ts), "Turbine": t,
+                         "ActivePower_kW": 420.0, "ActivePowerLimit_kW": lim})
     sc = _scada(rows)
     mask = is_bird_migration_event_mask(df, df_scada=sc)
     assert mask.tolist() == [False] * 9
@@ -111,6 +114,69 @@ def test_kus_gocu_uzun_durus_yuksek_guc_elenir():
     sc = _scada_duragan(turbs, t0, t1, power=600.0)
     mask = is_bird_migration_event_mask(df, df_scada=sc)
     assert mask.tolist() == [False] * 9
+
+
+def test_kus_gocu_kenar_dilim_korumasi_3_nisan():
+    # 09:15–09:41 (26 dk) gerçek kuş duruşu: 09:20 geçiş dilimi (p=711, lim=1665)
+    # yüzünden veto edilmemeli; tam iç dilimlerde (09:30/09:40) türbin duruktur.
+    t0 = pd.Timestamp("2026-04-03 09:15:00")
+    t1 = pd.Timestamp("2026-04-03 09:41:00")
+    rows = []
+    for i in range(4):
+        rows.append({"Turbine": f"WTG0{i + 1}", "Category": "State", "Event text": "Stop by OPC",
+                     "Time from": t0, "Time to": t1, "Duration (Min)": 26.0})
+    for i in range(5):
+        rows.append({"Turbine": f"WTG{15 + i}", "Category": "Owner",
+                     "Event text": "Pause over RCS 13 (Remote pause by Owner)",
+                     "Time from": t0, "Time to": t1, "Duration (Min)": 26.0})
+    df = _ev(rows)
+    sc_rows = []
+    for t in df["Turbine"].tolist():
+        is_v = t.startswith("WTG1")
+        sc_rows += [
+            {"PCTimeStamp": pd.Timestamp("2026-04-03 09:10:00"), "Turbine": t,
+             "ActivePower_kW": 1500.0, "ActivePowerLimit_kW": 3600.0 if is_v else float("nan")},
+            {"PCTimeStamp": pd.Timestamp("2026-04-03 09:20:00"), "Turbine": t,
+             "ActivePower_kW": 711.0, "ActivePowerLimit_kW": 1665.0 if is_v else float("nan")},
+            {"PCTimeStamp": pd.Timestamp("2026-04-03 09:30:00"), "Turbine": t,
+             "ActivePower_kW": -25.0, "ActivePowerLimit_kW": 0.0 if is_v else float("nan")},
+            {"PCTimeStamp": pd.Timestamp("2026-04-03 09:40:00"), "Turbine": t,
+             "ActivePower_kW": -24.0, "ActivePowerLimit_kW": 0.0 if is_v else float("nan")},
+            {"PCTimeStamp": pd.Timestamp("2026-04-03 09:50:00"), "Turbine": t,
+             "ActivePower_kW": 1335.0, "ActivePowerLimit_kW": 2535.0 if is_v else float("nan")},
+        ]
+    sc = _scada(sc_rows)
+    mask = is_bird_migration_event_mask(df, df_scada=sc)
+    assert mask.tolist() == [True] * 9
+    assert split_utility_and_yat_categories(df, df_scada=sc).tolist() == [BIRD_MIGRATION_CATEGORY] * 9
+
+
+def test_kus_gocu_yetim_gamesa_temizligi_20_mayis():
+    # 2 dk'lık olayda Vestas komşu dilimlerde kısıtlı (lim=414/442, p=447) ile
+    # veto edilince limiti NaN olan Gamesa satırları re-sync ile elenir.
+    t0 = pd.Timestamp("2026-05-20 10:15:00")
+    t1 = pd.Timestamp("2026-05-20 10:17:00")
+    rows = []
+    for i in range(4):
+        rows.append({"Turbine": f"WTG0{i + 1}", "Category": "State", "Event text": "Stop by OPC",
+                     "Time from": t0, "Time to": t1, "Duration (Min)": 2.0})
+    for i in range(5):
+        rows.append({"Turbine": f"WTG{15 + i}", "Category": "Owner",
+                     "Event text": "Pause over RCS 13 (Remote pause by Owner)",
+                     "Time from": t0, "Time to": t1, "Duration (Min)": 2.0})
+    df = _ev(rows)
+    sc_rows = []
+    for t in df["Turbine"].tolist():
+        is_v = t.startswith("WTG1")
+        for ts, lim in (("2026-05-20 10:00:00", 414.0), ("2026-05-20 10:10:00", 415.0),
+                        ("2026-05-20 10:20:00", 442.0), ("2026-05-20 10:30:00", 442.0)):
+            sc_rows.append({"PCTimeStamp": pd.Timestamp(ts), "Turbine": t,
+                            "ActivePower_kW": 447.0,
+                            "ActivePowerLimit_kW": lim if is_v else float("nan")})
+    sc = _scada(sc_rows)
+    mask = is_bird_migration_event_mask(df, df_scada=sc)
+    assert mask.tolist() == [False] * 9
+    assert BIRD_MIGRATION_CATEGORY not in split_utility_and_yat_categories(df, df_scada=sc).tolist()
 
 
 def test_kus_gocu_negatifler_haziran_gece_uzun_tek_oem():
