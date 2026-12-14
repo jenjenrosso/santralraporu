@@ -28,3 +28,7 @@
 # Engineering Integrity and Honesty
 
 * **No Fudging / Sabunlama Yok:** Never fake, artificially force, or 'fudge' (sabunlama) calculations, code logic, or data just to superficially satisfy a user request. If a requested command cannot be executed accurately due to missing data, mathematically unsound logic, or structural limitations, explicitly state the truth. Prioritize absolute engineering correctness, honesty, and data integrity over trying to 'look like' the task was completed.
+
+# Living Business Rules & Decision Log (Bağlam Koruması)
+
+* **Merkezi İş Kuralları Kütüğü (`docs/IS_KURALLARI_VE_KARAR_KUTUGU.md`):** Hesaplama, veri sınıflandırma (YAT, arıza, çevresel, şalt), doğrulama veya mimari sözleşme içeren her görevden önce `docs/IS_KURALLARI_VE_KARAR_KUTUGU.md` dosyasını oku. Yeni bir kural eklendiğinde veya mevcut bir kural değiştirildiğinde aynı turda bu dosyayı da kısa, net ve anlaşılır dille güncelle.
