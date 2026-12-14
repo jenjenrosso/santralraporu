@@ -339,3 +339,40 @@ def test_kapi_possible_osos_uyarir_engellemez_ve_audit_yakalar(monkeypatch, tmp_
     ])
     rep = cs.audit_curtailment_dataframe(df)
     assert set(rep["issue_type"]) >= {"zaman_cakismasi", "possible_osos_tutarsizligi"}
+
+from services.curtailment_service import _norm_sheet_key
+
+
+def test_norm_buyuk_i_eslesmesi():
+    assert _norm_sheet_key("İSTANBUL") == _norm_sheet_key("istanbul")
+    assert _norm_sheet_key("KIYIKÖY") == _norm_sheet_key("Kıyıköy")
+    assert _norm_sheet_key("IĞDIR") == _norm_sheet_key("iğdir")
+
+
+def _satir(sheet, basla, bit, poss, osos, kayip=0.0, tur="YAT TALİMATI"):
+    return {
+        "sheet_name": sheet,
+        "start_dt": pd.Timestamp(basla),
+        "end_dt": pd.Timestamp(bit),
+        "talimat_turu": tur,
+        "talimat_suresi_saat": 1.0,
+        "possible_power_mwh": poss,
+        "kgup_mwh": 20.0,
+        "osos_uretim_mwh": osos,
+        "saatlik_kayip_mwh": kayip,
+    }
+
+
+def test_audit_gurultu_uretmeyen_normal_fark():
+    """poss=18.0, osos=18.5, kayip=0 -> %2.7 fark normaldir, bayrak yok."""
+    df = pd.DataFrame([_satir("Koru", "2026-05-01 10:00:00", "2026-05-01 11:00:00", 18.0, 18.5, 0.0)])
+    out = audit_curtailment_dataframe(df)
+    assert out.empty
+
+
+def test_audit_kwh_hatasini_yakalar():
+    """poss=0.86, osos=12.83, kayip=0 -> kW/MWh olcek hatasi yakalanir."""
+    df = pd.DataFrame([_satir("Fuat", "2026-05-16 10:00:00", "2026-05-16 11:00:00", 0.86, 12.83, 0.0)])
+    out = audit_curtailment_dataframe(df)
+    assert not out.empty
+    assert "possible_osos_tutarsizligi" in set(out["issue_type"])

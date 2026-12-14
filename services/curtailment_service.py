@@ -445,10 +445,17 @@ def calculate_curtailment_loss_exact(
 
 
 def _norm_sheet_key(s):
-    """Santral adı normalizasyonu (büyük/küçük harf + TR karakter + boşluk duyarsız)."""
-    t = str(s or "").strip().lower()
-    for _a, _b in (("ı", "i"), ("İ", "i"), ("I", "i"), ("ş", "s"), ("ğ", "g"),
-                   ("ü", "u"), ("ö", "o"), ("ç", "c")):
+    """Santral adı normalizasyonu (büyük/küçük harf + TR karakter + boşluk duyarsız).
+
+    "İ"/"I" dönüşümü .lower() ÖNCESİNDE yapılır; aksi halde "İ".lower()
+    birleşik aksanlı 'i\u0307' üretir ve "i" ile eşleşmez ("KIYIKÖY" vakası).
+    """
+    t = str(s or "").strip()
+    for _a, _b in (("İ", "i"), ("I", "i"), ("ı", "i")):
+        t = t.replace(_a, _b)
+    t = t.replace("\u0307", "")  # birlesik nokta artigi temizligi
+    t = t.lower()
+    for _a, _b in (("ş", "s"), ("ğ", "g"), ("ü", "u"), ("ö", "o"), ("ç", "c")):
         t = t.replace(_a, _b)
     return " ".join(t.split())
 
@@ -547,11 +554,6 @@ def validate_curtailment_entry(df_existing, santral_adi, start_dt, end_dt,
                 f"({osos + kayip:.1f} MWh) kurulu güç sınırını aşıyor "
                 f"({baz * 1.15:.1f} MWh)."
             )
-        if poss > 0 and osos > 0 and poss < osos * 0.98:
-            warnings.append(
-                f"Possible Power ({poss:.1f} MW) gerçekleşen OSOS üretiminden "
-                f"({osos:.1f} MWh) küçük — birim/virgül kontrolü önerilir."
-            )
         if poss > cap_mw * 1.05:
             warnings.append(
                 f"Possible Power ({poss:.1f} MW) kurulu gücü ({cap_mw:.1f} MW) aşıyor."
@@ -560,6 +562,11 @@ def validate_curtailment_entry(df_existing, santral_adi, start_dt, end_dt,
             warnings.append(
                 f"OSOS üretim ({osos:.1f} MWh) kurulu gücü ({cap_mw:.1f} MW) aşıyor."
             )
+    if poss > 0 and osos > 0 and poss < osos * 0.98:
+        warnings.append(
+            f"Possible Power ({poss:.1f} MW) gerçekleşen OSOS üretiminden "
+            f"({osos:.1f} MWh) küçük — birim/virgül kontrolü önerilir."
+        )
     return errors, warnings
 
 
@@ -645,7 +652,10 @@ def audit_curtailment_dataframe(df):
             _push(_i, "enerji_toplam_asimi",
                   f"OSOS {osos[_i]:.1f} + kayıp {kayip[_i]:.1f} = {osos[_i] + kayip[_i]:.1f} MWh "
                   f"> {_baz[_i] * 1.15:.1f} MWh")
-        _m3 = ok.to_numpy() & (poss > 0) & (osos > 0) & (poss < osos * 0.98)
+        _m3 = ok.to_numpy() & (poss > 0) & (osos > 0) & (
+            ((poss < osos * 0.80) & ((osos - poss) >= 2.0))
+            | ((kayip > 0) & (poss < osos * 0.95))
+        )
         for _i in _np.flatnonzero(_m3):
             _push(_i, "possible_osos_tutarsizligi",
                   f"Possible Power {poss[_i]:.1f} MW < OSOS {osos[_i]:.1f} MWh x 0.98")
