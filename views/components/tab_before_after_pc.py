@@ -26,6 +26,7 @@ from data_processor import normalize_wind_speed_iec
 from services.performance_pipeline import filter_full_operation_slices
 from domain.operational_limits import resolve_reference_density
 from loaders.column_resolver import resolve_run_counter_col
+from loaders.metadata_loader import resolve_turbine_meta
 
 logger = logging.getLogger(__name__)
 
@@ -37,7 +38,7 @@ def _apply_density_norm(df, w_col, temp_col, plant_meta, turbine, use_density):
     """Rüzgar hızına IEC 61400-12-1 yoğunluk düzeltmesi uygular.
     Döndürür: normalleştirilmiş rüzgar hızı dizisi (np.ndarray).
     """
-    t_meta = plant_meta.get(turbine, {})
+    t_meta = resolve_turbine_meta(plant_meta, turbine)
     h_alt = float(t_meta.get('total_hub_altitude_m', 550.0))
     rho_ref = resolve_reference_density(t_meta)
 
@@ -496,9 +497,13 @@ def render(**ctx):
 
     # Yoğunluk düzeltmesi & ortak-bin kapsamı bilgisi
     if use_density:
-        t_meta = plant_meta.get(selected_turbine, {})
+        t_meta = resolve_turbine_meta(plant_meta, selected_turbine)
         h_alt = float(t_meta.get('total_hub_altitude_m', 550.0))
-        st.caption(f"⚡ **IEC 61400-12-1 Düzeltmesi Aktif** — `{selected_turbine}` (Toplam Rakım: **{h_alt:.0f} m**)")
+        rho_ref_lbl = resolve_reference_density(t_meta)
+        st.caption(
+            f"⚡ **IEC 61400-12-1 Düzeltmesi Aktif** — `{selected_turbine}` "
+            f"(Toplam Rakım: **{h_alt:.0f} m** · Referans Yoğunluk: **{rho_ref_lbl:.3f} kg/m³**)"
+        )
 
     _cov_level, _cov_msg = format_coverage_notice(ba_metrics)
     if _cov_level == "warning":

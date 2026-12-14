@@ -135,6 +135,12 @@ Tüm ekleme, düzenleme ve `+1 saat` kopyalama işlemleri tek merkezden (`valida
   4. **Muhafazakâr Aylık Kazanç (`720 sa/ay`):** Ortak binlerdeki `ΔP_i = P_sonrası,i − P_öncesi,i` değerleri, Öncesi döneminin **tüm geçerli binlerindeki** toplam kayıt sayısına bölünen frekansla (`freq_i = N_öncesi,i / ΣN_tüm_öncesi`) çarpılır; Sonrası'nda görülmemiş binlerde `ΔP = 0` kabul edilir (şişirme yapılmaz).
 * **Kod:** `calculators/power_curve_comparison.py`, `views/components/tab_before_after_pc.py`, `services/before_after_card_renderer.py` | **Test:** `tests/test_power_curve_comparison.py`
 
+### 4.3 Türbin Meta Verisi (Rakım / Referans Yoğunluk / Rotor Çapı) Çözümleme Kuralı *(Aktif)*
+* **Sorun Kaynağı:** `data/ortak/turbine_metadata.json` içinde `9 - Saros WPP` (`27` türbin) ve `10 - Pelit WPP` (`14` türbin) anahtarları seri numarasıyla (`53197363`, `designation: "T01"`) kayıtlıdır; SCADA verisinde ise `WTG01..WTGxx` kullanılır. Doğrudan `plant_meta.get(turbine)` çağrısı bu iki santralde `0` eşleşme döndürüp sessizce `550 m / 1,225 kg/m³` yedeğine düşer *(Pelit gerçek rakımı `2.268–2.423 m`, `ρ_ref = 0,975 kg/m³`; Saros `642–710 m`, `ρ_ref = 1,15 kg/m³`)*.
+* **Zorunlu Sözleşme (SSOT):** Türbin meta verisi okuyan tüm ekran, rapor ve hesap modülleri doğrudan sözlük `.get()` yerine merkezi `loaders.metadata_loader.resolve_turbine_meta(plant_meta, turbine_id)` fonksiyonunu kullanmak zorundadır.
+* **Şeffaflık:** Power Curve ve Öncesi/Sonrası IEC başlıkları yalnızca rakımı değil referans yoğunluğu da (`Toplam Rakım: X m · Referans Yoğunluk: Y kg/m³`) gösterir.
+* **Test Kilidi:** `tests/test_turbine_meta_resolution.py`
+
 ---
 
 ## 5. UI, Grafik ve Yetki Sözleşmeleri

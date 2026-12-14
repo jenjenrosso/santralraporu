@@ -11,7 +11,7 @@ import numpy as np
 import pandas as pd
 
 from loaders.event_processor import normalize_turbine_code
-from loaders.metadata_loader import load_power_curve_master, load_turbine_metadata
+from loaders.metadata_loader import load_power_curve_master, load_turbine_metadata, resolve_turbine_meta
 from calculators.atmospheric import (
     calculate_air_density as _calc_air_density,
     normalize_wind_speed_to_density as _norm_ws_density,
@@ -129,7 +129,7 @@ def calculate_event_production_losses(
         t_start = row["Time from"]
         t_end = row["Time to"]
 
-        meta = plant_meta.get(turb)
+        meta = resolve_turbine_meta(plant_meta, turb)
         if not meta:
             missing_curve_turbines.add(turb)
             altitudes.append(None)

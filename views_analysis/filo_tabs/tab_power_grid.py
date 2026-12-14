@@ -8,6 +8,7 @@ from loaders.column_resolver import resolve_run_counter_col
 import plotly.graph_objects as go
 from data_processor import calculate_air_density, normalize_wind_speed_iec
 from domain.operational_limits import resolve_reference_density
+from loaders.metadata_loader import resolve_turbine_meta
 from config.plant_registry import get_default_plant_id
 
 
@@ -141,7 +142,7 @@ def render_power_grid(
             if df_t is None or df_t.empty:
                 emp_curve = pd.DataFrame({'Wind_Bin': [], p_col: []})
             else:
-                _t_meta_g = (plant_meta or {}).get(t_name, {}) or {}
+                _t_meta_g = resolve_turbine_meta(plant_meta, t_name)
                 _h_alt_g = float(_t_meta_g.get('total_hub_altitude_m', 550.0))
                 _rho_ref_g = resolve_reference_density(_t_meta_g)
                 _wraw_g = pd.to_numeric(df_t[w_col], errors='coerce').to_numpy(dtype=float)
@@ -187,27 +188,31 @@ def render_power_grid(
                 y_title = "Güç (kW)"
                 _emp_max = float(pd.to_numeric(emp_curve[p_col], errors='coerce').max()) if not emp_curve.empty else 0.0
                 _theo_max = float(pd.to_numeric(d_pc[d_pc.columns[1]], errors='coerce').max()) if has_theo else 0.0
-                _rated_g = float(((plant_meta or {}).get(t_name, {}) or {}).get('capacity_kw') or 0.0)
+                _rated_g = float(resolve_turbine_meta(plant_meta, t_name).get('capacity_kw') or 0.0)
                 _peak_kw = max(_emp_max if np.isfinite(_emp_max) else 0.0, _theo_max if np.isfinite(_theo_max) else 0.0, _rated_g, 1000.0)
                 _y_top = float(np.ceil((_peak_kw * 1.12) / 200.0) * 200.0)
                 y_range = [0, _y_top]
             else:
                 # Cp (Güç Katsayısı) Hesabı - Model Bazlı Rotor Çapı & Süpürme Alanı
-                t_meta = plant_meta.get(t_name, {})
+                t_meta = resolve_turbine_meta(plant_meta, t_name)
                 t_mod_str = str(t_meta.get('model', _mapping.get(t_name, ''))).upper()
-                
-                if '112' in t_mod_str or 'PC1' in str(_mapping.get(t_name, '')):
+                _meta_d = float(t_meta.get('rotor_diameter_m') or 0.0)
+                if _meta_d > 0.0:
+                    rotor_d = _meta_d
+                elif '112' in t_mod_str or 'PC1' in str(_mapping.get(t_name, '')):
                     rotor_d = 112.0
                 elif '108' in t_mod_str:
                     rotor_d = 108.0
                 elif '163' in t_mod_str:
                     rotor_d = 163.0
+                elif '158' in t_mod_str:
+                    rotor_d = 158.0
                 elif '117' in t_mod_str:
                     rotor_d = 117.0
                 elif '90' in t_mod_str or any(k in str(_mapping.get(t_name, '')) for k in ['PC21', 'PC22', 'PC23', 'PC18']):
                     rotor_d = 90.0
                 else:
-                    rotor_d = float(t_meta.get('rotor_diameter_m', 90.0))
+                    rotor_d = 90.0
                     
                 area_m2 = np.pi * ((rotor_d / 2.0) ** 2)
                 

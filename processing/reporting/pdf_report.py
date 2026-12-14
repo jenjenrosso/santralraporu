@@ -21,7 +21,7 @@ matplotlib.use("Agg")
 import matplotlib.pyplot as plt
 import numpy as np
 
-from loaders.metadata_loader import load_turbine_metadata
+from loaders.metadata_loader import load_turbine_metadata, resolve_turbine_meta
 
 LOGO_PATH = Path(__file__).resolve().parent.parent / "assets" / "borusan_enbw_logo.jpg"
 
@@ -528,7 +528,7 @@ def generate_executive_pdf_report(
 
     for _, t_row in turbines_df.iterrows():
         t_name = str(t_row["Turbine"])
-        meta = plant_meta.get(t_name, {})
+        meta = resolve_turbine_meta(plant_meta, t_name)
         alt_str = f"{int(meta.get('altitude_m', 0))} m"
         tot_hub_str = f"{int(meta.get('total_hub_altitude_m', 0))} m"
         model_str = f"{meta.get('model', '')} ({meta.get('power_curve', '')})"

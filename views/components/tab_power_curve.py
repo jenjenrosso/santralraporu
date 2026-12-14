@@ -15,6 +15,7 @@ import os
 from config.plant_registry import get_default_plant_id
 from data_processor import normalize_wind_speed_iec, calculate_air_density
 from domain.operational_limits import resolve_reference_density
+from loaders.metadata_loader import resolve_turbine_meta
 import logging
 logger = logging.getLogger(__name__)
 
@@ -116,7 +117,7 @@ def render(**kwargs):
     except Exception as e:
         logger.debug("sessiz gecildi [Exception/gec] render: %s", e)
 
-    t_meta = plant_meta.get(selected_turbine, {})
+    t_meta = resolve_turbine_meta(plant_meta, selected_turbine)
     h_alt = float(t_meta.get('total_hub_altitude_m', 550.0))
     rho_ref = resolve_reference_density(t_meta)
 
@@ -125,7 +126,7 @@ def render(**kwargs):
         turb_w_arr = normalize_wind_speed_iec(df_filtered[wind_col[0]].values, _temp_vals.fillna(_temp_vals.median()).values, hub_altitude_m=h_alt, rho_ref=rho_ref)
         turb_rho_arr = calculate_air_density(_temp_vals.fillna(_temp_vals.median()).values, hub_altitude_m=h_alt)
         turb_avg_rho = float(np.nanmean(turb_rho_arr))
-        st.caption(f"⚡ **IEC 61400-12-1 Düzeltmesi Aktif:** `{selected_turbine}` (Toplam Rakım: **{h_alt:.0f} m**) için dönem ortalama hava yoğunluğu: **{turb_avg_rho:.3f} kg/m³**")
+        st.caption(f"⚡ **IEC 61400-12-1 Düzeltmesi Aktif:** `{selected_turbine}` (Toplam Rakım: **{h_alt:.0f} m** · Referans: **{rho_ref:.3f} kg/m³**) için dönem ortalama hava yoğunluğu: **{turb_avg_rho:.3f} kg/m³**")
     else:
         if use_density:
             st.caption("⚠️ **Yoğunluk düzeltmesi uygulanamadı** (sıcaklık verisi yok) — ham rüzgar kullanılıyor.")

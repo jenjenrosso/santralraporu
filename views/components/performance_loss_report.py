@@ -29,6 +29,7 @@ import logging
 from theme import render_section_header, render_metric_card
 from calculators.atmospheric import normalize_wind_speed_iec
 from domain.operational_limits import resolve_reference_density
+from loaders.metadata_loader import resolve_turbine_meta
 from views.components.all_reports_suite import (
     _ensure_scada_context,
     generate_corporate_pdf,
@@ -181,7 +182,7 @@ def render_performance_loss_report(
         has_curve = t_model in pc_curves
 
         # Rüzgar hızı değerlendirmesi (Hava yoğunluğu düzeltmesi varsa normalize et)
-        _t_meta = plant_meta.get(t_name, {})
+        _t_meta = resolve_turbine_meta(plant_meta, t_name)
         _h_alt = float(_t_meta.get('total_hub_altitude_m', 550.0))
         _rho_ref = resolve_reference_density(_t_meta)
 

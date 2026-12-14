@@ -5,6 +5,7 @@ import streamlit as st
 import pandas as pd
 import numpy as np
 from theme import render_section_header, render_metric_card
+from loaders.metadata_loader import resolve_turbine_meta
 
 
 def render_rca_diagnostic_tab(
@@ -106,9 +107,9 @@ def render_rca_diagnostic_tab(
             (df_rc_filtered[act_pow_col] <= rc_pow_range[1])
         ].copy()
 
-    t_meta_cur = plant_meta_rc.get(sel_diag_turb, {})
-    model_cur = t_meta_cur.get('model', 'Vestas V90')
-    hub_h_cur = t_meta_cur.get('total_hub_altitude_m', 550.0)
+    t_meta_cur = resolve_turbine_meta(plant_meta_rc, sel_diag_turb)
+    model_cur = t_meta_cur.get('model', 'Bilinmiyor')
+    hub_h_cur = float(t_meta_cur.get('total_hub_altitude_m', 550.0))
     
     # Filtre Bilgi Şeridi
     st.caption(f"⚙️ **Model:** `{model_cur}` · 🏔️ **Rakım:** `{hub_h_cur:.0f} m` · 💧 **Pitch:** `Hidrolik (LVDT)` · 📊 **Filtrelenen Veri:** `{len(df_rc_filtered):,} kayıt`")
