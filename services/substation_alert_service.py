@@ -186,7 +186,7 @@ def detect_plant_outage_candidates_from_df(
         return _empty_alerts()
 
 
-@safe_cache_data(show_spinner=False, ttl=600, max_entries=24)
+@safe_cache_data(show_spinner=False, max_entries=24)
 def detect_plant_outage_candidates_cached(
     plant_id: str, scada_path: str, scada_mtime: float, min_year: int = 2026
 ) -> pd.DataFrame:

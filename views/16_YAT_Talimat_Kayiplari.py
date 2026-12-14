@@ -185,7 +185,7 @@ if _anoms is not None and not _anoms.empty:
     st.warning(
         f"⚠️ **Fiziksel Limit Uyarısı:** Seçili aralıkta kurulu gücü aşan **{len(_anoms)}** şüpheli "
         f"talimat kaydı var (örn. kWh→MWh birim hatası olabilir): {_a_ornek}. "
-        f"Bu kayıtlar gizlenmedi; Excel kaynağını düzeltip parquet'i yenileyin."
+        f"Bu kayıtlar gizlenmedi; İşletme → Talimat Girişleri ekranından düzeltin."
     )
 
 k1, k2, k3, k4, k5 = st.columns(5)
@@ -341,18 +341,30 @@ with c_e1:
         mime="text/csv", width="stretch", key="btn_yat_csv",
     )
 with c_e2:
-    try:
-        _xl_buf = io.BytesIO()
-        with pd.ExcelWriter(_xl_buf, engine="openpyxl") as _w:
-            goster.to_excel(_w, index=False, sheet_name="YAT_Talimat_Kayiplari")
+    _yat_sig = (
+        int(len(goster)),
+        f"{start_d:%Y%m%d}" if start_d is not None else "",
+        f"{end_d:%Y%m%d}" if end_d is not None else "",
+        str(hesap_modu),
+        round(float(toplam_kayip), 2),
+    )
+    _yat_ready = st.session_state.get("_yat_xlsx_payload")
+    if _yat_ready is not None and _yat_ready[0] == _yat_sig:
         st.download_button(
-            "⬇️ Excel İndir", _xl_buf.getvalue(),
+            "⬇️ Excel İndir", _yat_ready[1],
             file_name=f"yat_talimat_kayiplari_{datetime.date.today():%Y%m%d}.xlsx",
             mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
             width="stretch", key="btn_yat_xlsx",
         )
-    except Exception as exc:
-        st.caption(f"Excel dışa aktarımı yapılamadı: {exc}")
+    elif st.button("📊 Excel Dosyasını Hazırla", width="stretch", key="btn_yat_xlsx_prep"):
+        try:
+            _xl_buf = io.BytesIO()
+            with pd.ExcelWriter(_xl_buf, engine="openpyxl") as _w:
+                goster.to_excel(_w, index=False, sheet_name="YAT_Talimat_Kayiplari")
+            st.session_state["_yat_xlsx_payload"] = (_yat_sig, _xl_buf.getvalue())
+            st.rerun()
+        except Exception as exc:
+            st.caption(f"Excel dışa aktarımı yapılamadı: {exc}")
 
 st.caption(
     "ℹ️ Tek kaynak: `data/ortak/curtailment_intervals.parquet` "

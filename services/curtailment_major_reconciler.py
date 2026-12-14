@@ -1029,57 +1029,103 @@ def detect_curtailment_capacity_anomalies(df_curt: pd.DataFrame) -> pd.DataFrame
     Kurulu gücü bilinen rüzgâr santrallerinde
     `saatlik_kayip_mwh > cap_mw * max(sure_saat, 1.0) * 1.15` koşulunu aşan
     satırlar (örn. kWh->MWh birim hatası) uyarı için döndürülür.
+    Tamamen vektörel: kimlik/cap çözümü benzersiz `sheet_name` başına 1 kez.
     """
     cols = ["sheet_name", "plant_id", "start_dt", "saatlik_kayip_mwh",
             "talimat_suresi_saat", "cap_mw", "esik_mwh"]
     if df_curt is None or getattr(df_curt, "empty", True):
         return pd.DataFrame(columns=cols)
-    rows = []
-    for _idx, row in df_curt.iterrows():
-        try:
-            loss = float(row.get("saatlik_kayip_mwh", 0) or 0)
-        except (TypeError, ValueError):
-            continue
-        if not np.isfinite(loss) or loss <= 0:
-            continue
-        sheet = str(row.get("sheet_name", "") or "")
-        pid, cap = resolve_plant_identity(sheet)
-        try:
-            cap = float(cap or 0)
-        except (TypeError, ValueError):
-            cap = 0.0
-        if pid is None or not np.isfinite(cap) or cap <= 0:
-            continue
-        if _is_hydro_sheet(sheet, pid):
-            continue
-        try:
-            sure = float(row.get("talimat_suresi_saat", 0) or 0)
-        except (TypeError, ValueError):
-            sure = 0.0
-        if not np.isfinite(sure) or sure <= 0:
+    try:
+        n = len(df_curt)
+        if "saatlik_kayip_mwh" in df_curt.columns:
+            loss = pd.to_numeric(df_curt["saatlik_kayip_mwh"], errors="coerce").to_numpy(dtype=float)
+        else:
+            loss = np.zeros(n, dtype=float)
+
+        if "sheet_name" in df_curt.columns:
+            _raw_sh = df_curt["sheet_name"]
+        else:
+            _raw_sh = pd.Series([""] * n, index=df_curt.index)
+
+        def _canon_sheet(v):
             try:
-                _s = pd.to_datetime(row.get("start_dt"), errors="coerce")
-                _e = pd.to_datetime(row.get("end_dt"), errors="coerce")
-                sure = float((_e - _s).total_seconds() / 3600.0)
+                return str(v or "")
             except Exception:
-                sure = 0.0
-        if not np.isfinite(sure) or sure <= 0:
-            sure = 1.0
-        esik = cap * max(sure, 1.0) * 1.15
-        if loss > esik:
+                return ""
+
+        sheets = np.array([_canon_sheet(v) for v in _raw_sh.to_numpy()], dtype=object)
+        cap_map: Dict[str, float] = {}
+        pid_map: Dict[str, Optional[str]] = {}
+        hyd_map: Dict[str, bool] = {}
+        for _s in pd.unique(sheets):
+            try:
+                _pid, _cap = resolve_plant_identity(_s)
+            except Exception:
+                _pid, _cap = None, 0.0
+            try:
+                _cap = float(_cap or 0)
+            except (TypeError, ValueError):
+                _cap = 0.0
+            cap_map[_s] = _cap
+            pid_map[_s] = _pid
+            try:
+                hyd_map[_s] = bool(_is_hydro_sheet(_s, _pid))
+            except Exception:
+                hyd_map[_s] = False
+        caps = np.array([cap_map[_s] for _s in sheets], dtype=float)
+        has_pid = np.array([pid_map[_s] is not None for _s in sheets], dtype=bool)
+        is_hyd = np.array([hyd_map[_s] for _s in sheets], dtype=bool)
+
+        if "talimat_suresi_saat" in df_curt.columns:
+            sure = pd.to_numeric(df_curt["talimat_suresi_saat"], errors="coerce").to_numpy(dtype=float)
+        else:
+            sure = np.zeros(n, dtype=float)
+        _bad = (~np.isfinite(sure)) | (sure <= 0)
+        if bool(_bad.any()):
+            if "start_dt" in df_curt.columns and "end_dt" in df_curt.columns:
+                _s_dt = pd.to_datetime(df_curt["start_dt"], errors="coerce")
+                _e_dt = pd.to_datetime(df_curt["end_dt"], errors="coerce")
+                try:
+                    _calc = ((_e_dt - _s_dt).dt.total_seconds().to_numpy(dtype=float)) / 3600.0
+                except Exception:
+                    _calc = np.full(n, np.nan)
+                _good_calc = np.isfinite(_calc) & (_calc > 0)
+                _use = _bad & _good_calc
+                if bool(_use.any()):
+                    sure = sure.copy()
+                    sure[_use] = _calc[_use]
+            sure = np.where(np.isfinite(sure) & (sure > 0), sure, 1.0)
+
+        esik = caps * np.maximum(sure, 1.0) * 1.15
+        hit = (
+            np.isfinite(loss) & (loss > 0)
+            & has_pid & np.isfinite(caps) & (caps > 0) & (~is_hyd)
+            & (loss > esik)
+        )
+        if "start_dt" in df_curt.columns:
+            _start_all = pd.to_datetime(df_curt["start_dt"], errors="coerce")
+        else:
+            _start_all = pd.Series(pd.NaT, index=df_curt.index)
+
+        rows = []
+        for _i in np.flatnonzero(hit):
+            _s = sheets[_i]
             rows.append({
-                "sheet_name": sheet,
-                "plant_id": pid,
-                "start_dt": pd.to_datetime(row.get("start_dt"), errors="coerce"),
-                "saatlik_kayip_mwh": loss,
-                "talimat_suresi_saat": round(float(sure), 2),
-                "cap_mw": round(float(cap), 2),
-                "esik_mwh": round(float(esik), 2),
+                "sheet_name": _s,
+                "plant_id": pid_map[_s],
+                "start_dt": _start_all.iloc[_i],
+                "saatlik_kayip_mwh": float(loss[_i]),
+                "talimat_suresi_saat": round(float(sure[_i]), 2),
+                "cap_mw": round(float(caps[_i]), 2),
+                "esik_mwh": round(float(esik[_i]), 2),
             })
-    return pd.DataFrame(rows, columns=cols)
+        return pd.DataFrame(rows, columns=cols)
+    except Exception as exc:
+        logger.debug("Anomali taramasi atlandi: %s", exc)
+        return pd.DataFrame(columns=cols)
 
 
-@safe_cache_data(show_spinner=False, ttl=300, max_entries=4)
+@safe_cache_data(show_spinner=False, max_entries=4)
 def load_reconciled_curtailment_cached(
     curtailment_path: str,
     curtailment_mtime: float,

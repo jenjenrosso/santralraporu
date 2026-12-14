@@ -112,20 +112,30 @@ def render_downtime_kpis(df_event, dur_col, loss_col, has_loss, turb_col, g_star
         render_metric_card("MTTR (Ortalama Onarım Süresi)", f"{farm_mttr:,.1f}", "saat", "orange")
 
 
-def render_category_distribution(df_event, dur_col, loss_col, has_loss, df_scada=None):
+def render_category_distribution(df_event, dur_col, loss_col, has_loss, df_scada=None,
+                               precomputed_categories=None):
     """Kategorilere göre duruş süreleri ve pasta grafiğini oluşturur.
 
     `Utility` altındaki YAT/RCS talimatları ile gerçek şebeke/diğer `Utility` olayları
     pasta grafiğinde ayrı dilimler (`Utility` ve `YAT / RCS (Talimat)`) olarak gösterilir.
     Yarasa Koruması ve Kuş Göçü duruşları yalnızca kırılım görünürlüğü için
     ayrıştırılır (Utility Emre Amadelik / toplam duruş hesaplarına dahildir).
+    `precomputed_categories` verilirse (aynı `df_event` için önden hesaplanmış
+    `split_utility_and_yat_categories` sonucu) yeniden hesaplanmaz.
     """
     if 'Category' not in df_event.columns or dur_col not in df_event.columns:
         return
     render_section_header("📊 Kategorilere Göre Duruş Süreleri ve Üretim Kaybı")
 
     from domain.enums import split_utility_and_yat_categories
-    _cat_series = split_utility_and_yat_categories(df_event, df_scada=df_scada)
+    _cat_series = precomputed_categories
+    try:
+        if _cat_series is None or len(_cat_series) != len(df_event):
+            raise ValueError("precomputed yok ya da uzunluk uyumsuz")
+        if not isinstance(_cat_series, pd.Series):
+            _cat_series = pd.Series(np.asarray(_cat_series), index=df_event.index)
+    except Exception:
+        _cat_series = split_utility_and_yat_categories(df_event, df_scada=df_scada)
     _df_pie = pd.DataFrame({
         'PieCategory': _cat_series.values,
         dur_col: pd.to_numeric(df_event[dur_col], errors='coerce').fillna(0.0).values,
@@ -325,8 +335,13 @@ def render_turbine_downtime_and_loss(df_event, turb_col, dur_col, loss_col, has_
             st.caption("Arıza Kaybı sütunu — Yöntem: Olay Penceresi (Calculated).")
 
 
-def render_gantt_chart(df_event, all_turbines, df_scada=None):
-    """Türbin bazlı çalışma ve arıza olayları Gantt zaman çizelgesini çizer."""
+def render_gantt_chart(df_event, all_turbines, df_scada=None, precomputed_categories=None):
+    """Türbin bazlı çalışma ve arıza olayları Gantt zaman çizelgesini çizer.
+
+    `precomputed_categories` aynı `df_event` için önden hesaplanmış
+    `split_utility_and_yat_categories` sonucuysa (girdi `df_event` indeksine
+    hizalanabilirse) yeniden hesaplanmaz; aksi halde eski fallback çalışır.
+    """
     render_section_header("📅 Türbin Bazlı Arıza ve Duruş Zaman Çizelgesi (Gantt Chart)")
     st.caption("Türbinlerin seçili tarih aralığındaki çalışma ve arıza durumları. **Beyaz çubuklar normal çalışmayı**, **renkli bloklar arıza/duruş olaylarını** gösterir.")
 
@@ -376,9 +391,23 @@ def render_gantt_chart(df_event, all_turbines, df_scada=None):
             df_ev_gantt['Lost kWh'] = 0.0
 
         # YAT/RCS + çevresel kırılım (Majör Komponent Hasarı satırları ham adını korur)
+        # Varsa çağrıcının tek seferde hesapladığı kırılım kullanılır (indekse hizalanır).
         try:
-            from domain.enums import split_utility_and_yat_categories as _split_gantt
-            _g_split = _split_gantt(df_ev_gantt, df_scada=df_scada)
+            _g_split = None
+            if precomputed_categories is not None:
+                try:
+                    _pc = precomputed_categories
+                    if not isinstance(_pc, pd.Series):
+                        _pc = pd.Series(np.asarray(_pc), index=df_event.index)
+                    if len(_pc) == len(df_event):
+                        _rs = _pc.reindex(df_ev_gantt.index)
+                        if len(_rs) == len(df_ev_gantt) and not bool(_rs.isna().any()):
+                            _g_split = _rs
+                except Exception:
+                    _g_split = None
+            if _g_split is None:
+                from domain.enums import split_utility_and_yat_categories as _split_gantt
+                _g_split = _split_gantt(df_ev_gantt, df_scada=df_scada)
             if len(_g_split) == len(df_ev_gantt) and "Category" in df_ev_gantt.columns:
                 _is_major_g = df_ev_gantt["Category"].astype(str).to_numpy(dtype=str) == "Majör Komponent Hasarı"
                 df_ev_gantt.loc[~_is_major_g, "Category"] = _g_split.to_numpy(dtype=object)[~_is_major_g]
@@ -1056,7 +1085,14 @@ def main():
                 kayip_subtitle=kayip_sub, durus_subtitle=durus_sub, kayip_title=kayip_title,
                 total_possible_farm_hours_override=single_poss_hours,
             )
-        render_category_distribution(df_event, dur_col, loss_col, has_loss, df_scada=_df_scada)
+        # Kategori kırılımı pasta + Gantt için tek sefer hesaplanır (çift SCADA vetosu yok).
+        try:
+            from domain.enums import split_utility_and_yat_categories as _split_once
+            _shared_cats = _split_once(df_event, df_scada=_df_scada)
+        except Exception:
+            _shared_cats = None
+        render_category_distribution(df_event, dur_col, loss_col, has_loss, df_scada=_df_scada,
+                                     precomputed_categories=_shared_cats)
         render_turbine_downtime_and_loss(df_event, turb_col, dur_col, loss_col, has_loss, g_start, g_end,
                                          turbine_period_hours_map=turb_period_map_single,
                                          ssot_avail_map=ssot_avail_map_single)
@@ -1064,7 +1100,8 @@ def main():
         from services.plant_data_service import session_plant_desc
         _p_desc = session_plant_desc()
         all_turbines = _p_desc.get('turbines') or plant_meta.get('turbines') or (sorted(_df_scada['Turbine'].unique().tolist()) if (_df_scada is not None and not _df_scada.empty and 'Turbine' in _df_scada.columns) else (sorted(df_event['Turbine'].unique().tolist()) if 'Turbine' in df_event.columns else []))
-        render_gantt_chart(df_event, all_turbines, df_scada=_df_scada)
+        render_gantt_chart(df_event, all_turbines, df_scada=_df_scada,
+                           precomputed_categories=_shared_cats)
 
         render_section_header("📋 Ham Event Log Verisi")
         _df_ev_disp = df_event.copy()

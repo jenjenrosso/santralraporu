@@ -417,3 +417,99 @@ def test_ge_information_manual_stop_dusmez():
     assert rec["ariza_cakisma_dusum_mwh"] == 0.0
     assert rec["ariza_aktif_turbin_sayisi"] == 0
     assert rec["net_tam_talimat_kayip_mwh"] == pytest.approx(60.0, abs=0.01)
+
+
+def test_anomali_taramasi_vektorel_hizli_ve_dogru():
+    """7.500 satırda doğru anomaliler yakalanır, HES/normal elenir, < 0.5 sn sürer."""
+    import time
+    from services.curtailment_major_reconciler import (
+        detect_curtailment_capacity_anomalies,
+        resolve_plant_identity,
+    )
+    _beklenen_vurus = set()
+    rows = []
+    for i in range(7500):
+        _mod = i % 125
+        _t0 = pd.Timestamp("2026-04-01") + pd.Timedelta(minutes=10 * i)
+        if _mod == 0:
+            rows.append({"sheet_name": "Saros", "start_dt": _t0,
+                         "end_dt": _t0 + pd.Timedelta(hours=1),
+                         "saatlik_kayip_mwh": 50000.0, "talimat_suresi_saat": 1.0})
+            _beklenen_vurus.add(("Saros", _t0))
+        elif _mod == 1:
+            rows.append({"sheet_name": "Bandırma", "start_dt": _t0,
+                         "end_dt": _t0 + pd.Timedelta(minutes=30),
+                         "saatlik_kayip_mwh": 20000.0, "talimat_suresi_saat": float("nan")})
+            _beklenen_vurus.add(("Bandırma", _t0))
+        elif _mod == 2:
+            rows.append({"sheet_name": "Deneme HES", "start_dt": _t0,
+                         "end_dt": _t0 + pd.Timedelta(hours=1),
+                         "saatlik_kayip_mwh": 50000.0, "talimat_suresi_saat": 1.0})
+        elif _mod == 3:
+            rows.append({"sheet_name": "QZX Test", "start_dt": _t0,
+                         "end_dt": _t0 + pd.Timedelta(hours=1),
+                         "saatlik_kayip_mwh": 50000.0, "talimat_suresi_saat": 1.0})
+        elif _mod == 4:
+            rows.append({"sheet_name": "Kıyıköy", "start_dt": _t0,
+                         "end_dt": _t0 + pd.Timedelta(hours=1),
+                         "saatlik_kayip_mwh": 3.5, "talimat_suresi_saat": 1.0})
+        elif _mod == 5:
+            rows.append({"sheet_name": "Fuat", "start_dt": _t0,
+                         "end_dt": pd.NaT,
+                         "saatlik_kayip_mwh": 761.0, "talimat_suresi_saat": float("nan")})
+            _beklenen_vurus.add(("Fuat", _t0))
+        elif _mod == 6:
+            rows.append({"sheet_name": "Saros", "start_dt": _t0,
+                         "end_dt": _t0 + pd.Timedelta(hours=1),
+                         "saatlik_kayip_mwh": "bozuk", "talimat_suresi_saat": 1.0})
+        elif _mod == 7:
+            rows.append({"sheet_name": "Saros", "start_dt": _t0,
+                         "end_dt": _t0 + pd.Timedelta(hours=1),
+                         "saatlik_kayip_mwh": 0.0, "talimat_suresi_saat": 1.0})
+        else:
+            _s = ["Saros", "Bandırma", "Kıyıköy", "Fuat", "Mut"][(i % 5)]
+            rows.append({"sheet_name": _s, "start_dt": _t0,
+                         "end_dt": _t0 + pd.Timedelta(hours=1),
+                         "saatlik_kayip_mwh": 2.0, "talimat_suresi_saat": 1.0})
+    df = pd.DataFrame(rows)
+    _t_basla = time.perf_counter()
+    anoms = detect_curtailment_capacity_anomalies(df)
+    _sure = time.perf_counter() - _t_basla
+    assert list(anoms.columns) == ["sheet_name", "plant_id", "start_dt", "saatlik_kayip_mwh",
+                                   "talimat_suresi_saat", "cap_mw", "esik_mwh"]
+    assert _sure < 0.5, f"vektor tarama yavas: {_sure:.2f} sn"
+    _bulunan = set(zip(anoms["sheet_name"].tolist(), pd.to_datetime(anoms["start_dt"]).tolist()))
+    assert _bulunan == _beklenen_vurus
+    # Orneksel satir dogrulugu: esik formulu ve yuvarlama birebir
+    _ornek = anoms[(anoms["sheet_name"] == "Saros")].iloc[0]
+    _pid, _cap = resolve_plant_identity("Saros")
+    assert _ornek["plant_id"] == _pid
+    assert _ornek["talimat_suresi_saat"] == pytest.approx(1.0)
+    assert _ornek["cap_mw"] == pytest.approx(round(float(_cap), 2))
+    assert _ornek["esik_mwh"] == pytest.approx(round(float(_cap) * 1.0 * 1.15, 2))
+    # HES / bilinmeyen / normal satirlar elenmistir
+    assert "Deneme HES" not in set(anoms["sheet_name"])
+    assert "QZX Test" not in set(anoms["sheet_name"])
+    assert (anoms["saatlik_kayip_mwh"] <= 3.5).sum() == 0
+
+
+def test_plant_registry_mtime_onbellegi(tmp_path, monkeypatch):
+    """Arka arkaya cagri tutarli doner, mutasyon onbellegi bozmaz, dosya degisince tazelenir."""
+    import config.plant_registry as reg
+    a = reg.list_plants()
+    b = reg.list_plants()
+    assert len(a) > 0
+    assert a == b
+    a[0]["id"] = "BOZUK"
+    assert reg.list_plants()[0]["id"] != "BOZUK"
+    assert "BOZUK" not in [p["id"] for p in reg.list_plants()]
+
+    y = tmp_path / "plant_registry.yaml"
+    y.write_text("plants:\n  - id: TMP-1\n    display_name: TMP Bir\n", encoding="utf-8")
+    j = tmp_path / "plants.json"
+    j.write_text("{}", encoding="utf-8")
+    monkeypatch.setattr(reg, "REGISTRY_PATH", y)
+    monkeypatch.setattr(reg, "PLANTS_JSON", j)
+    c = reg.list_plants()
+    assert [p["id"] for p in c] == ["TMP-1"]
+    assert reg.list_plants() == c

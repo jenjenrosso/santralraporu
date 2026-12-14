@@ -10,6 +10,7 @@ varsayilan santral icin config.company.get_default_plant() kullanilir.
 """
 
 import json
+import os
 import yaml
 from pathlib import Path
 from typing import Dict, List, Optional, Any
@@ -28,29 +29,56 @@ _DEFAULT_SCADA = {
     "rpm_col": "Rotor_Speed",
 }
 
+# Dosya bazinda (yol, mtime_ns, size) imzali RAM onbellegi: dosya degismedigi
+# surece YAML/JSON parse tekrarlanmaz (Streamlit bagimliligi yok; CLI/test uyumlu).
+# Yol monkeypatch edilirse imza degisir ve onbellek aninda tazelenir.
+# Her dosya bagimsiz izlenir (tek birlesik anahtar, diger dosyanin bayat
+# verisini sizdirmasin diye).
+_REG_CACHE: Dict[str, Any] = {"yaml": None, "json": None}
+
+
+def _file_sig(p: Path):
+    try:
+        _st = os.stat(p)
+        return (str(p), _st.st_mtime_ns, _st.st_size)
+    except OSError:
+        return (str(p), None, None)
+
 
 def load_plant_registry() -> List[Dict[str, Any]]:
-    """YAML dosyasından santral konfigürasyonlarını yükler."""
-    if not REGISTRY_PATH.exists():
-        return []
-    try:
-        with open(REGISTRY_PATH, "r", encoding="utf-8") as f:
-            data = yaml.safe_load(f)
-            plants = data.get("plants", []) if isinstance(data, dict) else []
-            return [p for p in plants if isinstance(p, dict) and p.get("id")]
-    except Exception:
-        return []
+    """YAML dosyasından santral konfigürasyonlarını yükler (mtime imzalı önbellekli)."""
+    _sig = _file_sig(REGISTRY_PATH)
+    _ent = _REG_CACHE["yaml"]
+    if _ent is not None and _ent[0] == _sig:
+        return [dict(p) for p in _ent[1]]
+    plants: List[Dict[str, Any]] = []
+    if REGISTRY_PATH.exists():
+        try:
+            with open(REGISTRY_PATH, "r", encoding="utf-8") as f:
+                data = yaml.safe_load(f)
+                raw = data.get("plants", []) if isinstance(data, dict) else []
+            plants = [p for p in raw if isinstance(p, dict) and p.get("id")]
+        except Exception:
+            plants = []
+    _REG_CACHE["yaml"] = (_sig, plants)
+    return [dict(p) for p in plants]
 
 
 def _load_plants_json() -> Dict[str, Any]:
     if not PLANTS_JSON.exists():
         return {}
+    _sig = _file_sig(PLANTS_JSON)
+    _ent = _REG_CACHE["json"]
+    if _ent is not None and _ent[0] == _sig:
+        return dict(_ent[1])
     try:
         with open(PLANTS_JSON, "r", encoding="utf-8") as f:
             data = json.load(f)
-            return data if isinstance(data, dict) else {}
+            data = data if isinstance(data, dict) else {}
     except Exception:
-        return {}
+        data = {}
+    _REG_CACHE["json"] = (_sig, data)
+    return dict(data)
 
 
 def list_plants() -> List[Dict[str, Any]]:
