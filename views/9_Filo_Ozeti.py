@@ -19,7 +19,7 @@ import numpy as np
 from theme import inject_corporate_css, render_page_header, render_section_header, render_metric_card
 from utils.config_manager import sort_plant_names
 from services.plant_data_service import get_power_curve_metadata
-from config.data_paths import oku_scada, oku_daily, oku_ortak
+from config.data_paths import oku_scada, oku_daily, oku_event, oku_ortak
 
 logger = logging.getLogger(__name__)
 
