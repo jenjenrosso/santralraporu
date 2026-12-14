@@ -93,10 +93,120 @@ def init_substation_db(db_path: Optional[str] = None) -> str:
                 );
                 CREATE INDEX IF NOT EXISTS idx_sub_out_plant ON substation_outages(plant_id);
                 CREATE INDEX IF NOT EXISTS idx_sub_out_start ON substation_outages(start_ts);
+                CREATE TABLE IF NOT EXISTS substation_alert_dismissals (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    alert_key TEXT UNIQUE NOT NULL,
+                    plant_id TEXT NOT NULL,
+                    start_ts TEXT NOT NULL,
+                    end_ts TEXT NOT NULL,
+                    dismissed_by TEXT DEFAULT '',
+                    reason TEXT DEFAULT '',
+                    dismissed_at TEXT DEFAULT CURRENT_TIMESTAMP
+                );
+                CREATE INDEX IF NOT EXISTS idx_sub_alert_dis_plant ON substation_alert_dismissals(plant_id);
                 """
             )
         _INITIALIZED_PATHS.add(path)
     return path
+
+
+def _ensure_dismissals_table(conn) -> None:
+    """Uzun çalışan Streamlit sürecinde eski DB'de tablo yoksa oluşturur."""
+    conn.execute(
+        """
+        CREATE TABLE IF NOT EXISTS substation_alert_dismissals (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            alert_key TEXT UNIQUE NOT NULL,
+            plant_id TEXT NOT NULL,
+            start_ts TEXT NOT NULL,
+            end_ts TEXT NOT NULL,
+            dismissed_by TEXT DEFAULT '',
+            reason TEXT DEFAULT '',
+            dismissed_at TEXT DEFAULT CURRENT_TIMESTAMP
+        );
+        """
+    )
+    conn.execute(
+        "CREATE INDEX IF NOT EXISTS idx_sub_alert_dis_plant ON substation_alert_dismissals(plant_id);"
+    )
+
+
+def make_substation_alert_key(plant_id: str, start_ts: str, end_ts: str) -> str:
+    """Uyarı için deterministik anahtar üretir (dakika çözünürlüğü)."""
+    s = pd.Timestamp(start_ts).strftime("%Y-%m-%d %H:%M")
+    e = pd.Timestamp(end_ts).strftime("%Y-%m-%d %H:%M")
+    return f"{str(plant_id).strip()}|{s}|{e}"
+
+
+_DISMISSAL_COLS = [
+    "id", "alert_key", "plant_id", "start_ts", "end_ts",
+    "dismissed_by", "reason", "dismissed_at",
+]
+
+
+def list_dismissed_substation_alerts(
+    plant_id: Optional[str] = None, db_path: Optional[str] = None
+) -> pd.DataFrame:
+    path = init_substation_db(db_path)
+    with _conn_ctx(path) as conn:
+        _ensure_dismissals_table(conn)
+        if plant_id:
+            rows = conn.execute(
+                "SELECT * FROM substation_alert_dismissals WHERE plant_id = ? ORDER BY dismissed_at DESC, id DESC",
+                (str(plant_id),),
+            ).fetchall()
+        else:
+            rows = conn.execute(
+                "SELECT * FROM substation_alert_dismissals ORDER BY dismissed_at DESC, id DESC"
+            ).fetchall()
+    if not rows:
+        return pd.DataFrame(columns=_DISMISSAL_COLS)
+    return pd.DataFrame([dict(r) for r in rows])
+
+
+def dismiss_substation_alert(
+    plant_id: str,
+    start_ts: str,
+    end_ts: str,
+    dismissed_by: str = "",
+    reason: str = "",
+    db_path: Optional[str] = None,
+) -> str:
+    """Uyarıyı kalıcı olarak kapatır (yoksayar). Idempotent: INSERT OR REPLACE."""
+    path = init_substation_db(db_path)
+    alert_key = make_substation_alert_key(plant_id, start_ts, end_ts)
+    s_norm = pd.Timestamp(start_ts).strftime("%Y-%m-%d %H:%M:%S")
+    e_norm = pd.Timestamp(end_ts).strftime("%Y-%m-%d %H:%M:%S")
+    with _conn_ctx(path) as conn:
+        _ensure_dismissals_table(conn)
+        conn.execute(
+            """
+            INSERT OR REPLACE INTO substation_alert_dismissals
+                (alert_key, plant_id, start_ts, end_ts, dismissed_by, reason)
+            VALUES (?, ?, ?, ?, ?, ?)
+            """,
+            (
+                alert_key,
+                str(plant_id).strip(),
+                s_norm,
+                e_norm,
+                str(dismissed_by or "").strip(),
+                str(reason or "").strip(),
+            ),
+        )
+    return alert_key
+
+
+def restore_dismissed_substation_alert(alert_key: str, db_path: Optional[str] = None) -> bool:
+    """Kapatılmış uyarıyı geri alır (listeye döner)."""
+    path = init_substation_db(db_path)
+    with _conn_ctx(path) as conn:
+        _ensure_dismissals_table(conn)
+        cur = conn.execute(
+            "DELETE FROM substation_alert_dismissals WHERE alert_key = ?",
+            (str(alert_key),),
+        )
+        return cur.rowcount > 0
 
 
 def classify_substation_event(description: str) -> tuple[str, str, str]:

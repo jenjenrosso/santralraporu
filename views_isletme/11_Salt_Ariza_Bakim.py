@@ -33,6 +33,174 @@ def _format_duration(hours: float) -> str:
     return f"{h:02d}:{m:02d} sa"
 
 
+def _render_substation_alerts() -> None:
+    """SCADA tüm saha kesinti şüphesi uyarı bandı (ince UI; mantık servistedir).
+
+    Bekleyen uyarı yoksa hiçbir şey basılmaz. Kayıt girilince uyarı otomatik,
+    "Şalt Kesintisi Değil" ile kalıcı kapanır (geri alınabilir).
+    """
+    try:
+        from services.substation_alert_service import list_pending_substation_alerts
+    except Exception as exc:
+        import logging as _lg
+        _lg.getLogger(__name__).debug("sessiz gecildi [Exception/gec] substation alerts import: %s", exc)
+        return
+    try:
+        from views.components.fleet_mode_loader import list_fleet_wind_plants
+        _auth_plants: list | None = list_fleet_wind_plants(apply_auth=True)
+    except Exception:
+        _auth_plants = None
+    try:
+        pending_df, dismissed_df = list_pending_substation_alerts(authorized_plants=_auth_plants)
+    except Exception as exc:
+        import logging as _lg2
+        _lg2.getLogger(__name__).debug("sessiz gecildi [Exception/gec] substation alerts list: %s", exc)
+        return
+    if pending_df is None or getattr(pending_df, "empty", True):
+        return
+
+    from repositories.substation_outage_repo import (
+        dismiss_substation_alert,
+        restore_dismissed_substation_alert,
+        upsert_substation_outage,
+    )
+
+    _user = (
+        st.session_state.get("username", "")
+        or (st.session_state.get("user") or {}).get("username", "")
+        or ""
+    )
+
+    def _k(raw: str) -> str:
+        return str(raw).replace("|", "_").replace(":", "").replace(" ", "_").replace("-", "_")[:80]
+
+    st.warning(
+        f"⚠️ **SCADA, tüm sahada enerji kesintisi şüphesi taşıyan {len(pending_df)} aralık tespit etti.** "
+        "Kayıt girilince uyarı otomatik kapanır."
+    )
+    with st.expander(f"🚨 Şalt Kesintisi Şüphesi — İnceleme Bekleyen {len(pending_df)} Aralık", expanded=False):
+        for _, _r in pending_df.iterrows():
+            try:
+                _s = pd.to_datetime(_r.get("start_dt"), errors="coerce")
+                _e = pd.to_datetime(_r.get("end_dt"), errors="coerce")
+                _plant = str(_r.get("plant_id", ""))
+                _akey = str(_r.get("alert_key", ""))
+                _dur = float(_r.get("duration_hours") or 0.0)
+                _note = str(_r.get("note") or "")
+            except Exception:
+                continue
+            _kk = _k(_akey or f"{_plant}_{_s}")
+            st.markdown(
+                f"**🏭 {_plant}** · "
+                f"{_s.strftime('%d.%m.%Y %H:%M') if pd.notna(_s) else '—'} → "
+                f"{_e.strftime('%d.%m.%Y %H:%M') if pd.notna(_e) else '—'} · "
+                f"⏱️ {_dur:.1f} saat"
+                + (f" · 📝 {_note}" if _note else "")
+            )
+            b1, b2 = st.columns(2)
+            with b1:
+                if st.button("➕ Şalt Kaydı Gir", key=f"sub_alert_add_{_kk}"):
+                    st.session_state["sub_alert_prefill"] = _akey
+                    st.rerun()
+            with b2:
+                if st.button("✖️ Şalt Kesintisi Değil (Kapat)", key=f"sub_alert_dis_{_kk}"):
+                    try:
+                        dismiss_substation_alert(
+                            _plant,
+                            _s.strftime("%Y-%m-%d %H:%M:%S"),
+                            _e.strftime("%Y-%m-%d %H:%M:%S"),
+                            dismissed_by=_user,
+                            reason="Şalt kesintisi değil (İşletme)",
+                        )
+                    except Exception:
+                        pass
+                    st.session_state.pop("sub_alert_prefill", None)
+                    st.rerun()
+            if st.session_state.get("sub_alert_prefill") == _akey:
+                with st.container(border=True):
+                    st.caption("İsterseniz İşlem Kaydı ekranından Teams bildirimli de girebilirsiniz.")
+                    st.text_input("Santral:", value=_plant, disabled=True, key=f"sub_pf_plant_{_kk}")
+                    c1, c2 = st.columns(2)
+                    with c1:
+                        _d1 = st.date_input(
+                            "Enerji Kesme Tarihi:",
+                            value=_s.date() if pd.notna(_s) else datetime.date.today(),
+                            format="DD.MM.YYYY", key=f"sub_pf_sd_{_kk}",
+                        )
+                        _t1 = st.time_input(
+                            "Enerji Kesme Saati:",
+                            value=_s.time().replace(second=0, microsecond=0) if pd.notna(_s) else datetime.datetime.now().time().replace(second=0, microsecond=0),
+                            key=f"sub_pf_st_{_kk}",
+                        )
+                    with c2:
+                        _d2 = st.date_input(
+                            "Enerji Alma Tarihi:",
+                            value=_e.date() if pd.notna(_e) else datetime.date.today(),
+                            format="DD.MM.YYYY", key=f"sub_pf_ed_{_kk}",
+                        )
+                        _t2 = st.time_input(
+                            "Enerji Alma Saati:",
+                            value=_e.time().replace(second=0, microsecond=0) if pd.notna(_e) else datetime.datetime.now().time().replace(second=0, microsecond=0),
+                            key=f"sub_pf_et_{_kk}",
+                        )
+                    _volt = st.selectbox("Gerilim:", VOLTAGE_LEVELS, index=0, key=f"sub_pf_volt_{_kk}")
+                    _tip = st.selectbox("Tip:", PLANNED_TYPES, index=0, key=f"sub_pf_tip_{_kk}")
+                    _cat = st.selectbox("Kategori:", SUBSTATION_CATEGORIES, index=0, key=f"sub_pf_cat_{_kk}")
+                    _desc = st.text_input(
+                        "Açıklama:",
+                        value=f"SCADA tüm saha kesinti uyarısından açılan kayıt ({_s.strftime('%d.%m %H:%M')} → {_e.strftime('%d.%m %H:%M')})" if pd.notna(_s) and pd.notna(_e) else "",
+                        key=f"sub_pf_desc_{_kk}",
+                    )
+                    if st.button("💾 Şalt Kaydını Kaydet", type="primary", width="stretch", key=f"sub_pf_save_{_kk}"):
+                        _s_comb = datetime.datetime.combine(_d1, _t1)
+                        _e_comb = datetime.datetime.combine(_d2, _t2)
+                        if _e_comb < _s_comb:
+                            st.error("Enerji alma zamanı enerji kesme zamanından önce olamaz.")
+                        else:
+                            upsert_substation_outage({
+                                "plant_id": _plant,
+                                "voltage_level": _volt,
+                                "event_category": _cat,
+                                "planned_type": _tip,
+                                "start_ts": _s_comb.strftime("%Y-%m-%d %H:%M:%S"),
+                                "end_ts": _e_comb.strftime("%Y-%m-%d %H:%M:%S"),
+                                "is_ongoing": False,
+                                "description": _desc.strip(),
+                                "source": "SCADA Uyarı",
+                                "created_by": _user,
+                            })
+                            st.session_state.pop("sub_alert_prefill", None)
+                            st.success("✅ Şalt kaydı eklendi; uyarı otomatik kapandı.")
+                            st.rerun()
+            st.divider()
+
+    if dismissed_df is not None and not getattr(dismissed_df, "empty", True):
+        with st.expander(f"🗂️ Kapatılan Uyarılar ({len(dismissed_df)})", expanded=False):
+            for _, _d in dismissed_df.iterrows():
+                try:
+                    _dk = str(_d.get("alert_key", ""))
+                    _dp = str(_d.get("plant_id", ""))
+                    _ds = pd.to_datetime(_d.get("start_ts"), errors="coerce")
+                    _de = pd.to_datetime(_d.get("end_ts"), errors="coerce")
+                except Exception:
+                    continue
+                _kk2 = _k(_dk or f"{_dp}_{_ds}")
+                c_txt, c_btn = st.columns([3.2, 1.0])
+                with c_txt:
+                    st.caption(
+                        f"🏭 {_dp} · "
+                        f"{_ds.strftime('%d.%m.%Y %H:%M') if pd.notna(_ds) else '—'} → "
+                        f"{_de.strftime('%d.%m.%Y %H:%M') if pd.notna(_de) else '—'}"
+                    )
+                with c_btn:
+                    if st.button("↩️ Geri Al", key=f"sub_alert_undo_{_kk2}"):
+                        try:
+                            restore_dismissed_substation_alert(_dk)
+                        except Exception:
+                            pass
+                        st.rerun()
+
+
 def render() -> None:
     inject_corporate_css()
     st.markdown(
@@ -96,6 +264,8 @@ def render() -> None:
         render_metric_card("📊 Ort. Kesinti (MTTR)", f"{avg_hours:,.1f}", "saat / olay", "green")
 
     st.markdown("<div style='margin-bottom: 10px;'></div>", unsafe_allow_html=True)
+
+    _render_substation_alerts()
 
     tab_main, tab_edit = st.tabs([
         "📊 Şalt Analitik & Kesinti Listesi",
