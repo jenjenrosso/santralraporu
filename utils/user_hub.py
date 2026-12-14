@@ -314,17 +314,20 @@ def open_user_hub_dialog():
     </div>
     """, unsafe_allow_html=True)
 
-    tab_tasks, tab_certs, tab_calendar, tab_profile = st.tabs([
+    from theme import render_horizontal_tabs as _uh_htabs
+    _uh_tab_labels = [
         f"🎯 Görev & Aksiyonlarım ({len(metrics['open_actions'])})",
         f"📜 Sertifikalarım & GWO ({len(metrics['user_certs'])})",
         f"📅 Eğitim & Termin Takvimi ({len(metrics['user_plans']) + len(metrics['user_termins'])})",
-        "👤 Profilim & Bilgi Güncelleme"
-    ])
+        "👤 Profilim & Bilgi Güncelleme",
+    ]
+    _active_uh_tab = _uh_htabs(_uh_tab_labels, key="user_hub_active_tab")
+    st.markdown("<div style='margin-bottom: 10px;'></div>", unsafe_allow_html=True)
 
     # =========================================================================
     # TAB 1: GÖREV & AKSİYONLARIM
     # =========================================================================
-    with tab_tasks:
+    if _active_uh_tab == _uh_tab_labels[0]:
         col_kpi1, col_kpi2, col_kpi3, col_kpi4 = st.columns(4)
         with col_kpi1:
             st.metric("Toplam Aksiyon Kaydı", len(metrics["user_actions"]))
@@ -438,7 +441,7 @@ def open_user_hub_dialog():
     # =========================================================================
     # TAB 2: SERTİFİKALARIM & GWO
     # =========================================================================
-    with tab_certs:
+    elif _active_uh_tab == _uh_tab_labels[1]:
         c_kpi1, c_kpi2, c_kpi3, c_kpi4 = st.columns(4)
         with c_kpi1:
             st.metric("Kayıtlı Sertifikalar", len(metrics["user_certs"]))
@@ -492,7 +495,7 @@ def open_user_hub_dialog():
     # =========================================================================
     # TAB 3: EĞİTİM & TERMİN TAKVİMİ
     # =========================================================================
-    with tab_calendar:
+    elif _active_uh_tab == _uh_tab_labels[2]:
         st.markdown("#### 🎓 Planlanan Kişisel Eğitimleriniz")
         if not metrics["user_plans"]:
             st.info("Adınıza planlanmış yaklaşan bir eğitim oturumu bulunmuyor.")
@@ -554,7 +557,7 @@ def open_user_hub_dialog():
     # =========================================================================
     # TAB 4: PROFİLİM & BİLGİ GÜNCELLEME
     # =========================================================================
-    with tab_profile:
+    elif _active_uh_tab == _uh_tab_labels[3]:
         st.markdown("#### 👤 İletişim Bilgileri ve Hesap Güvenliği")
         st.markdown("Aşağıdaki alanlardan kurumsal telefon, e-posta adresinizi ve oturum açma şifrenizi güncelleyebilirsiniz.")
 

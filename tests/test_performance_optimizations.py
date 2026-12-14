@@ -168,3 +168,150 @@ def test_perf_source_contracts():
 
     fml = (REPO_ROOT / "views/components/fleet_mode_loader.py").read_text(encoding="utf-8")
     assert "ttl=120" not in fml, "fleet_mode_loader.py mtime imzalı olmalı, ttl=120 olmamalı"
+
+    uh = (REPO_ROOT / "utils/user_hub.py").read_text(encoding="utf-8")
+    assert "st.tabs(" not in uh, "user_hub.py gizli sekme yükü oluşturan st.tabs kullanmamalı"
+    assert "render_horizontal_tabs" in uh
+
+
+def test_substation_alert_disk_cache_and_pyarrow_filter(tmp_path):
+    """Şalt uyarı servisi 2026+ filtresiyle okur ve disk önbelleğinden 2. çağrıda döner."""
+    from services.substation_alert_service import (
+        detect_plant_outage_candidates_cached,
+        _substation_disk_cache_path,
+    )
+
+    sc_path = tmp_path / "scada.parquet"
+    # 2025 + 2026 sentetik veri: 2026'da 1 gerçek kesinti (6 dilim, 0 kW + telemetri kaybı)
+    ts_2025 = pd.date_range("2025-06-01 00:00", periods=6, freq="10min")
+    ts_2026 = pd.date_range("2026-04-10 10:00", periods=10, freq="10min")
+    rows = []
+    for t in ts_2025:
+        for turb in ("WTG01", "WTG02", "WTG03", "WTG04"):
+            rows.append({"PCTimeStamp": t, "Turbine": turb, "ActivePower_kW": 0.0, "WindSpeed_ms": float("nan"), "Gap_Filled": True})
+    for idx, t in enumerate(ts_2026):
+        is_out = (2 <= idx <= 7)
+        for turb in ("WTG01", "WTG02", "WTG03", "WTG04"):
+            rows.append({
+                "PCTimeStamp": t,
+                "Turbine": turb,
+                "ActivePower_kW": 0.0 if is_out else 1500.0,
+                "WindSpeed_ms": float("nan") if is_out else 8.0,
+                "Gap_Filled": bool(is_out),
+            })
+    pd.DataFrame(rows).to_parquet(sc_path, index=False)
+
+    mt = os.path.getmtime(sc_path)
+    detect_plant_outage_candidates_cached.clear()
+    df1 = detect_plant_outage_candidates_cached("Test WPP", str(sc_path), mt, min_year=2026)
+    assert len(df1) == 1
+    assert pd.Timestamp(df1.iloc[0]["start_dt"]).year == 2026
+    assert os.path.exists(_substation_disk_cache_path(str(sc_path), 2026))
+
+    # RAM önbelleği temizlense bile disk önbelleği aynı sonucu döner
+    detect_plant_outage_candidates_cached.clear()
+    df2 = detect_plant_outage_candidates_cached("Test WPP", str(sc_path), mt, min_year=2026)
+    assert len(df2) == 1
+    assert df2.iloc[0]["alert_key"] == df1.iloc[0]["alert_key"]
+
+
+def test_reconcile_curtailment_incremental_isolates_unchanged_plants(monkeypatch):
+    """Tek santral değiştiğinde yalnızca o santral yeniden uzlaştırılır, diğeri önbellekten gelir."""
+    import services.curtailment_major_reconciler as cmr
+
+    cmr.clear_reconciler_plant_cache()
+    calls = []
+    orig = cmr.reconcile_curtailment_with_major_downtimes
+
+    def _spy(df_in, *args, **kwargs):
+        calls.extend(df_in["sheet_name"].unique().tolist())
+        return orig(df_in, *args, **kwargs)
+
+    monkeypatch.setattr(cmr, "reconcile_curtailment_with_major_downtimes", _spy)
+
+    df1 = pd.DataFrame([
+        {"sheet_name": "Fuat", "start_dt": pd.Timestamp("2026-05-01 10:00"), "end_dt": pd.Timestamp("2026-05-01 11:00"),
+         "talimat_turu": "YAT", "talimat_suresi_saat": 1.0, "saatlik_kayip_mwh": 10.0, "possible_power_mwh": 20.0},
+        {"sheet_name": "Koru", "start_dt": pd.Timestamp("2026-05-01 10:00"), "end_dt": pd.Timestamp("2026-05-01 11:00"),
+         "talimat_turu": "YAT", "talimat_suresi_saat": 1.0, "saatlik_kayip_mwh": 15.0, "possible_power_mwh": 30.0},
+    ])
+    res1 = cmr.reconcile_curtailment_incremental(df1, use_scada=False, include_routine_faults=False)
+    assert len(res1) == 2
+    assert set(calls) == {"Fuat", "Koru"}
+
+    calls.clear()
+    # Yalnızca Fuat satırını değiştir
+    df2 = df1.copy()
+    df2.loc[0, "saatlik_kayip_mwh"] = 12.0
+    res2 = cmr.reconcile_curtailment_incremental(df2, use_scada=False, include_routine_faults=False)
+    assert len(res2) == 2
+    assert calls == ["Fuat"], f"Koru yeniden hesaplanmamalıydı, çağrılanlar: {calls}"
+    assert list(res2["sheet_name"]) == ["Fuat", "Koru"]
+    cmr.clear_reconciler_plant_cache()
+
+
+def test_meteo_local_cache_and_cooldown(tmp_path, monkeypatch):
+    """Open-Meteo yerel parquet'i mtime ile önbellekler ve başarısız/eksik ağ çağrısını cooldown'a alır."""
+    import loaders.meteo_service as ms
+
+    pq = tmp_path / "open_meteo_cache.parquet"
+    pd.DataFrame({
+        "Plant": ["Test WPP"],
+        "PCTimeStamp": [pd.Timestamp("2026-05-01 10:00")],
+        "WindSpeed": [8.5],
+        "Temperature": [18.0],
+        "WindDirection": [210.0],
+    }).to_parquet(pq, index=False)
+
+    ms._METEO_PARQUET_CACHE.clear()
+    ms._METEO_FETCH_COOLDOWN.clear()
+
+    arr = ms.fill_missing_temp_from_local_cache(
+        [pd.Timestamp("2026-05-01 10:20"), pd.Timestamp("2026-05-02 10:00")],
+        [float("nan"), float("nan")],
+        "Test WPP",
+        fallback_c=15.0,
+        cache_path=str(pq),
+    )
+    assert float(arr[0]) == 18.0
+    assert float(arr[1]) == 15.0
+    assert str(os.path.abspath(pq)) in ms._METEO_PARQUET_CACHE
+
+    # Cooldown testi: aynı eksik aralıkta 2. çağrıda requests.get tekrar tetiklenmemeli
+    net_calls = []
+
+    def _fail_get(*args, **kwargs):
+        net_calls.append(kwargs.get("timeout"))
+        raise RuntimeError("offline")
+
+    monkeypatch.setattr(ms.requests, "get", _fail_get)
+    monkeypatch.setattr("config.data_paths.oku_ortak", lambda name: pq)
+    ms.get_open_meteo_data("Test WPP", 40.0, 27.0, "2026-05-02 00:00", "2026-05-02 02:00")
+    ms.get_open_meteo_data("Test WPP", 40.0, 27.0, "2026-05-02 00:00", "2026-05-02 02:00")
+    assert len(net_calls) == 1, "Cooldown aynı eksik aralık için ikinci HTTP çağrısını engellemeli"
+    assert net_calls[0] == ms._METEO_HTTP_TIMEOUT
+
+
+def test_enums_yat_and_split_exact_parity_with_bird_and_bat():
+    """domain/enums.py hızlandırılmış alt-küme taraması tam anlamıyla aynı maskeleri üretir."""
+    from domain.enums import is_yat_dispatch_event_mask, split_utility_and_yat_categories, BAT_SHIELD_CATEGORY
+
+    df = pd.DataFrame([
+        {"Turbine": "WTG01", "Category": "Owner", "Event text": "Pause over RCS 1 (Utility)", "Time from": "2026-04-03 10:00", "Duration (Min)": 20.0},
+        {"Turbine": "WTG02", "Category": "Owner", "Event text": "Pause over RCS 13 (Remote pause by Owner)", "Time from": "2026-04-03 10:00", "Duration (Min)": 20.0},
+        {"Turbine": "WTG03", "Category": "State", "Event text": "Stop due to active-frequency regulator", "Time from": "2026-04-03 10:00", "Duration (Min)": 20.0},
+        {"Turbine": "WTG04", "Category": "State", "Event text": "Stop by OPC", "Time from": "2026-04-03 10:00", "Duration (Min)": 20.0},
+        {"Turbine": "WTG05", "Category": "Utility", "Event text": "Grid volt above stop lim", "Time from": "2026-04-03 10:00", "Duration (Min)": 20.0},
+        {"Turbine": "WTG06", "Category": "Utility", "Event text": "Remote Pow=0,Reactive possible", "Time from": "2026-04-03 10:00", "Duration (Min)": 20.0},
+        {"Turbine": "WTG07", "Category": "Environment", "Event text": "WTG paused by Bat Shield", "Time from": "2026-08-10 22:00", "Duration (Min)": 60.0},
+    ])
+    m = is_yat_dispatch_event_mask(df)
+    assert list(m) == [True, False, True, False, False, True, False]
+    cats = split_utility_and_yat_categories(df, df_scada=None)
+    assert cats.iloc[0] == "YAT / RCS (Talimat)"
+    assert cats.iloc[1] == "Owner"
+    assert cats.iloc[2] == "YAT / RCS (Talimat)"
+    assert cats.iloc[4] == "Utility"
+    assert cats.iloc[5] == "YAT / RCS (Talimat)"
+    assert cats.iloc[6] == BAT_SHIELD_CATEGORY
+

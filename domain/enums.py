@@ -425,6 +425,72 @@ def is_bird_migration_event_mask(df_event, df_scada=None):
 
 
 
+def _is_yat_dispatch_event_mask_fast(df_event, precomputed_bat=None):
+    """split_utility_and_yat_categories için tek-geçişli hızlı YAT maskesi.
+
+    `is_yat_dispatch_event_mask` ile %100 birebir aynı boolean sonucu üretir,
+    ancak önceden hesaplanan `precomputed_bat` maskesini paylaşır ve `_base=True`
+    satırlarında kuş metin adayı yoksa kuş taramasını gereksiz yere çalıştırmaz.
+    """
+    import numpy as _np
+
+    if df_event is None or getattr(df_event, "empty", True):
+        return _np.zeros(0, dtype=bool)
+    n = len(df_event)
+    if "Category" not in df_event.columns:
+        return _np.zeros(n, dtype=bool)
+
+    cat_s = df_event["Category"].astype(str)
+    is_explicit_yat = cat_s.isin(YAT_EXPLICIT_CATEGORIES).to_numpy(dtype=bool)
+    is_utility_cat = cat_s.isin(UTILITY_CATEGORIES).to_numpy(dtype=bool)
+
+    txt_col = "Event text" if "Event text" in df_event.columns else ("Event" if "Event" in df_event.columns else None)
+    if txt_col is None:
+        if not is_utility_cat.any():
+            return is_explicit_yat
+        return is_explicit_yat | is_utility_cat
+
+    txt_s = df_event[txt_col].fillna("").astype(str)
+    is_kadem1 = _kadem1_mask(cat_s, txt_s)
+    if not is_utility_cat.any():
+        _base = is_explicit_yat | is_kadem1
+    else:
+        is_yat_text = _np.zeros(n, dtype=bool)
+        is_yat_text[is_utility_cat] = txt_s.iloc[_np.flatnonzero(is_utility_cat)].str.contains(
+            YAT_EVENT_TEXT_REGEX, na=False
+        ).to_numpy(dtype=bool)
+        _base = is_explicit_yat | is_yat_text | is_kadem1
+
+    if not bool(_base.any()):
+        return _base
+
+    try:
+        if precomputed_bat is not None and len(precomputed_bat) == len(_base):
+            _bat = _np.asarray(precomputed_bat, dtype=bool)
+        else:
+            _bat = _np.asarray(is_bat_shield_event_mask(df_event), dtype=bool)
+        if len(_bat) == len(_base) and bool(_bat.any()):
+            _base = _base & (~_bat)
+    except Exception:
+        pass
+    if not bool(_base.any()):
+        return _base
+    try:
+        _b_idx = _np.flatnonzero(_base)
+        _b_txt = txt_s.iloc[_b_idx]
+        _has_bird_overlap = bool(
+            _b_txt.str.contains(_GAMESA_OPC_REGEX, na=False).any()
+            or _b_txt.str.contains(_VESTAS_RCS13_REGEX, na=False).any()
+        )
+        if _has_bird_overlap:
+            _bird = _np.asarray(is_bird_migration_event_mask(df_event, df_scada=None), dtype=bool)
+            if len(_bird) == len(_base) and bool(_bird.any()):
+                _base = _base & (~_bird)
+    except Exception:
+        pass
+    return _base
+
+
 def is_yat_dispatch_event_mask(df_event):
     """Yalnızca gerçek YAT / RCS / TEİAŞ talimatı olaylarını işaretleyen kanonik boolean maske.
 
@@ -496,25 +562,47 @@ def is_yat_dispatch_event_mask(df_event):
 
 
 def _kadem1_mask(cat_s, txt_s):
-    """Kademe 1 kesin harici kısıntı: dar kategori + dar metin eşleşmesi (metinsiz kolda boş maske)."""
+    """Kademe 1 kesin harici kısıntı: dar kategori + dar metin eşleşmesi (yalnızca ilgili alt-kümelerde regex)."""
     import numpy as _np
 
     n = len(cat_s)
-    if txt_s is None:
+    if txt_s is None or n == 0:
         return _np.zeros(n, dtype=bool)
     try:
         cat_norm = cat_s.str.strip()
         is_owner = (cat_norm == "Owner").to_numpy(dtype=bool)
         is_state = (cat_norm == "State").to_numpy(dtype=bool)
-        has_rcs = txt_s.str.contains(_OWNER_RCS_TEXT_REGEX, na=False).to_numpy(dtype=bool)
-        has_util_word = txt_s.str.contains(_OWNER_UTILITY_WORD_REGEX, na=False).to_numpy(dtype=bool)
-        has_pow = txt_s.str.contains(_OWNER_REMOTE_POW_REGEX, na=False).to_numpy(dtype=bool)
+
+        out = _np.zeros(n, dtype=bool)
+
+        if bool(is_owner.any()):
+            _oi = _np.flatnonzero(is_owner)
+            _ot = txt_s.iloc[_oi]
+            _rcs = _ot.str.contains(_OWNER_RCS_TEXT_REGEX, na=False).to_numpy(dtype=bool)
+            _pow = _ot.str.contains(_OWNER_REMOTE_POW_REGEX, na=False).to_numpy(dtype=bool)
+            _hit_o = _pow.copy()
+            if bool(_rcs.any()):
+                _util = _ot.iloc[_np.flatnonzero(_rcs)].str.contains(_OWNER_UTILITY_WORD_REGEX, na=False).to_numpy(dtype=bool)
+                _hit_o[_np.flatnonzero(_rcs)] |= _util
+            if bool(_hit_o.any()):
+                out[_oi[_hit_o]] = True
+
+        if bool(is_state.any()):
+            _si = _np.flatnonzero(is_state)
+            _st = txt_s.iloc[_si]
+            _hit_s = _st.str.contains(_STATE_EXTERNAL_STOP_REGEX, na=False).to_numpy(dtype=bool)
+            if bool(_hit_s.any()):
+                out[_si[_hit_s]] = True
+
         is_fcif = txt_s.str.contains(_FCIF_EXTERNAL_CUTOUT_REGEX, na=False).to_numpy(dtype=bool)
-        is_maint_cat = cat_s.str.contains(_MAINTENANCE_CATEGORY_REGEX, na=False).to_numpy(dtype=bool)
-        is_owner_rcs = is_owner & ((has_rcs & has_util_word) | has_pow)
-        is_fcif_non_maint = is_fcif & (~is_maint_cat)
-        is_state_stop = (is_state & txt_s.str.contains(_STATE_EXTERNAL_STOP_REGEX, na=False).to_numpy(dtype=bool))
-        return is_owner_rcs | is_fcif_non_maint | is_state_stop
+        if bool(is_fcif.any()):
+            _fi = _np.flatnonzero(is_fcif)
+            _fm = cat_s.iloc[_fi].str.contains(_MAINTENANCE_CATEGORY_REGEX, na=False).to_numpy(dtype=bool)
+            _hit_f = ~_fm
+            if bool(_hit_f.any()):
+                out[_fi[_hit_f]] = True
+
+        return out
     except Exception:
         return _np.zeros(n, dtype=bool)
 
@@ -541,17 +629,20 @@ def split_utility_and_yat_categories(df_event, df_scada=None):
         return _pd.Series([], dtype=object)
 
     cat_out = df_event["Category"].astype(str).copy()
-    is_yat = _np.asarray(is_yat_dispatch_event_mask(df_event), dtype=bool)
+    try:
+        is_bat = _np.asarray(is_bat_shield_event_mask(df_event), dtype=bool)
+    except Exception:
+        is_bat = _np.zeros(len(cat_out), dtype=bool)
+
+    is_yat = _np.asarray(_is_yat_dispatch_event_mask_fast(df_event, precomputed_bat=is_bat), dtype=bool)
     m_bat_assign = _np.zeros(len(cat_out), dtype=bool)
+    is_explicit = cat_out.isin(YAT_EXPLICIT_CATEGORIES).to_numpy(dtype=bool)
     if len(is_yat) == len(cat_out) and bool(is_yat.any()):
-        is_explicit = cat_out.isin(YAT_EXPLICIT_CATEGORIES).to_numpy(dtype=bool)
         yat_assign = ((~is_explicit) & is_yat)
         cat_out.loc[yat_assign] = "YAT / RCS (Talimat)"
     else:
-        is_explicit = cat_out.isin(YAT_EXPLICIT_CATEGORIES).to_numpy(dtype=bool)
         yat_assign = _np.zeros(len(cat_out), dtype=bool)
     try:
-        is_bat = _np.asarray(is_bat_shield_event_mask(df_event), dtype=bool)
         if len(is_bat) == len(cat_out) and bool(is_bat.any()):
             rem = (~is_explicit) & (~yat_assign)
             m_bat_assign = rem & is_bat

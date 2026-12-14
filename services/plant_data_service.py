@@ -105,13 +105,16 @@ def default_start_for_plant(plant_name: str) -> Optional[str]:
 
 
 def load_scada_for_plant(plant_name: str, start_date: str = None,
-                         end_date: str = None
+                         end_date: str = None,
+                         include_recent: bool = False
                          ) -> Tuple[Optional[pd.DataFrame], Optional[pd.DataFrame]]:
     """
-    SADECE seçili santral için SCADA verisini ve son 30 günlük dilimini döner.
+    SADECE seçili santral için SCADA verisini döner.
     Varsayılan pencere: yılbaşı (YTD) -> veri sonu. start_date/end_date
-    verilirse (ISO) o aralık yüklenir (parquet pushdown). Döner:
-    (df_scada, df_scada_recent)
+    verilirse (ISO) o aralık yüklenir (parquet pushdown).
+    4 GB RAM koruması: 30 günlük ikinci kopya (`df_scada_recent`) varsayılan
+    olarak üretilmez (yalnızca `include_recent=True` iken hesaplanır).
+    Döner: (df_scada, df_scada_recent_or_None)
     """
     from config.data_paths import oku_scada as _dp_oku_scada
     scada_path = str(_dp_oku_scada(plant_name))
@@ -125,10 +128,10 @@ def load_scada_for_plant(plant_name: str, start_date: str = None,
     try:
         # RAM diyeti: _cached_parquet_read zaten DEAD_SCADA_COLS dışlar ve
         # optimize_dtypes(..., inplace=True) uygular. Salt-okunur hızlı yol
-        # için copy=False kullanılır; df_recent son 30 günün izole dilimidir.
+        # için copy=False kullanılır; fazladan 30 günlük kopya RAM'de tutulmaz.
         df_scada = load_parquet_cached(scada_path, start_date=start_date, end_date=end_date, copy=False)
 
-        df_recent = compute_recent_scada(df_scada, days=30)
+        df_recent = compute_recent_scada(df_scada, days=30) if include_recent else None
         return df_scada, df_recent
     except Exception as ex_scada:
         logger.warning(f"SCADA parquet yüklenemedi ({plant_name}): {ex_scada}")

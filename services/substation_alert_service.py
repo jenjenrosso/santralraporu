@@ -186,19 +186,104 @@ def detect_plant_outage_candidates_from_df(
         return _empty_alerts()
 
 
+_SUB_DISK_CACHE_VER = 1
+
+
+def _substation_disk_cache_path(scada_path: str, min_year: int) -> str:
+    return os.path.join(
+        os.path.dirname(os.path.abspath(str(scada_path))),
+        f".substation_alerts_y{int(min_year)}.json",
+    )
+
+
+def _try_load_substation_disk_cache(scada_path: str, min_year: int):
+    """scada.parquet (mtime_ns, size) eşleşiyorsa ~2 KB disk önbelleğini milisaniyede okur."""
+    import json
+    try:
+        st_sc = os.stat(str(scada_path))
+        cpath = _substation_disk_cache_path(scada_path, min_year)
+        if not os.path.exists(cpath):
+            return None
+        with open(cpath, "r", encoding="utf-8") as f:
+            payload = json.load(f)
+        if (
+            not isinstance(payload, dict)
+            or payload.get("ver") != _SUB_DISK_CACHE_VER
+            or payload.get("mtime_ns") != int(st_sc.st_mtime_ns)
+            or payload.get("size") != int(st_sc.st_size)
+        ):
+            return None
+        rows = payload.get("rows", [])
+        if not rows:
+            return _empty_alerts()
+        df_out = pd.DataFrame(rows)
+        for c in ("start_dt", "end_dt"):
+            if c in df_out.columns:
+                df_out[c] = pd.to_datetime(df_out[c], errors="coerce")
+        for c in _ALERT_COLS:
+            if c not in df_out.columns:
+                df_out[c] = None
+        return df_out[_ALERT_COLS]
+    except Exception:
+        return None
+
+
+def _try_save_substation_disk_cache(scada_path: str, min_year: int, df_alerts: pd.DataFrame) -> None:
+    """Küçük şalt uyarı özetini atomik JSON olarak diske yazar (sunucu restartında 0 tarama)."""
+    import json
+    try:
+        st_sc = os.stat(str(scada_path))
+        cpath = _substation_disk_cache_path(scada_path, min_year)
+        rows = []
+        if df_alerts is not None and not df_alerts.empty:
+            for _, r in df_alerts.iterrows():
+                rec = {}
+                for c in _ALERT_COLS:
+                    v = r.get(c)
+                    if c in ("start_dt", "end_dt") and pd.notna(v):
+                        rec[c] = pd.Timestamp(v).isoformat()
+                    elif pd.isna(v):
+                        rec[c] = None
+                    elif hasattr(v, "item"):
+                        rec[c] = v.item()
+                    else:
+                        rec[c] = v
+                rows.append(rec)
+        payload = {
+            "ver": _SUB_DISK_CACHE_VER,
+            "mtime_ns": int(st_sc.st_mtime_ns),
+            "size": int(st_sc.st_size),
+            "rows": rows,
+        }
+        tmp = f"{cpath}.{os.getpid()}.tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(payload, f, ensure_ascii=False)
+        os.replace(tmp, cpath)
+    except Exception:
+        pass
+
+
 @safe_cache_data(show_spinner=False, max_entries=24)
 def detect_plant_outage_candidates_cached(
     plant_id: str, scada_path: str, scada_mtime: float, min_year: int = 2026
 ) -> pd.DataFrame:
-    """Parquet'ten yalnızca dar sütunları okuyup adayları döndürür (mtime önbellekli)."""
+    """Parquet'ten yalnızca dar sütunları ve `>= min_year` satır gruplarını okuyup
+    adayları döndürür (RAM + disk mtime önbellekli)."""
+    del scada_mtime  # cache invalidation key
     try:
+        import pyarrow as pa
         import pyarrow.parquet as pq
     except Exception:
         return _empty_alerts()
     try:
         if not scada_path or not os.path.exists(str(scada_path)):
             return _empty_alerts()
-        schema_names = pq.ParquetFile(str(scada_path)).schema.names
+        cached_disk = _try_load_substation_disk_cache(scada_path, min_year)
+        if cached_disk is not None:
+            return cached_disk
+
+        pf = pq.ParquetFile(str(scada_path))
+        schema_names = pf.schema.names
         tcol = _pick_existing(schema_names, _TIME_CANDIDATES)
         pcol = _pick_existing(schema_names, _POWER_CANDIDATES)
         cols = [c for c in [tcol, "Turbine" if "Turbine" in schema_names else None, pcol] if c]
@@ -211,15 +296,31 @@ def detect_plant_outage_candidates_cached(
         cols = list(dict.fromkeys(cols))
         if not tcol or not pcol or "Turbine" not in cols:
             return _empty_alerts()
-        df = pd.read_parquet(str(scada_path), columns=cols)
+
+        # PyArrow satır-grubu budaması: 2023-2025 verisini hiç RAM'e almadan atla
+        filters = None
+        try:
+            t_field = pf.schema_arrow.field(tcol)
+            if pa.types.is_timestamp(t_field.type) or pa.types.is_date(t_field.type):
+                _tz = getattr(t_field.type, "tz", None)
+                filters = [(tcol, ">=", pd.Timestamp(year=int(min_year), month=1, day=1, tz=_tz))]
+        except Exception:
+            filters = None
+
+        try:
+            df = pd.read_parquet(str(scada_path), columns=cols, filters=filters, use_threads=False)
+        except Exception:
+            df = pd.read_parquet(str(scada_path), columns=cols, use_threads=False)
+
         ts = pd.to_datetime(df[tcol], errors="coerce")
-        df = df[ts.notna()]
+        valid_mask = ts.notna() & (ts.dt.year >= int(min_year))
+        df = df[valid_mask]
         if df.empty:
-            return _empty_alerts()
-        df = df[(ts.dt.year >= int(min_year))]
-        if df.empty:
-            return _empty_alerts()
-        return detect_plant_outage_candidates_from_df(df, plant_id)
+            out = _empty_alerts()
+        else:
+            out = detect_plant_outage_candidates_from_df(df, plant_id)
+        _try_save_substation_disk_cache(scada_path, min_year, out)
+        return out
     except Exception:
         return _empty_alerts()
 

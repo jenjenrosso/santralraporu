@@ -1125,6 +1125,121 @@ def detect_curtailment_capacity_anomalies(df_curt: pd.DataFrame) -> pd.DataFrame
         return pd.DataFrame(columns=cols)
 
 
+# Santral-bazlı artımlı uzlaştırma önbelleği: 1 santrale yeni YAT veya Majör
+# kaydı girildiğinde yalnızca değişen santral yeniden hesaplanır (~0.3 sn);
+# kalan 10 santral bellekten 0 ms'de geri döner.
+_PER_PLANT_RECONCILED_CACHE: Dict[str, Tuple[tuple, pd.DataFrame]] = {}
+
+
+def clear_reconciler_plant_cache() -> None:
+    _PER_PLANT_RECONCILED_CACHE.clear()
+
+
+def _reconciler_stat_sig(path: Optional[str]) -> Tuple[int, int]:
+    if not path or not os.path.exists(path):
+        return (0, 0)
+    try:
+        st_r = os.stat(path)
+        return (int(st_r.st_mtime_ns), int(st_r.st_size))
+    except OSError:
+        return (0, 0)
+
+
+def _reconciler_shared_pc_sig() -> Tuple:
+    try:
+        from config.data_paths import oku_ortak as _dp_o
+        return tuple(
+            _reconciler_stat_sig(str(_dp_o(fname)))
+            for fname in ("power_curves.parquet", "pc_mapping.parquet", "PowerCurveMaster.xlsx", "turbine_metadata.json")
+        )
+    except Exception:
+        return ()
+
+
+def _reconciler_plant_input_sig(sheet_name: str, grp: pd.DataFrame, major_db_path: str, pc_sig: Tuple) -> tuple:
+    import hashlib
+    pid, cap = resolve_plant_identity(sheet_name)
+    # 1. Bu santralin talimat satırlarının kararlı içerik hash'i
+    h = hashlib.sha1()
+    sig_cols = [
+        c for c in (
+            "sheet_name", "start_dt", "end_dt", "talimat_turu",
+            "possible_power_mwh", "possıble_power_mwh", "kgup_mwh",
+            "yat_talimati_mwh", "enerji_ticaret_curtailment_mwh",
+            "osos_uretim_mwh", "talimat_suresi_saat", "saatlik_kayip_mwh",
+        )
+        if c in grp.columns
+    ]
+    for row in grp[sig_cols].itertuples(index=False, name=None):
+        h.update(repr(row).encode("utf-8"))
+    rows_hash = h.hexdigest()[:16]
+
+    # 2. Yalnızca bu santralin majör duruş imzası (SQLite+WAL önbellekli)
+    try:
+        from loaders.daily_summary_builder import _plant_major_signature
+        maj_sig = _plant_major_signature(pid or sheet_name, major_db_path)
+    except Exception:
+        maj_sig = (_reconciler_stat_sig(major_db_path), _reconciler_stat_sig(major_db_path + "-wal"))
+
+    # 3. Yalnızca bu santralin event & SCADA mtime imzaları
+    ev_sig = (0, 0)
+    sc_sig = (0, 0)
+    imp_sig = (0, 0)
+    if pid:
+        try:
+            from config.data_paths import oku_event, oku_scada, oku_imputed
+            ev_sig = _reconciler_stat_sig(str(oku_event(pid)))
+            sc_sig = _reconciler_stat_sig(str(oku_scada(pid)))
+            imp_sig = _reconciler_stat_sig(str(oku_imputed(pid)))
+        except Exception:
+            pass
+    return (_ascii_fold(sheet_name), pid, round(float(cap or 0.0), 2), rows_hash, maj_sig, ev_sig, sc_sig, imp_sig, pc_sig)
+
+
+def reconcile_curtailment_incremental(
+    df_c: pd.DataFrame,
+    major_db_path: str = "",
+    use_scada: bool = True,
+    include_routine_faults: bool = True,
+) -> pd.DataFrame:
+    """Santral-bazlı önbellekli uzlaştırma: satır sırası ve sayılar tam uzlaştırma ile birebir aynıdır."""
+    if df_c is None or df_c.empty or "sheet_name" not in df_c.columns:
+        return reconcile_curtailment_with_major_downtimes(
+            df_c, use_scada=use_scada, include_routine_faults=include_routine_faults
+        )
+    if not major_db_path:
+        try:
+            from config.data_paths import oku_ortak as _dp_o
+            major_db_path = str(_dp_o("major_downtimes.db"))
+        except Exception:
+            major_db_path = ""
+
+    pc_sig = _reconciler_shared_pc_sig()
+    df_work = df_c.reset_index(drop=True)
+    parts: List[pd.DataFrame] = []
+    for sh_val, grp in df_work.groupby("sheet_name", sort=False, dropna=False):
+        sh_str = str(sh_val or "")
+        key_id = f"{_ascii_fold(sh_str)}|{int(bool(use_scada))}|{int(bool(include_routine_faults))}"
+        sig = _reconciler_plant_input_sig(sh_str, grp, major_db_path, pc_sig)
+        ent = _PER_PLANT_RECONCILED_CACHE.get(key_id)
+        if ent is not None and ent[0] == sig and len(ent[1]) == len(grp):
+            rec_part = ent[1].copy()
+        else:
+            rec_part = reconcile_curtailment_with_major_downtimes(
+                grp, use_scada=use_scada, include_routine_faults=include_routine_faults
+            )
+            _PER_PLANT_RECONCILED_CACHE[key_id] = (sig, rec_part)
+            rec_part = rec_part.copy()
+        rec_part.index = grp.index
+        parts.append(rec_part)
+
+    if not parts:
+        return reconcile_curtailment_with_major_downtimes(
+            df_c, use_scada=use_scada, include_routine_faults=include_routine_faults
+        )
+    return pd.concat(parts, axis=0).sort_index().reset_index(drop=True)
+
+
 @safe_cache_data(show_spinner=False, max_entries=4)
 def load_reconciled_curtailment_cached(
     curtailment_path: str,
@@ -1137,7 +1252,7 @@ def load_reconciled_curtailment_cached(
     `curtailment_intervals.parquet`, `major_downtimes.db` ve ilgili rüzgâr
     santrallerinin `event.parquet` dosya zaman damgalarıyla önbelleklenmiş
     2 kademeli çakışma uzlaştırması (~0 ms cache hit) — normal arıza/bakım
-    düşümü dahil. Herhangi bir dosyaya yeni kayıt girildiğinde önbellek otomatik yenilenir.
+    düşümü dahil. Tek santral değiştiğinde yalnızca o santral yeniden hesaplanır.
     """
     del curtailment_mtime, major_db_mtime, event_mtimes_sig  # cache invalidation keys
     if not os.path.exists(curtailment_path):
@@ -1145,4 +1260,9 @@ def load_reconciled_curtailment_cached(
     df_c = pd.read_parquet(curtailment_path)
     df_c["start_dt"] = pd.to_datetime(df_c["start_dt"], errors="coerce")
     df_c["end_dt"] = pd.to_datetime(df_c["end_dt"], errors="coerce")
-    return reconcile_curtailment_with_major_downtimes(df_c, use_scada=True, include_routine_faults=True)
+    return reconcile_curtailment_incremental(
+        df_c,
+        major_db_path=major_db_path,
+        use_scada=True,
+        include_routine_faults=True,
+    )

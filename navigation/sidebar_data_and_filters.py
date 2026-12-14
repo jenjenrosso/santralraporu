@@ -437,14 +437,8 @@ def render_date_and_engineering_filters(key_suffix: str):
     if not isinstance(_curr_r, (tuple, list)) or len(_curr_r) < 2:
         _curr_r = _range_30d if key_suffix == "an" else (_min_d, _max_d)
 
-    if 'df_scada_recent' not in st.session_state or st.session_state['df_scada_recent'] is None or getattr(st.session_state['df_scada_recent'], 'empty', False):
-        if 'df_scada' in st.session_state and st.session_state['df_scada'] is not None and not st.session_state['df_scada'].empty:
-            _df_s = st.session_state['df_scada']
-            _tc_rec = _time_col_g
-            _max_t = _df_s[_tc_rec].max()
-            if pd.notna(_max_t):
-                _cutoff_30d = _max_t - pd.Timedelta(days=30)
-                st.session_state['df_scada_recent'] = _df_s[_df_s[_tc_rec] >= _cutoff_30d].copy()
+    # 4 GB RAM koruması: `df_scada_recent` 30 günlük ikinci kopyası artık
+    # peşin oluşturulmaz; analiz ekranları doğrudan `df_scada` üzerinden dilimler.
 
     _curr_mode = st.session_state.get('active_filter_mode')
     _is_24h = (_curr_mode == '24h' and _curr_r == _range_24h)

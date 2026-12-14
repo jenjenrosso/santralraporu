@@ -53,7 +53,7 @@ def enforce_memory_budget(max_dataframes=5):
 
 # Taban çerçeveler bütçe dışı tutulur (silinirse her sayfada pahalı yeniden
 # yükleme olur); türetilmiş/kopya çerçeveler önce atılır.
-PROTECTED_FRAMES = frozenset({'df_scada', 'df_event', 'df_scada_recent'})
+PROTECTED_FRAMES = frozenset({'df_scada', 'df_event'})
 
 
 def session_dataframes_mb() -> dict:
