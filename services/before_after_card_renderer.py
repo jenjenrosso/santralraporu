@@ -30,6 +30,7 @@ def render_before_after_snapshot(
     pc_y: Optional[np.ndarray] = None,
     use_density: bool = True,
     note: str = "",
+    coverage_note: str = "",
     max_kb: int = 20,
 ) -> Tuple[bytes, str]:
     """
@@ -56,13 +57,16 @@ def render_before_after_snapshot(
     def _fmt_pct(v):
         return f"{v:+.2f}%" if pd.notna(v) else "—"
 
+    def _fmt_pp(v):
+        return f"{v:+.2f} puan" if pd.notna(v) else "—"
+
     def _fmt_mwh(v):
         return f"{v:+.1f} MWh" if pd.notna(v) else "—"
 
     kpi_items = [
         ("Öncesi Sapma", _fmt_pct(dev_before), "#2563eb"),
         ("Sonrası Sapma", _fmt_pct(dev_after), "#ea580c"),
-        ("Net İyileşme", _fmt_pct(improvement), "#059669" if (pd.notna(improvement) and improvement >= 0) else "#dc2626"),
+        ("Net İyileşme", _fmt_pp(improvement), "#059669" if (pd.notna(improvement) and improvement >= 0) else "#dc2626"),
         ("Tahmini Aylık Kazanç", _fmt_mwh(est_gain_mwh), "#0f172a"),
     ]
     for i, (lbl, val, col) in enumerate(kpi_items):
@@ -96,6 +100,9 @@ def render_before_after_snapshot(
     ax_pc.tick_params(labelsize=7.5)
     if use_density:
         ax_pc.text(0.01, 0.92, "IEC 61400-12-1 Yoğunluk Aktif", transform=ax_pc.transAxes, fontsize=7.0, color="#0284c7", fontweight="bold")
+    if coverage_note:
+        _cov_y = 0.83 if use_density else 0.92
+        ax_pc.text(0.01, _cov_y, coverage_note, transform=ax_pc.transAxes, fontsize=6.8, color="#475569")
 
     # ── ALT: DELTA P BAR ──
     ax_dp = fig.add_subplot(gs[2], sharex=ax_pc)

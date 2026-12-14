@@ -114,7 +114,30 @@ Tüm ekleme, düzenleme ve `+1 saat` kopyalama işlemleri tek merkezden (`valida
 
 ---
 
-## 4. UI, Grafik ve Yetki Sözleşmeleri
+## 4. Güç Eğrisi (Power Curve) Kırılma ve Öncesi / Sonrası Karşılaştırma Kuralları
+
+### 4.1 Bozulma & İyileşme Tarihi Tespiti (Change-Point Analysis) *(Aktif)*
+* **Referans:** IEC 61400-12-1 hava yoğunluğu düzeltmeli **Garanti Güç Eğrisi** (`PowerCurveMaster.xlsx`).
+* **Veri Filtresi:** Yalnızca saf normal çalışma dilimleri (`Is_Pure_Normal == True`), `3,0 ≤ rüzgâr ≤ 25,0 m/s`, günlük en az `12` dilim ve `≥ 5,0 MWh` teorik üretim.
+* **Formül (Enerji-Ağırlıklı Günlük Net Sapma):**
+  $$\text{Günlük Net Sapma (\%)} = \frac{\sum P_{\text{fiili}} - \sum P_{\text{garanti}}}{\sum P_{\text{garanti}}} \times 100 \quad (\text{uç gürültü sınırı: } [-40\%, +40\%])$$
+* **Kırılma Tespiti:** Binary Segmentation + Welch t-testi (`min_segment_days`, `min_delta_pct`, `t ≥ 3,0`).
+* **Kod:** `services/pc_changepoint_service.py`
+
+### 4.2 Müdahale Öncesi / Sonrası Power Curve Karşılaştırması *(Aktif — IEC 61400-12-1 Elma-Elma)*
+* **Referans:** Hem **Öncesi Sapma** hem **Sonrası Sapma**, türbinin **Garanti Güç Eğrisine** (`PC25` vb., IEC yoğunluk düzeltmeli) göre hesaplanır (`P > 0`, `run ≥ 599 sn`, `Is_Pure_Normal == True`, YAT hariç, `0,5 m/s` bin, bin başına `N ≥ 10`).
+* **Enerji-Ağırlıklı Sapma & Ortak Bin Kıyaslaması (`calculators/power_curve_comparison.py`):**
+  1. **Enerji-ağırlıklı sapma (Cut-in Koruması):**
+     $$\text{Sapma (\%)} = \frac{\sum_i (P_i - P_{\text{garanti},i}) \cdot w_i}{\sum_i P_{\text{garanti},i} \cdot w_i} \times 100$$
+     Eski kayıt-sayısı (`count`) ağırlıklı yüzde oranı ortalaması kaldırılmıştır (Pelit WTG01 `3,0 m/s` `19 kW` vs `77 kW` = `+305%` vakasının sahte `+22,73%` üretmesini bitirir; Change-Point ekranıyla birebir fiziksel tutarlılık sağlar).
+  2. **Ortak bin & ortak rüzgâr ağırlığı:** Her iki dönemde de `N ≥ 10` ve `P_garanti > 0` olan **ortak rüzgâr binleri** seçilir; her iki dönem aynı birleşik ağırlıkla (`w_i = N_öncesi,i + N_sonrası,i`) değerlendirilir. Böylece `Net İyileşme (puan) = Sonrası Sapma − Öncesi Sapma` elma-elma hesaplanır. Ortak bin yoksa Net İyileşme `NaN` döner (ekstrapolasyon yasaktır).
+  3. **Şeffaf Kapsam Notu:** Bir dönemde görülüp diğerinde görülmeyen rüzgâr binleri (örn. `11,5–16,0 m/s`) kıyasa katılmaz; kullanıcıya *"Ortak Rüzgâr Kapsamı"* bilgi bandında ve detay tablonun `Kıyaslama` sütununda açıkça gösterilir.
+  4. **Muhafazakâr Aylık Kazanç (`720 sa/ay`):** Ortak binlerdeki `ΔP_i = P_sonrası,i − P_öncesi,i` değerleri, Öncesi döneminin **tüm geçerli binlerindeki** toplam kayıt sayısına bölünen frekansla (`freq_i = N_öncesi,i / ΣN_tüm_öncesi`) çarpılır; Sonrası'nda görülmemiş binlerde `ΔP = 0` kabul edilir (şişirme yapılmaz).
+* **Kod:** `calculators/power_curve_comparison.py`, `views/components/tab_before_after_pc.py`, `services/before_after_card_renderer.py` | **Test:** `tests/test_power_curve_comparison.py`
+
+---
+
+## 5. UI, Grafik ve Yetki Sözleşmeleri
 
 | Alan | Kural | Commit |
 |---|---|---|
@@ -126,7 +149,7 @@ Tüm ekleme, düzenleme ve `+1 saat` kopyalama işlemleri tek merkezden (`valida
 
 ---
 
-## 5. Açık Saha ve Veri Takip Notları
+## 6. Açık Saha ve Veri Takip Notları
 
 1. **Kıyıköy Vestas Ağustos Bat Shield:** 2026 Ağustos'ta Gamesa'da `8.096` Bat Shield kaydı varken Vestas'ta `SWDS Low Wind = 0` çıktı; saha teyidi alındı (Vestas Ağustos parametresini girmeyi unutmuş).
 2. **Temizlenen `curtailment_intervals.parquet` Sunucu Eşitlemesi:** Lokaldeki dosyada `164` hayalet satır + Fuat `16 Mayıs` (`5.430 MWh`) + Bandırma `2 Mayıs 17:00–17:59` (`78,74 MWh`) temizlendi (`7.633 → 7.468` satır, `-9.013 MWh`). Sunucuya kopyalanırken önce sunucudaki dosyanın `.bak` yedeği alınmalı.

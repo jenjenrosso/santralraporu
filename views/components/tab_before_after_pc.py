@@ -433,35 +433,25 @@ def render(**ctx):
                 curve_after['Wind_Bin'], theo_w, theo_p, left=0, right=0
             )
 
-    # ── SAPMA HESABI ──
-    def _weighted_dev(curve):
-        """Bin bazında count-ağırlıklı ortalama sapma (%)."""
-        if curve.empty or 'Theo_Power' not in curve.columns:
-            return np.nan
-        v = curve[(curve['Theo_Power'] > 0) & (curve['Power_kW'] > 0)]
-        if v.empty:
-            return np.nan
-        w_dev = ((v['Power_kW'] - v['Theo_Power']) / v['Theo_Power'] * v['count']).sum()
-        total = v['count'].sum()
-        return (w_dev / total) * 100 if total > 0 else np.nan
+    # ── IEC 61400-12-1 ENERJİ-AĞIRLIKLI & ORTAK-BİN SAPMA HESABI ──
+    from calculators.power_curve_comparison import (
+        compute_before_after_metrics,
+        format_compact_coverage_label,
+        format_coverage_notice,
+    )
 
-    dev_before   = _weighted_dev(curve_before)
-    dev_after    = _weighted_dev(curve_after)
-    improvement  = (dev_after - dev_before) if pd.notna(dev_before) and pd.notna(dev_after) else np.nan
+    ba_metrics = compute_before_after_metrics(curve_before, curve_after)
+    dev_before = ba_metrics.dev_before
+    dev_after = ba_metrics.dev_after
+    improvement = ba_metrics.improvement_pp
+    est_gain = ba_metrics.est_gain_mwh
 
-    # Tahmini aylık MWh kazancı
-    est_gain = np.nan
-    if not curve_before.empty and not curve_after.empty:
-        merged_e = curve_before[['Wind_Bin', 'Power_kW', 'count']].merge(
-            curve_after[['Wind_Bin', 'Power_kW']],
-            on='Wind_Bin', how='inner', suffixes=('_bef', '_aft'),
-        )
-        if not merged_e.empty:
-            total_rec = merged_e['count'].sum()
-            if total_rec > 0:
-                freq = merged_e['count'] / total_rec
-                delta_p = merged_e['Power_kW_aft'] - merged_e['Power_kW_bef']
-                est_gain = (delta_p * freq * 720).sum() / 1000  # MWh/ay
+    _bef_help = "Garanti eğrisine göre enerji-ağırlıklı sapma (IEC 61400-12-1, ortak rüzgâr binleri)"
+    if ba_metrics.used_common_bins and ba_metrics.only_before_bins and pd.notna(ba_metrics.dev_before_all):
+        _bef_help += f" · Tüm Öncesi binleri: {ba_metrics.dev_before_all:+.2f}%"
+    _aft_help = "Garanti eğrisine göre enerji-ağırlıklı sapma (IEC 61400-12-1, ortak rüzgâr binleri)"
+    if ba_metrics.used_common_bins and ba_metrics.only_after_bins and pd.notna(ba_metrics.dev_after_all):
+        _aft_help += f" · Tüm Sonrası binleri: {ba_metrics.dev_after_all:+.2f}%"
 
     # ── KPI KARTLARI ──
     k1, k2, k3, k4 = st.columns(4)
@@ -469,34 +459,54 @@ def render(**ctx):
         st.metric(
             "🔵 Öncesi Sapma",
             f"{dev_before:+.2f} %" if pd.notna(dev_before) else "—",
-            help="Garanti eğrisine göre ağırlıklı ortalama sapma (müdahale öncesi)",
+            help=_bef_help,
         )
     with k2:
         st.metric(
             "🟠 Sonrası Sapma",
             f"{dev_after:+.2f} %" if pd.notna(dev_after) else "—",
-            help="Garanti eğrisine göre ağırlıklı ortalama sapma (müdahale sonrası)",
+            help=_aft_help,
         )
     with k3:
-        _imp_str = f"{improvement:+.2f} %" if pd.notna(improvement) else "—"
+        _imp_str = f"{improvement:+.2f} puan" if pd.notna(improvement) else "—"
+        _rel_delta = (
+            f"{ba_metrics.relative_gain_pct:+.2f}% göreli"
+            if pd.notna(ba_metrics.relative_gain_pct)
+            else (_imp_str if pd.notna(improvement) else None)
+        )
         st.metric(
             "📈 Net İyileşme",
             _imp_str,
-            delta=_imp_str if pd.notna(improvement) else None,
-            delta_color="normal" if pd.notna(improvement) and improvement > 0 else "inverse",
+            delta=_rel_delta,
+            delta_color="normal",
+            help=(
+                "Ortak rüzgâr binlerinde ortak rüzgâr dağılımıyla (Sonrası − Öncesi) "
+                "enerji-ağırlıklı sapma farkı (yüzde puan). Alt satır göreli üretim artışıdır."
+            ),
         )
     with k4:
         st.metric(
             "⚡ Tahmini Aylık Kazanç",
             f"{est_gain:+.1f} MWh" if pd.notna(est_gain) else "—",
-            help="Bin bazında frekans ağırlıklı enerji kazancı tahmini (720 saat/ay)",
+            help=(
+                "Ortak rüzgâr binlerinde muhafazakâr aylık enerji kazancı tahmini "
+                "(720 saat/ay; Sonrası'nda verisi olmayan binler ΔP = 0 kabul edilir)"
+            ),
         )
 
-    # Yoğunluk düzeltmesi bilgisi
+    # Yoğunluk düzeltmesi & ortak-bin kapsamı bilgisi
     if use_density:
         t_meta = plant_meta.get(selected_turbine, {})
         h_alt = float(t_meta.get('total_hub_altitude_m', 550.0))
         st.caption(f"⚡ **IEC 61400-12-1 Düzeltmesi Aktif** — `{selected_turbine}` (Toplam Rakım: **{h_alt:.0f} m**)")
+
+    _cov_level, _cov_msg = format_coverage_notice(ba_metrics)
+    if _cov_level == "warning":
+        st.warning(f"⚠️ {_cov_msg}")
+    elif _cov_level == "info":
+        st.info(f"ℹ️ {_cov_msg}")
+    elif _cov_level == "caption":
+        st.caption(_cov_msg)
 
     # ── ANA GRAFİK ──
     fig = make_subplots(
@@ -699,8 +709,9 @@ def render(**ctx):
         _aft_rng = f"{int_dt.strftime('%d.%m.%Y')} → {after_end.strftime('%d.%m.%Y')}"
         _db_str = f"{dev_before:+.2f}%" if pd.notna(dev_before) else "—"
         _da_str = f"{dev_after:+.2f}%" if pd.notna(dev_after) else "—"
-        _imp_s = f"{improvement:+.2f}%" if pd.notna(improvement) else "—"
+        _imp_s = f"{improvement:+.2f} puan" if pd.notna(improvement) else "—"
         _eg_s = f"{est_gain:+.1f} MWh/ay" if pd.notna(est_gain) else "—"
+        _cov_compact = format_compact_coverage_label(ba_metrics)
 
         _b1, _b2, _b3 = st.columns([1.2, 1.3, 1.5])
         with _b1:
@@ -731,6 +742,7 @@ def render(**ctx):
                     pc_y=_pc_y_arr,
                     use_density=bool(use_density),
                     note=_teams_note,
+                    coverage_note=_cov_compact,
                     max_kb=20,
                 )
             if _do_preview:
@@ -772,7 +784,14 @@ def render(**ctx):
                     tbl['Wind_Bin'], d_pc[d_pc.columns[0]], d_pc[d_pc.columns[1]], left=0, right=0,
                 )
 
-            tbl['ΔP_kW'] = tbl.get('Power_kW_Sonrası', 0) - tbl.get('Power_kW_Öncesi', 0)
+            tbl['ΔP_kW'] = tbl['Power_kW_Sonrası'] - tbl['Power_kW_Öncesi']
+            _in_bef = tbl['Power_kW_Öncesi'].notna()
+            _in_aft = tbl['Power_kW_Sonrası'].notna()
+            tbl['Kıyaslama'] = np.where(
+                _in_bef & _in_aft,
+                "✅ Ortak",
+                np.where(_in_bef, "🔵 Sadece Öncesi", "🟠 Sadece Sonrası"),
+            )
 
             # Sütun yeniden adlandırma (kullanıcı dostu)
             rename_map = {
