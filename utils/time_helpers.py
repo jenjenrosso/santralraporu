@@ -1,7 +1,6 @@
 """Paylaşımlı zaman yardımcıları (tek kaynak).
 
 Buraya taşınanlar (birebir aynı gövdeyle):
-- services/bax_realtime_service._istanbul_now
 - services/curtailment_service._istanbul_now
 - services/major_downtime_service._istanbul_now
 """

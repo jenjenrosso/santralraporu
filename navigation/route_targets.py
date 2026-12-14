@@ -12,8 +12,6 @@ from typing import Dict, List, Optional
 
 TURBINE_VIEW_MAP: Dict[str, str] = {
     "Veri Yükleme": "views/0_Veri_Yukleme.py",
-    "⏱️ Gerçek Zamanlı İzleme": "views/10_Real_Time.py",
-    "Gerçek Zamanlı İzleme": "views/10_Real_Time.py",
     "🌍 Filo Özeti": "views/9_Filo_Ozeti.py",
     "📊 Filo Özeti": "views/9_Filo_Ozeti.py",
     "Filo Özeti": "views/9_Filo_Ozeti.py",

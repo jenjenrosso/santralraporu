@@ -174,7 +174,6 @@ def render_sidebar_turbine() -> str:
             '📈 Performans & Üretim Özeti',
             '⚡ YAT Talimat Kayıpları',
             '🩺 Veri Tamlığı & Sistem Sağlığı',
-            '⏱️ Gerçek Zamanlı İzleme',
             'Veri Yükleme',
             'Admin Paneli',
             '🎯 Aksiyon Takibi',
@@ -184,7 +183,6 @@ def render_sidebar_turbine() -> str:
             'Veri Yükleme',
             'Admin Paneli',
             '🛡️ Değişiklik & Denetim Logları',
-            '⏱️ Gerçek Zamanlı İzleme',
             '🎯 Aksiyon Takibi',
             '📊 Filo Özeti',
         }

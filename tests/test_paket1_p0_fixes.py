@@ -237,16 +237,8 @@ def test_dga_thermal_keys_match_consolidated_schema():
 
 
 # ---------------------------------------------------------------------------
-# P0-12: real-time sahte telemetri (kaynak-sözleşme kilidi; view import edilemez)
+# P0-12: kaldırılan real-time sayfası & bax_realtime_service temizlik kilidi
 # ---------------------------------------------------------------------------
-def test_realtime_no_fake_telemetry_contract():
-    src = Path("views/10_Real_Time.py").read_text(encoding="utf-8")
-    assert "cap_kw * 0.5" not in src
-    assert "'wind_speed': 7.0" not in src and '"wind_speed": 7.0' not in src
-    assert "NO_DATA" in src
-    assert "if p_short not in _auth_shorts" in src
-    assert "if bax_info:" in src  # toplam kapı yalnızca canlı veride
-    assert src.count("stat = 'AVAILABLE'") == 1  # yalnız canlı-veri kota dalı
-    assert "'status': 'AVAILABLE'" not in src  # ölü else dalındaki sahte kayıt gitti
-    assert "'status': 'NO_DATA'" in src
-    assert "status_counts['NO_DATA'] += 1" in src
+def test_realtime_and_bax_service_removed():
+    assert not Path("views/10_Real_Time.py").exists()
+    assert not Path("services/bax_realtime_service.py").exists()
