@@ -97,7 +97,7 @@ def init_user_storage():
                                         u_info.get("plant", "Tümü"),
                                         u_info.get("email", ""),
                                         u_info.get("phone", "-"),
-                                        u_info.get("role", "Kullanıcı"),
+                                        u_info.get("role") or "Operatör",
                                         json.dumps(extras) if extras else None
                                     ))
                                 conn.commit()
@@ -222,7 +222,7 @@ def save_users(users: dict):
                         u_info.get("plant", "Tümü"),
                         u_info.get("email", ""),
                         u_info.get("phone", "-"),
-                        u_info.get("role", "Kullanıcı"),
+                        u_info.get("role") or "Operatör",
                         json.dumps(extras) if extras else None
                     ))
                 cur = conn.execute("SELECT username FROM users")

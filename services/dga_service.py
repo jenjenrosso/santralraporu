@@ -53,6 +53,27 @@ AUDIT_COLS = ["ts", "user", "role", "action", "detail"]
 
 COMBUSTIBLE_GASES = ["h2", "ch4", "co", "c2h6", "c2h4", "c2h2"]
 
+# Gaz anahtarları (negatif değer kesinlikle reddedilir — P0-5).
+_GAS_KEYS = frozenset(["h2", "ch4", "co", "co2", "c2h6", "c2h4", "c2h2", "o2", "n2", "h2o"])
+
+
+def dga_sayi_guvenli(v, nd=None) -> float:
+    """NaN taşıyamayan katmanlar (grafik, JSON, e-posta) için güvenli sayı.
+
+    Ham parquet'te ölçülmemiş (NaN) değerler korunur; yalnızca bu yardımcı
+    ile 0.0 yazılır. Boş/hatalı giriş de 0.0 olur.
+    """
+    try:
+        f = float(v)
+    except (TypeError, ValueError):
+        return 0.0
+    try:
+        if pd.isna(f):
+            return 0.0
+    except Exception:
+        return 0.0
+    return round(f, nd) if nd is not None else f
+
 
 def clear_dga_cache():
     """Hedefli DGA önbellek temizliği (tüm uygulamanın cache'ini silmez)."""
@@ -287,7 +308,10 @@ def get_samples_df(trafo_id: Optional[str] = None, plant: Optional[str] = None) 
                 if col not in df.columns:
                     df[col] = 0.0 if col in _num_cols else ""
                 elif col in _num_cols:
-                    df[col] = pd.to_numeric(df[col], errors="coerce").fillna(0.0)
+                    # P0-5: ölçülmemiş (NaN) değerler korunur; 0.0 ile
+                    # doldurulmaz. NaN taşıyamayan katmanlar
+                    # dga_sayi_guvenli() kullanır.
+                    df[col] = pd.to_numeric(df[col], errors="coerce")
             if trafo_id:
                 df = df[df["trafo_id"] == trafo_id]
             if plant:
@@ -337,7 +361,7 @@ def upsert_sample(data: Dict[str, Any], username: str = "sistem") -> str:
         lab_sample_no = str(data.get("lab_sample_no") or "").strip()
         work_order = str(data.get("work_order") or "").strip()
 
-        # Gaz değerlerini float olarak çek
+        # Gaz değerlerini float olarak çek (P0-5: negatif gaz reddedilir)
         def _get_val(k):
             val = data.get(k.lower())
             if val is None and isinstance(data.get("g"), dict):
@@ -346,9 +370,11 @@ def upsert_sample(data: Dict[str, Any], username: str = "sistem") -> str:
                 val = data.get("g_" + k.upper()) or data.get("g_" + k.lower())
             try:
                 v = float(val)
-                return v if (pd.notna(v) and v >= 0) else 0.0
             except (ValueError, TypeError):
                 return 0.0
+            if pd.notna(v) and v < 0 and k.lower() in _GAS_KEYS:
+                raise ValueError(f"Negatif gaz değeri kabul edilmez: {k}={v} ppm")
+            return v if (pd.notna(v) and v >= 0) else 0.0
 
         h2 = _get_val("h2")
         ch4 = _get_val("ch4")
@@ -361,9 +387,23 @@ def upsert_sample(data: Dict[str, Any], username: str = "sistem") -> str:
         n2 = _get_val("n2")
         h2o = _get_val("h2o")
 
-        # TDCG hesapla (H2 + CH4 + CO + C2H6 + C2H4 + C2H2)
+        # TDCG her zaman gaz toplamından hesaplanır (P0-5). Dışarıdan gelen
+        # tdcg değeri, gaz toplamı > 0 iken hesaplananı ezemez; yalnızca
+        # gazlar boşken yedek olarak kabul edilir.
         tdcg_calc = round(h2 + ch4 + co + c2h6 + c2h4 + c2h2, 2)
-        tdcg = float(data.get("tdcg") or tdcg_calc)
+        try:
+            _tdcg_verilen = data.get("tdcg")
+            _tdcg_verilen = None if _tdcg_verilen in (None, "") else float(_tdcg_verilen)
+            if _tdcg_verilen is not None and (not pd.notna(_tdcg_verilen) or _tdcg_verilen < 0):
+                _tdcg_verilen = None
+        except (ValueError, TypeError):
+            _tdcg_verilen = None
+        if tdcg_calc > 0:
+            tdcg = tdcg_calc
+        elif _tdcg_verilen is not None:
+            tdcg = round(_tdcg_verilen, 2)
+        else:
+            tdcg = 0.0
 
         # Eşleşen numune bul
         idx_match = None
@@ -424,7 +464,9 @@ def upsert_sample(data: Dict[str, Any], username: str = "sistem") -> str:
             "report_file": str(data.get("report_file") or ""),
             "below_dl_flags": str(data.get("below_dl_flags") or "{}"),
             "dl_policy": dl_policy,
-            "verified": bool(data.get("verified", True)),
+            # P0-5: verified açıkça verilmediyse False varsayılır; manuel/OCR
+            # ayrımı çağrıcının açık onayına bırakılır (UI manuel form True verir).
+            "verified": bool(data.get("verified", False)),
             "created_by": created_by,
             "created_at": created_at,
             "updated_at": now_str
@@ -443,7 +485,8 @@ def upsert_sample(data: Dict[str, Any], username: str = "sistem") -> str:
             "ift_mn_m", "tan_delta_90c", "furan_2fal_ppb",
         ):
             if _nc in df.columns:
-                df[_nc] = pd.to_numeric(df[_nc], errors="coerce").fillna(0.0)
+                # P0-5: tip normalizasyonu yapılır ama NaN korunur.
+                df[_nc] = pd.to_numeric(df[_nc], errors="coerce")
 
         _atomic_write_parquet(df, SAMPLES_FILE)
         clear_dga_cache()
@@ -585,17 +628,19 @@ def export_state_for_html(active_trafo_name: Optional[str] = None) -> Dict[str, 
         if tname not in history_obj:
             history_obj[tname] = []
 
+        # P0-5: HTML deposu NaN taşıyamaz (json geçersiz olur); ölçülmemiş
+        # değerler burada 0.0 yazılır, ham parquet'te NaN korunur.
         g_dict = {
-            "H2": float(row.get("h2", 0.0)),
-            "CH4": float(row.get("ch4", 0.0)),
-            "CO": float(row.get("co", 0.0)),
-            "CO2": float(row.get("co2", 0.0)),
-            "C2H6": float(row.get("c2h6", 0.0)),
-            "C2H4": float(row.get("c2h4", 0.0)),
-            "C2H2": float(row.get("c2h2", 0.0)),
-            "O2": float(row.get("o2", 0.0)),
-            "N2": float(row.get("n2", 0.0)),
-            "H2O": float(row.get("h2o", 0.0))
+            "H2": dga_sayi_guvenli(row.get("h2")),
+            "CH4": dga_sayi_guvenli(row.get("ch4")),
+            "CO": dga_sayi_guvenli(row.get("co")),
+            "CO2": dga_sayi_guvenli(row.get("co2")),
+            "C2H6": dga_sayi_guvenli(row.get("c2h6")),
+            "C2H4": dga_sayi_guvenli(row.get("c2h4")),
+            "C2H2": dga_sayi_guvenli(row.get("c2h2")),
+            "O2": dga_sayi_guvenli(row.get("o2")),
+            "N2": dga_sayi_guvenli(row.get("n2")),
+            "H2O": dga_sayi_guvenli(row.get("h2o"))
         }
 
         rec = {
@@ -607,7 +652,7 @@ def export_state_for_html(active_trafo_name: Optional[str] = None) -> Dict[str, 
             "lab_sample_no": str(row.get("lab_sample_no", "")),
             "work_order": str(row.get("work_order", "")),
             "g": g_dict,
-            "tdcg": float(row.get("tdcg", 0.0)),
+            "tdcg": dga_sayi_guvenli(row.get("tdcg")),
             "user": str(row.get("created_by", "-"))
         }
         history_obj[tname].append(rec)

@@ -11,6 +11,33 @@ import logging
 logger = logging.getLogger(__name__)
 
 
+def _saha_yetkili_mi(saha: str) -> bool:
+    """Kayıt öncesi saha yetkisi; servis yoksa fail-closed False döndürür."""
+    try:
+        from utils.role_manager import is_plant_authorized as _ipa
+        return bool(_ipa(saha))
+    except Exception as exc:
+        logger.error("Yetki denetimi yapılamadı, kayıt engellendi: %s", exc)
+        return False
+
+
+def _sonraki_plan_no(plan_data) -> int:
+    """Silme sonrası çakışmayı önlemek için mevcut en büyük sayısal ID + 1.
+
+    Kayıt ID biçimi `PLAN-YYYY-NNN` olduğundan yalnızca sondaki sayıya bakılır;
+    bozuk ID'ler atlanır. Liste boşsa 1 döner.
+    """
+    en_yuksek = 0
+    for _k in (plan_data or []):
+        try:
+            _v = int(str((_k or {}).get("id", "")).split("-")[-1])
+        except (TypeError, ValueError):
+            continue
+        if _v > en_yuksek:
+            en_yuksek = _v
+    return en_yuksek + 1
+
+
 def render_plan_tab(df_certs: pd.DataFrame, cert_data: list, plan_data: list) -> None:
     """Renders Training & Renewal Planning Calendar Tab."""
     render_section_header("📅 Planlanan Eğitimler ve 1 Hafta Kala Hatırlatma Listesi (otomatik e-posta bu ekranda gönderilmez)")
@@ -190,8 +217,9 @@ def render_plan_tab(df_certs: pd.DataFrame, cert_data: list, plan_data: list) ->
                     saha_list = ["-- Saha Seçiniz --"] + _plan_all + ["Tümü / Merkez"]
                 else:
                     saha_list = [s for s in _fap_plan(_plan_all) if str(s).strip()] or ["—"]
-            except Exception:
-                saha_list = ["-- Saha Seçiniz --", "Tümü / Merkez"]
+            except Exception as _exc_fap_plan:
+                logger.error("Yetki filtresi yüklenemedi, saha listesi kısıtlandı: %s", _exc_fap_plan)
+                saha_list = ["—"]
             if pers_plant_val and pers_plant_val in saha_list:
                 saha_idx = saha_list.index(pers_plant_val)
             else:
@@ -230,11 +258,7 @@ def render_plan_tab(df_certs: pd.DataFrame, cert_data: list, plan_data: list) ->
         st.markdown("<br>", unsafe_allow_html=True)
         sub_plan = st.button("💾 Yeni Eğitim Planını Kaydet ve Onayla", type="primary", width="stretch", key="save_new_plan_action_btn")
         if sub_plan:
-            try:
-                from utils.role_manager import is_plant_authorized as _ipa_plan
-                _plan_saha_ok = bool(_ipa_plan(plan_saha))
-            except Exception:
-                _plan_saha_ok = True
+            _plan_saha_ok = _saha_yetkili_mi(plan_saha)
             if not plan_pers or plan_pers in ["-- Personel Seçiniz --", "-- Yaklaşan Eğitimi Olan Personel Yok --", "-- Kayıtlı Personel Yok --"]:
                 st.error("Lütfen listeden eğitimi planlanacak bir personel seçiniz.")
             elif not _plan_saha_ok:
@@ -247,7 +271,7 @@ def render_plan_tab(df_certs: pd.DataFrame, cert_data: list, plan_data: list) ->
                 st.error("Lütfen Planlanan Eğitim / Sertifika Adı alanını doldurunuz.")
             else:
                 new_p_obj = {
-                    "id": f"PLAN-2026-{len(plan_data) + 1:03d}",
+                    "id": f"PLAN-2026-{_sonraki_plan_no(plan_data):03d}",
                     "personel": plan_pers.strip(),
                     "saha": plan_saha,
                     "egitim_kategori": plan_cat,

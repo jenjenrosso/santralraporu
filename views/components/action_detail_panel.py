@@ -15,6 +15,7 @@ from utils.action_tracker import (
     split_action_by_turbines,
     update_action_recipients,
 )
+from services.fault.notification import is_action_closed as _is_action_closed
 
 logger = logging.getLogger(__name__)
 
@@ -35,7 +36,8 @@ def render_selected_action_card_and_panel(
     """Seçilen tekil aksiyon kartını ve altındaki yönetim/kapanış panelini render eder."""
     a_id = act.get('id', 'ACT-000')
     a_status = act.get('status', 'Açık')
-    is_closed = ("Çözüldü" in a_status or "Kapatıldı" in a_status)
+    # P0-7: kapalı kontrolü merkezi yardımcıda (tracking sekmesiyle birebir aynı).
+    is_closed = _is_action_closed(a_status)
 
     r_str = act.get("next_reminder_date")
     is_due = False

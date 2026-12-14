@@ -83,7 +83,8 @@ def get_current_user():
     if not user.get('name'):
         user['name'] = "Kullanıcı"
     if not user.get('role'):
-        user['role'] = "Operasyon"
+        # P0-4: STANDARD_ROLES dışı yedek yasaktır; en düşük yetkili geçerli rol kullanılır.
+        user['role'] = "Operatör"
     return user
 
 
@@ -270,7 +271,7 @@ def open_user_hub_dialog():
     user = get_current_user()
     username = user.get('username') or st.session_state.get('username', 'kullanici')
     user_name = user.get('name', 'Kullanıcı')
-    user_role = user.get('role', 'Operasyon')
+    user_role = user.get('role') or 'Operatör'
     user_plant = user.get('plant', 'Tümü')
     user_email = user.get('email', '')
     user_phone = user.get('phone', '')
@@ -655,7 +656,7 @@ def render_sidebar_user_hub(module_key="general"):
     """
     user = get_current_user()
     user_name = user.get('name', 'Kullanıcı')
-    user_role = user.get('role', 'Operasyon')
+    user_role = user.get('role') or 'Operatör'
 
     metrics = get_user_metrics(user)
     n_open = len(metrics["open_actions"])

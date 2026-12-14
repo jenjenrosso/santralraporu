@@ -194,6 +194,14 @@ def render(**kwargs):
     </div>
     """, unsafe_allow_html=True)
 
+    # P0-9: Bu ekrandaki değerler gerçek CDS indirmesi değil, sentetik demo
+    # profilidir; kullanıcıya açıkça gösterilir.
+    st.warning(
+        "⚠️ **Demo Verisi:** Bu ekrandaki harita ve tablolar Copernicus CDS'ten "
+        "indirilmiş gerçek ERA5 ölçümleri değil, sentetik iklim profiliyle üretilmiş "
+        "gösterim değerleridir. Operasyonel karar için kullanmayın."
+    )
+
     # Verileri Yükle
     geojson_data = load_turkey_geojson()
     df_all = load_era5_anomalies()

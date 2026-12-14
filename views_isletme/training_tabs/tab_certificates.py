@@ -12,6 +12,33 @@ import logging
 logger = logging.getLogger(__name__)
 
 
+def _saha_yetkili_mi(saha: str) -> bool:
+    """Kayıt öncesi saha yetkisi; servis yoksa fail-closed False döndürür."""
+    try:
+        from utils.role_manager import is_plant_authorized as _ipa
+        return bool(_ipa(saha))
+    except Exception as exc:
+        logger.error("Yetki denetimi yapılamadı, kayıt engellendi: %s", exc)
+        return False
+
+
+def _sonraki_sertifika_no(cert_data) -> int:
+    """Silme sonrası çakışmayı önlemek için mevcut en büyük sayısal ID + 1.
+
+    Kayıt ID biçimi `CERT-<n>` olduğundan yalnızca sondaki sayıya bakılır;
+    bozuk ID'ler atlanır. Liste boşsa 101 döner (tarihsel başlangıç).
+    """
+    en_yuksek = 100
+    for _k in (cert_data or []):
+        try:
+            _v = int(str((_k or {}).get("id", "")).split("-")[-1])
+        except (TypeError, ValueError):
+            continue
+        if _v > en_yuksek:
+            en_yuksek = _v
+    return en_yuksek + 1
+
+
 def render_cert_tab(df_certs: pd.DataFrame, cert_data: list, plan_data: list) -> None:
     """Renders Personnel Qualifications & Certificate Tracking Tab."""
     if not df_certs.empty:
@@ -189,8 +216,9 @@ def render_cert_tab(df_certs: pd.DataFrame, cert_data: list, plan_data: list) ->
                     from utils.role_manager import filter_authorized_plants as _fap_cert2, has_all_plants_access as _haa_cert2
                     if not bool(_haa_cert2()):
                         saha_list = [s for s in _fap_cert2([s for s in saha_list if s != "Tümü / Merkez"]) if str(s).strip()] or ["—"]
-                except Exception:
-                    pass
+                except Exception as _exc_fap:
+                    logger.error("Yetki filtresi yüklenemedi, saha listesi kısıtlandı: %s", _exc_fap)
+                    saha_list = ["—"]
                 new_saha_choice = st.selectbox("Sorumlu Saha / Santral:", saha_list, disabled=len(saha_list) <= 1)
                 cat_existing = sorted(df_certs['egitim_kategori'].unique().tolist()) if not df_certs.empty else ["GWO Eğitimi", "EKAT Eğitimi", "Temel Elektrik", "İlk Yardım", "Yangın Eğitimi"]
                 cat_choice = st.selectbox("Eğitim Kategorisi:", cat_existing + ["-- Yeni Kategori Ekle --"])
@@ -208,11 +236,7 @@ def render_cert_tab(df_certs: pd.DataFrame, cert_data: list, plan_data: list) ->
 
             submitted = st.form_submit_button("💾 Sertifikayı Sisteme Kaydet", width="stretch", type="primary")
             if submitted:
-                try:
-                    from utils.role_manager import is_plant_authorized as _ipa_cert
-                    _saha_ok = bool(_ipa_cert(new_saha_choice))
-                except Exception:
-                    _saha_ok = True
+                _saha_ok = _saha_yetkili_mi(new_saha_choice)
                 if not new_person_name or not new_person_name.strip() or not new_cert_title or not new_cert_title.strip():
                     st.error("Lütfen zorunlu alanları doldurunuz.")
                 elif not _saha_ok:
@@ -223,7 +247,7 @@ def render_cert_tab(df_certs: pd.DataFrame, cert_data: list, plan_data: list) ->
                         try:
                             doc_dir = os.path.join("data", "ortak", "sertifika_belgeleri")
                             os.makedirs(doc_dir, exist_ok=True)
-                            safe_fn = f"CERT-{len(cert_data) + 101}_{os.path.basename(cert_doc_file.name).replace(' ', '_')}"
+                            safe_fn = f"CERT-{_sonraki_sertifika_no(cert_data)}_{os.path.basename(cert_doc_file.name).replace(' ', '_')}"
                             doc_path = os.path.join(doc_dir, safe_fn)
                             with open(doc_path, "wb") as _fd:
                                 _fd.write(cert_doc_file.getvalue())
@@ -231,7 +255,7 @@ def render_cert_tab(df_certs: pd.DataFrame, cert_data: list, plan_data: list) ->
                         except Exception as _ex_doc:
                             logger.warning("Sertifika belgesi kaydedilemedi: %s", _ex_doc)
                     new_entry = {
-                        "id": f"CERT-{len(cert_data) + 101}",
+                        "id": f"CERT-{_sonraki_sertifika_no(cert_data)}",
                         "personel": new_person_name.strip(),
                         "saha": new_saha_choice,
                         "egitim_kategori": new_cat_name.strip() if new_cat_name else "Genel Eğitim",

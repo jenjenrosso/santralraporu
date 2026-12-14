@@ -13,16 +13,39 @@ from services.curtailment_service import (
     VALID_TALIMAT_TURLERI
 )
 
-def test_curtailment_service_operations():
+def test_curtailment_service_operations(monkeypatch, tmp_path):
+    """Ekleme/güncelleme/kopyalama/silme akışı — izole kopya parquet üzerinde.
+
+    Canlı `data/ortak/curtailment_intervals.parquet` dosyasına hiçbir koşulda
+    dokunulmaz (P0-1: `get_parquet_path` teste özel geçici dosyaya yönlendirilir).
+    """
+    import services.curtailment_service as cs
+
+    tohum = pd.DataFrame([{
+        "sheet_name": "Saros",
+        "start_dt": pd.Timestamp("2026-10-21 13:00:00"),
+        "end_dt": pd.Timestamp("2026-10-21 14:00:00"),
+        "talimat_turu": "YAT TALİMATI",
+        "talimat_suresi_saat": 1.0,
+        "possible_power_mwh": 45.0,
+        "kgup_mwh": 40.0,
+        "saatlik_kayip_mwh": 4.0,
+        "uyari": "tohum kayit",
+        "kaynak": "web_form (Test)",
+    }])
+    p = tmp_path / "curtailment_intervals.parquet"
+    tohum.to_parquet(p, index=False)
+    monkeypatch.setattr(cs, "get_parquet_path", lambda: str(p))
+
     # 1. Okuma
-    df_init = load_curtailment_dataframe()
+    df_init = cs.load_curtailment_dataframe()
     init_len = len(df_init)
-    assert init_len > 0, "Curtailment parquet boş olamaz"
+    assert init_len == 1, "Tohum kayıt okunamadı"
 
     # 2. Ekleme (maks 1 saat kuralına uygun)
     start = datetime.datetime(2026, 10, 21, 14, 0)
     end = datetime.datetime(2026, 10, 21, 15, 0)
-    ok, msg = add_curtailment_entry(
+    ok, msg = cs.add_curtailment_entry(
         santral_adi="Saros",
         start_dt=start,
         end_dt=end,
@@ -35,29 +58,59 @@ def test_curtailment_service_operations():
     )
     assert ok, f"Ekleme başarısız: {msg}"
 
-    df_after_add = load_curtailment_dataframe()
+    df_after_add = cs.load_curtailment_dataframe()
     assert len(df_after_add) == init_len + 1, "Kayıt sayısı 1 artmalıydı"
 
-    # Eklenen son kaydı bul
-    last_idx = len(df_after_add) - 1
-    # Dosya tarihe göre sıralandığı için eklenen kaydı filtre ile bul
+    # Eklenen kaydı bul
     test_matches = df_after_add[df_after_add["uyari"] == "Otomasyon Test Talimatı"]
     assert len(test_matches) == 1, "Eklenen test kaydı bulunamadı"
     del_target_idx = test_matches.index[0]
 
-    # 3. Silme
-    ok_del, msg_del = delete_curtailment_entry(del_target_idx)
+    # 3. Güncelleme (satır sayısı sabit kalmalı)
+    ok_upd, msg_upd = cs.update_curtailment_entry(
+        index=int(del_target_idx),
+        santral_adi="Saros",
+        start_dt=start,
+        end_dt=end,
+        talimat_turu="YAT TALİMATI",
+        kayip_mwh=10.0,
+        kgup_mwh=45.0,
+        talimat_mwh=15.0,
+        aciklama="Otomasyon Test Talimatı",
+        duzenleyen_kullanici="Unit Test",
+    )
+    assert ok_upd, f"Güncelleme başarısız: {msg_upd}"
+    assert len(cs.load_curtailment_dataframe()) == init_len + 1
+
+    # 4. Kopyalama (sonraki saate, satır sayısı +1)
+    ok_cpy, msg_cpy = cs.duplicate_curtailment_entry(index=int(del_target_idx))
+    assert ok_cpy, f"Kopyalama başarısız: {msg_cpy}"
+    assert len(cs.load_curtailment_dataframe()) == init_len + 2
+
+    # 5. Silme (kopya silinir, sayı eski haline döner)
+    df_before_del = cs.load_curtailment_dataframe()
+    kopya_idx = df_before_del[df_before_del["uyari"].str.contains("Kopya", na=False)].index
+    assert len(kopya_idx) == 1, "Kopyalanan kayıt bulunamadı"
+    ok_del, msg_del = cs.delete_curtailment_entry(int(kopya_idx[0]))
     assert ok_del, f"Silme başarısız: {msg_del}"
 
-    df_after_del = load_curtailment_dataframe()
-    assert len(df_after_del) == init_len, "Silme sonrası kayıt sayısı eski haline dönmeli"
-    assert len(df_after_del[df_after_del["uyari"] == "Otomasyon Test Talimatı"]) == 0, "Test kaydı silinmemiş"
+    df_after_del = cs.load_curtailment_dataframe()
+    assert len(df_after_del) == init_len + 1, "Silme sonrası kayıt sayısı eski haline dönmeli"
 
-    print("ALL CURTAILMENT SERVICE TESTS PASSED!")
+    # 6. Test kaydı temizlenir
+    kalan_idx = df_after_del[df_after_del["uyari"] == "Otomasyon Test Talimatı"].index
+    assert len(kalan_idx) == 1
+    ok_del2, msg_del2 = cs.delete_curtailment_entry(int(kalan_idx[0]))
+    assert ok_del2, f"Temizlik silmesi başarısız: {msg_del2}"
+    df_final = cs.load_curtailment_dataframe()
+    assert len(df_final) == init_len, "Son durumda yalnızca tohum kayıt kalmalı"
+    assert len(df_final[df_final["uyari"] == "Otomasyon Test Talimatı"]) == 0, "Test kaydı silinmemiş"
 
 
 if __name__ == "__main__":
-    test_curtailment_service_operations()
+    # Doğrudan çalıştırma canlı dosyaya dokunmasın diye devre dışı;
+    # akış pytest ile izole kopya üzerinde test edilir.
+    raise SystemExit("pytest ile çalıştırın: pytest tests/test_curtailment_service.py -q")
 
 
 # --- Yeni testler: hepsi tmp_path + monkeypatch ile, canlı data/'ya dokunulmaz ---

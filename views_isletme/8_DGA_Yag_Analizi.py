@@ -310,8 +310,9 @@ def render():
 
             with dc2:
                 if not t_samples.empty:
+                    from services.dga_service import dga_sayi_guvenli as _dga_guvenli
                     s_opts = {
-                        r["sample_id"]: f"{str(r.get('sample_date', ''))[:10]} — {'OLTC' if str(r.get('source', '')).lower() == 'oltc' else 'Ana Tank'} (TDCG: {float(r.get('tdcg') or 0):.1f} ppm)"
+                        r["sample_id"]: f"{str(r.get('sample_date', ''))[:10]} — {'OLTC' if str(r.get('source', '')).lower() == 'oltc' else 'Ana Tank'} (TDCG: {_dga_guvenli(r.get('tdcg'), 1):.1f} ppm)"
                         for _, r in t_samples.iterrows()
                     }
                     sel_sid_d = st.selectbox(

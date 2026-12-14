@@ -48,6 +48,24 @@ def _form_temizle(orig_idx):
             pass
 
 
+def _validate_guncelleme(df_scope, secili_santral, s_dt, e_dt,
+                         kayip_yaz, e_pos, e_osos, orig_idx):
+    """Düzenleme öncesi merkezi doğrulamayı çalıştırır; (errors, warnings) döner.
+
+    Saf yardımcıdır (UI bağımlılığı yok); backend zaten aynı denetimi yapar,
+    UI katmanı da hatayı kullanıcıya canlı gösterir (P0-2).
+    """
+    try:
+        from services.curtailment_service import validate_curtailment_entry as _panel_validate
+        return list(_panel_validate(
+            df_scope, secili_santral, s_dt, e_dt,
+            kayip_mwh=kayip_yaz, possible_power_mwh=e_pos, osos_uretim_mwh=e_osos,
+            exclude_index=orig_idx,
+        ))
+    except Exception as _pre_exc:
+        return ([f"Doğrulama çalıştırılamadı: {_pre_exc}"], [])
+
+
 def render_talimat_edit_panel(df_table, df_scope, secili_santral, current_user,
                               preselected_idx=None, use_expander=True):
     """Filtrelenmiş tablo satırlarından birini yerinde düzenlemeyi sağlar."""
@@ -198,36 +216,38 @@ def render_talimat_edit_panel(df_table, df_scope, secili_santral, current_user,
                 )
             else:
                 kayip_yaz = float(e_kayip)
-            try:
-                from services.curtailment_service import validate_curtailment_entry as _panel_validate
-                _, _pre_warns = _panel_validate(
-                    df_scope, secili_santral, s_dt, e_dt,
-                    kayip_mwh=kayip_yaz, possible_power_mwh=e_pos, osos_uretim_mwh=e_osos,
-                    exclude_index=orig_idx,
-                )
-            except Exception:
-                _pre_warns = []
-            ok, msg = update_curtailment_entry(
-                index=orig_idx,
-                santral_adi=secili_santral,
-                start_dt=s_dt,
-                end_dt=e_dt,
-                talimat_turu=e_tur,
-                kayip_mwh=kayip_yaz,
-                kgup_mwh=e_kgup,
-                talimat_mwh=e_tal,
-                possible_power_mwh=e_pos,
-                osos_uretim_mwh=e_osos,
-                aciklama=e_acik,
-                duzenleyen_kullanici=current_user or "Saha Operatörü",
+            _pre_errs, _pre_warns = _validate_guncelleme(
+                df_scope, secili_santral, s_dt, e_dt,
+                kayip_yaz, e_pos, e_osos, orig_idx,
             )
-            if ok:
-                _form_temizle(orig_idx)
-                st.session_state[_OK_FLAG] = msg
+            if _pre_errs:
+                for _ge in _pre_errs:
+                    st.error(f"❌ {str(_ge)}")
                 st.session_state[_WARN_FLAG] = [str(w) for w in (_pre_warns or [])]
-                st.rerun()
+                st.error("⛔ Kayıt güncellenmedi: yukarıdaki doğrulama hatalarını düzeltin.")
             else:
-                st.error(f"❌ {msg}")
+                st.session_state.pop(_WARN_FLAG, None)
+                ok, msg = update_curtailment_entry(
+                    index=orig_idx,
+                    santral_adi=secili_santral,
+                    start_dt=s_dt,
+                    end_dt=e_dt,
+                    talimat_turu=e_tur,
+                    kayip_mwh=kayip_yaz,
+                    kgup_mwh=e_kgup,
+                    talimat_mwh=e_tal,
+                    possible_power_mwh=e_pos,
+                    osos_uretim_mwh=e_osos,
+                    aciklama=e_acik,
+                    duzenleyen_kullanici=current_user or "Saha Operatörü",
+                )
+                if ok:
+                    _form_temizle(orig_idx)
+                    st.session_state[_OK_FLAG] = msg
+                    st.session_state[_WARN_FLAG] = [str(w) for w in (_pre_warns or [])]
+                    st.rerun()
+                else:
+                    st.error(f"❌ {msg}")
 
     if use_expander:
         with st.expander("✏️ Mevcut Talimat Kaydını Düzenle", expanded=False):

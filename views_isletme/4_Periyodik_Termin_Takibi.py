@@ -9,6 +9,23 @@ from theme import inject_corporate_css, render_section_header, render_metric_car
 from audit_logger import log_activity
 from navigation.sidebar import render_page_header_with_plant
 
+
+def _sonraki_termin_no(termin_data) -> int:
+    """Silme sonrası çakışmayı önlemek için mevcut en büyük sayısal ID + 1.
+
+    Kayıt ID biçimi `TRM-YYYY-NNN` olduğundan yalnızca sondaki sayıya bakılır;
+    bozuk ID'ler atlanır. Liste boşsa 1 döner.
+    """
+    en_yuksek = 0
+    for _k in (termin_data or []):
+        try:
+            _v = int(str((_k or {}).get("id", "")).split("-")[-1])
+        except (TypeError, ValueError):
+            continue
+        if _v > en_yuksek:
+            en_yuksek = _v
+    return en_yuksek + 1
+
 def render(*args, **kwargs):
     inject_corporate_css()
     render_page_header_with_plant("Santral Periyodik Kontrol & Yasal Termin Takibi [Demo / Takip Şablonu]", "İSG, Çevre, IT, Yangın, Elektrik periyodik muayene ve yasal yükümlülüklerin liste takibi (Örnek Şablon Takvimi; otomatik e-posta bu ekranda g\u00f6nderilmez)", "⏱️")
@@ -192,7 +209,7 @@ def render(*args, **kwargs):
             if not new_t_title or not new_t_title.strip():
                 st.error("Lütfen Periyodik Kontrol / Yükümlülük Adı alanını doldurunuz.")
             else:
-                new_tid = f"TRM-2026-{len(termin_data) + 1:03d}"
+                new_tid = f"TRM-2026-{_sonraki_termin_no(termin_data):03d}"
                 saved_doc = ""
                 if new_t_doc is not None:
                     try:

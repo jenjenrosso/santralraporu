@@ -13,6 +13,7 @@ Bu servis:
 import os
 import json
 import logging
+import zlib
 from typing import Dict, Any, List, Tuple
 import pandas as pd
 import numpy as np
@@ -23,6 +24,15 @@ from config.plant_registry import list_plants
 from utils.config_manager import config
 
 logger = logging.getLogger(__name__)
+
+# P0-9: Süreçler arası deterministik karma. Built-in hash() PYTHONHASHSEED'e
+# göre oturumdan oturuma değişir; zlib.crc32 her zaman aynı sonucu verir.
+DEMO_KAYNAK_ETIKETI = "Sentetik İklim Profili (Demo — Gerçek ERA5 Değil)"
+
+
+def _crc32(metin: str) -> int:
+    """Deterministik karma (built-in hash() yerine kullanılır)."""
+    return zlib.crc32(str(metin).encode("utf-8"))
 
 GEOJSON_FILE = "turkey_provinces.geojson"
 PARQUET_FILE = "era5_turkey_wind_solar_anomalies.parquet"
@@ -202,22 +212,22 @@ def _generate_realistic_era5_anomalies() -> pd.DataFrame:
                     base_profile = eylul_anomalies[il] * 0.7
                     seasonal_w = np.sin((m - 3) * np.pi / 6) * 2.5
                     yr_offset_w = (yr - 2025) * 1.2
-                    noise_w = (hash(f"w_{yr}_{m}_{il}") % 21 - 10) * 0.25
+                    noise_w = (_crc32(f"w_{yr}_{m}_{il}") % 21 - 10) * 0.25
                     w_anom = round(base_profile + seasonal_w + yr_offset_w + noise_w, 2)
 
                 monthly_accum_wind[il].append(w_anom)
-                base_w = round(5.2 + (hash(il) % 25) * 0.08, 2)
+                base_w = round(5.2 + (_crc32(il) % 25) * 0.08, 2)
                 act_w = round(base_w * (1.0 + w_anom / 100.0), 2)
 
                 # 2. Güneş Işınımı (GHI / SSRD) Sapması (%)
                 # Yaz aylarında yüksek, kış aylarında düşük ışınım; bulutluluk ters korelasyonu
-                base_solar_kwh = gunes_bolgesel_base.get(il, 4.4 + (hash(il) % 15) * 0.08)
+                base_solar_kwh = gunes_bolgesel_base.get(il, 4.4 + (_crc32(il) % 15) * 0.08)
                 month_solar_curve = 1.0 + np.sin((m - 3.5) * np.pi / 6) * 0.45  # Yazın %45 daha yüksek baz
                 clim_base_solar = round(base_solar_kwh * month_solar_curve, 2)
 
                 # İklimsel Güneş Sapması (%): Rüzgarlı ve cepheli havalarda bulutluluk arttığından hafif ters korelasyon
-                solar_noise = (hash(f"sol_{yr}_{m}_{il}") % 19 - 9) * 0.35
-                s_anom = round(-0.35 * w_anom + (hash(f"s_base_{il}") % 11 - 5) * 0.4 + solar_noise, 2)
+                solar_noise = (_crc32(f"sol_{yr}_{m}_{il}") % 19 - 9) * 0.35
+                s_anom = round(-0.35 * w_anom + (_crc32(f"s_base_{il}") % 11 - 5) * 0.4 + solar_noise, 2)
                 # 2026 Eylül için Akdeniz/Güneydoğu açık ve güneşli (+3%..+7%), Karadeniz kapalı (-4%..-8%)
                 if yr == 2026 and m == 9:
                     if il in ["Antalya", "Muğla", "Aydın", "Gaziantep", "Şanlıurfa"]:
@@ -243,7 +253,7 @@ def _generate_realistic_era5_anomalies() -> pd.DataFrame:
                     "gunes_isinim_kwh": act_solar,
                     "gunes_baz_kwh": clim_base_solar,
                     "gunes_sapma_yuzde": s_anom,
-                    "kaynak": "ECMWF ERA5 (Copernicus CDS)"
+                    "kaynak": DEMO_KAYNAK_ETIKETI
                 })
 
         # YTD Kümülatif Kayıtları
@@ -253,7 +263,7 @@ def _generate_realistic_era5_anomalies() -> pd.DataFrame:
             w_anom_ytd = ytd_anomalies[il] if yr == 2026 else round(float(np.mean(monthly_accum_wind[il])), 2)
             s_anom_ytd = round(float(np.mean(monthly_accum_solar[il])), 2)
 
-            base_w = round(5.0 + (hash(il) % 25) * 0.08, 2)
+            base_w = round(5.0 + (_crc32(il) % 25) * 0.08, 2)
             act_w = round(base_w * (1.0 + w_anom_ytd / 100.0), 2)
 
             base_s = round(float(np.mean([gunes_bolgesel_base.get(il, 4.5) * (1.0 + np.sin((i - 3.5) * np.pi / 6) * 0.45) for i in range(1, max_m + 1)])), 2)
@@ -272,7 +282,7 @@ def _generate_realistic_era5_anomalies() -> pd.DataFrame:
                 "gunes_isinim_kwh": act_s,
                 "gunes_baz_kwh": base_s,
                 "gunes_sapma_yuzde": s_anom_ytd,
-                "kaynak": "ECMWF ERA5 (Copernicus CDS)"
+                "kaynak": DEMO_KAYNAK_ETIKETI
             })
 
     df = pd.DataFrame(rows)

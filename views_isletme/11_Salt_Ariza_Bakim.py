@@ -8,8 +8,11 @@ yapılır ve bu tabloya otomatik senkronize edilir.
 from __future__ import annotations
 
 import datetime
+import logging
 import pandas as pd
 import streamlit as st
+
+_logger = logging.getLogger(__name__)
 
 from repositories.substation_outage_repo import (
     PLANNED_TYPES,
@@ -31,6 +34,25 @@ def _format_duration(hours: float) -> str:
     if d > 0:
         return f"{d}g {h:02d}:{m:02d}"
     return f"{h:02d}:{m:02d} sa"
+
+
+def _guvenli_yetki_cercevesi():
+    """Şalt sayfası yetki çerçevesini döndürür: (hepsini_gorebilir, df_filtre, ipa).
+
+    Yetki servisi yüklenemezse fail-closed yedekler döndürür (P0-3):
+    kimse her şeyi göremez, satır filtresi boş çerçeve verir, tekil yetki
+    her zaman False döner. Mevcut kayıtlı kullanıcılar etkilenmez.
+    """
+    try:
+        from utils.role_manager import (
+            filter_df_by_authorized_plants as _fdf,
+            has_all_plants_access as _haa,
+            is_plant_authorized as _ipa,
+        )
+        return bool(_haa()), _fdf, _ipa, None
+    except Exception as exc:
+        _logger.error("Yetki servisi yüklenemedi, fail-closed moda geçildi: %s", exc)
+        return False, lambda df, col: df.iloc[0:0], lambda _p: False, str(exc)
 
 
 def _render_substation_alerts() -> None:
@@ -115,8 +137,10 @@ def _render_substation_alerts() -> None:
                                 dismissed_by=_user,
                                 reason="Şalt kesintisi değil (İşletme)",
                             )
-                        except Exception:
-                            pass
+                        except Exception as _exc_dis:
+                            _logger.error("Şalt uyarısı kapatılamadı (%s): %s", _akey, _exc_dis)
+                            st.error(f"❌ Uyarı kapatılamadı: {_exc_dis}")
+                            st.rerun()
                         st.session_state.pop("sub_alert_prefill", None)
                         st.rerun()
                 if st.session_state.get("sub_alert_prefill") == _akey:
@@ -199,8 +223,10 @@ def _render_substation_alerts() -> None:
                     if st.button("↩️ Geri Al", key=f"sub_alert_undo_{_kk2}"):
                         try:
                             restore_dismissed_substation_alert(_dk)
-                        except Exception:
-                            pass
+                        except Exception as _exc_rst:
+                            _logger.error("Şalt uyarısı geri alınamadı (%s): %s", _dk, _exc_rst)
+                            st.error(f"❌ Geri alma başarısız: {_exc_rst}")
+                            st.rerun()
                         st.rerun()
 
 
@@ -230,17 +256,9 @@ def render() -> None:
         unsafe_allow_html=True,
     )
 
-    try:
-        from utils.role_manager import (
-            filter_df_by_authorized_plants as _s_fdf,
-            has_all_plants_access as _s_haa,
-            is_plant_authorized as _s_ipa,
-        )
-        _sub_can_see_all = bool(_s_haa())
-    except Exception:
-        _sub_can_see_all = True
-        _s_fdf = lambda df, col: df
-        _s_ipa = lambda _p: True
+    _sub_can_see_all, _s_fdf, _s_ipa, _yetki_hatasi = _guvenli_yetki_cercevesi()
+    if _yetki_hatasi:
+        st.warning("⚠️ Yetki servisine ulaşılamadı; güvenlik için salt-okunur kısıtlı mod açıldı.")
 
     df_raw = _s_fdf(list_substation_outages(plant_id=None), "plant_id")
     now_dt = datetime.datetime.now()

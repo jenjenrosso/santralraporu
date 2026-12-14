@@ -479,12 +479,19 @@ def analyze_dga(
         if val is None or val == "":
             missing_gases.append(k)
             clean_gases[k] = 0.0
-        else:
-            try:
-                clean_gases[k] = float(val)
-            except (ValueError, TypeError):
-                missing_gases.append(k)
-                clean_gases[k] = 0.0
+            continue
+        try:
+            fval = float(val)
+        except (ValueError, TypeError):
+            missing_gases.append(k)
+            clean_gases[k] = 0.0
+            continue
+        # P0-5: NaN ölçülmemiş sayılır (sessiz 0.0 gömülmez; kayıp izi korunur).
+        if isinstance(fval, float) and math.isnan(fval):
+            missing_gases.append(k)
+            clean_gases[k] = 0.0
+            continue
+        clean_gases[k] = fval
 
     # 2. TDCG (Yanıcı Gazlar Toplamı)
     tdcg = sum(clean_gases.get(k, 0.0) for k in COMBUSTIBLE_GASES)

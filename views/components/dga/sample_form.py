@@ -147,6 +147,8 @@ def render_sample_form(
             "tan_delta_90c": tan_delta_90c,
             "furan_2fal_ppb": furan_2fal_ppb,
             "dl_policy": "zero",
+            # P0-5: form gönderimi açık kullanıcı onayıdır → doğrulanmış sayılır.
+            "verified": True,
         }
 
         # Taslağı temizle veya güncelle

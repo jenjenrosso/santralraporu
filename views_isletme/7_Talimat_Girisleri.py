@@ -23,6 +23,7 @@ from utils.role_manager import has_all_plants_access
 from theme import inject_corporate_css, render_page_header, render_section_header, render_metric_card
 from services.curtailment_service import load_reconciled_curtailment_dataframe, add_curtailment_entry, delete_curtailment_entry, duplicate_curtailment_entry, calculate_curtailment_loss_exact, _norm_talimat_turu, VALID_TALIMAT_TURLERI
 from services.curtailment_major_reconciler import preview_single_interval_major_overlap
+from utils.role_manager import filter_authorized_plants, is_plant_authorized
 from views_isletme.components.talimat_edit_panel import render_talimat_edit_panel
 
 logger = logging.getLogger(__name__)
@@ -98,9 +99,17 @@ with h_right:
         </div>
         """, unsafe_allow_html=True)
     else:
+        # P0-6: Teknisyen olmayanlar için bile seçim kutusu yetkiye göre
+        # filtrelenir; yetkisiz santral seçilemez ve düzenlenemez.
+        _yetkili_santraller = filter_authorized_plants(SANTRAL_LISTESI, user_role, user_plant_raw)
+        if not _yetkili_santraller:
+            st.warning("⛔ Bu kullanıcı için yetkili santral bulunamadı. Talimat girişi yapılamaz; yöneticinizle görüşün.")
+            st.stop()
         cur_sel = st.session_state.get("_val_santral", "Saros")
-        def_s_idx = SANTRAL_LISTESI.index(cur_sel) if cur_sel in SANTRAL_LISTESI else 0
-        secili_santral = st.selectbox("🏭 İşlem Yapılacak Santral", SANTRAL_LISTESI, index=def_s_idx, key="adm_santral_picker")
+        if cur_sel not in _yetkili_santraller:
+            cur_sel = _yetkili_santraller[0]
+        def_s_idx = _yetkili_santraller.index(cur_sel)
+        secili_santral = st.selectbox("🏭 İşlem Yapılacak Santral", _yetkili_santraller, index=def_s_idx, key="adm_santral_picker")
         st.session_state["_val_santral"] = secili_santral
 
 st.markdown(
@@ -714,7 +723,9 @@ elif _active_talimat_tab == _talimat_tab_labels[1]:
             with c_pan_dup:
                 with st.expander(f"📋 {secili_santral} İçin Seçili Talimatı Sonraki Saate Kopyala (+1 Saat)"):
                     secim_ops = []
-                    for i, r in df_table.head(30).iterrows():
+                    # P0-12: sabit ilk-30 dilimi kaldırıldı; aktif filtredeki TÜM kayıtlar
+                    # (df_table zaten en-yeni-üstte sıralı) seçilebilir.
+                    for i, r in df_table.iterrows():
                         secim_ops.append((int(r["_Orig_Index"]), f"{r['Tarih']} {r['Başlangıç Saati']}-{r['Bitiş Saati']} | {r['Talimat Tipi']} | Kayıp: {r['SAATLİK KAYIP']}"))
 
                     if secim_ops:
@@ -737,8 +748,15 @@ elif _active_talimat_tab == _talimat_tab_labels[1]:
             with c_pan_del:
                 with st.expander("🗑️ Hatalı Kaydı Sil"):
                     if not df_scope.empty:
+                        # P0-12: sabit son-20 dilimi kaldırıldı; filtredeki TÜM kayıtlar
+                        # en-yeni-üstte sıralı şekilde seçilebilir.
+                        _silme_df = (
+                            df_scope.sort_values(by="start_dt", ascending=False)
+                            if "start_dt" in df_scope.columns
+                            else df_scope
+                        )
                         silme_ops = []
-                        for idx_orig in df_scope.index[-20:]:
+                        for idx_orig in _silme_df.index:
                             r_sil_candidate = df_scope.loc[idx_orig]
                             silme_ops.append((int(idx_orig), f"No: {idx_orig} | {r_sil_candidate['start_dt']:%d.%m %H:%M} | {r_sil_candidate['talimat_turu']}"))
 

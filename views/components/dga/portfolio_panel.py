@@ -70,7 +70,8 @@ def render_portfolio_panel():
         sample_subset = main_samples if not main_samples.empty else tr_samples
         latest_sample = sample_subset.sort_values(by="sample_date", ascending=False).iloc[0]
 
-        # Analiz motorunu çalıştır
+        # Analiz motorunu çalıştır (P0-5: NaN motorca eksik sayılır;
+        # grafik/JSON dışı akış ham değeri korur)
         g_dict = {
             "H2": float(latest_sample.get("h2", 0.0)),
             "CH4": float(latest_sample.get("ch4", 0.0)),

@@ -15,6 +15,7 @@ import streamlit as st
 
 from theme import render_section_header
 from utils.action_tracker import create_action
+from services.fault.notification import is_action_open as _is_action_open
 from views.components.action_kpi_summary import render_action_kpi_and_charts
 from views.components.action_detail_panel import render_selected_action_card_and_panel
 
@@ -192,7 +193,8 @@ def render_action_tracking_tab(
     if filter_company != "Tümü":
         filtered_actions = [a for a in filtered_actions if a.get('target_company') == filter_company]
     if filter_status == "Tüm Aktifler (Açık)":
-        filtered_actions = [a for a in filtered_actions if "Çözüldü" not in a.get("status", "") and "Kapatıldı" not in a.get("status", "")]
+        # P0-7: kapalı kontrolü merkezi yardımcıda (detay paneliyle birebir aynı).
+        filtered_actions = [a for a in filtered_actions if _is_action_open(a.get("status", ""))]
     elif filter_status != "Tüm Kayıtlar (Kapalılar Dahil)":
         filtered_actions = [a for a in filtered_actions if a.get('status') == filter_status]
     if search_query:

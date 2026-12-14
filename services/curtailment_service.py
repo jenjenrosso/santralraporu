@@ -658,7 +658,8 @@ def audit_curtailment_dataframe(df):
         )
         for _i in _np.flatnonzero(_m3):
             _push(_i, "possible_osos_tutarsizligi",
-                  f"Possible Power {poss[_i]:.1f} MW < OSOS {osos[_i]:.1f} MWh x 0.98")
+                  f"Possible Power {poss[_i]:.1f} MW < OSOS {osos[_i]:.1f} MWh "
+                  f"(kural: OSOS x 0.80 ve fark >= 2.0 MWh, veya kayıplı satırda OSOS x 0.95)")
         return pd.DataFrame(recs, columns=cols)
     except Exception as exc:
         logger.debug("Talimat denetimi atlandı: %s", exc)

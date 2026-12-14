@@ -26,18 +26,51 @@ from config.data_paths import (
 from infrastructure.cache import safe_cache_data
 from loaders.metadata_loader import load_turbine_metadata
 
-ACTIVE_PLANTS: List[str] = [
-    "1 - Balabanli WPP",
-    "2 - Bandirma WPP",
-    "3 - Fuat WPP",
-    "4 - Harmanlik WPP",
-    "5 - Kartaldagi WPP",
-    "6 - Kiyikoy WPP",
-    "7 - Koru WPP",
-    "8 - Mut WPP",
-    "9 - Saros WPP",
-    "10 - Pelit WPP",
-]
+def _borusan_uyumlu_aktif_santraller() -> List[str]:
+    """Sağlık raporu kapsama listesi — BORUSAN_PLANTS ile uyumlu tutulur.
+
+    EPİAŞ'taki Kıyıköy iki parçası ("... (Kirklareli)" / "... (Tekirdag)")
+    aynı klasöre ("6 - Kiyikoy WPP") yazıldığı için parantezli anahtarlar
+    klasör adına indirgenir ve tekrarlar atılır. Yedigöl/Aksu HES dahil
+    tüm BORUSAN_PLANTS kayıtları raporda görünür (P0-10).
+    """
+    try:
+        from services.epias_service import BORUSAN_PLANTS as _EP_PLANTS
+        _sirali: List[str] = []
+        _gorulen = set()
+        for _p in _EP_PLANTS:
+            _k = str((_p or {}).get("plant_key", "")).strip()
+            if not _k:
+                continue
+            _klasor = _k.split("(")[0].strip()
+            if _klasor and _klasor not in _gorulen:
+                _gorulen.add(_klasor)
+                _sirali.append(_klasor)
+        if _sirali:
+            def _sira(a: str):
+                import re as _re
+                _m = _re.match(r"^\s*(\d+)\s*-\s*", a)
+                return (0, int(_m.group(1)), a) if _m else (1, 0, a)
+            return sorted(_sirali, key=_sira)
+    except Exception:
+        pass
+    return [
+        "1 - Balabanli WPP",
+        "2 - Bandirma WPP",
+        "3 - Fuat WPP",
+        "4 - Harmanlik WPP",
+        "5 - Kartaldagi WPP",
+        "6 - Kiyikoy WPP",
+        "7 - Koru WPP",
+        "8 - Mut WPP",
+        "9 - Saros WPP",
+        "10 - Pelit WPP",
+        "Yedigol HPP",
+        "Aksu HPP",
+    ]
+
+
+ACTIVE_PLANTS: List[str] = _borusan_uyumlu_aktif_santraller()
 
 
 def _istanbul_today() -> datetime.date:

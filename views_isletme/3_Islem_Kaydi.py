@@ -27,6 +27,23 @@ from utils.role_manager import has_all_plants_access
 
 logger = logging.getLogger(__name__)
 
+
+def _sonraki_islem_no(op_data) -> int:
+    """Silme sonrası çakışmayı önlemek için mevcut en büyük sayısal ID + 1.
+
+    Kayıt ID biçimi `ISL-YYYY-NNN` olduğundan yalnızca sondaki sayıya bakılır;
+    bozuk ID'ler atlanır. Liste boşsa 1 döner.
+    """
+    en_yuksek = 0
+    for _k in (op_data or []):
+        try:
+            _v = int(str((_k or {}).get("id", "")).split("-")[-1])
+        except (TypeError, ValueError):
+            continue
+        if _v > en_yuksek:
+            en_yuksek = _v
+    return en_yuksek + 1
+
 DEFAULT_SYSTEM_CHOICES: List[str] = [
     "Termal Kamera Sistemi",
     "SCADA & Haberleşme Sistemi",
@@ -380,7 +397,7 @@ def render(*args, **kwargs) -> None:
                             st.error("Manuel Kayıp MWh geçerli bir sayı olmalıdır.")
                             return
 
-                    new_op_id = f"ISL-{datetime.date.today().year}-{len(op_data) + 1:03d}"
+                    new_op_id = f"ISL-{datetime.date.today().year}-{_sonraki_islem_no(op_data):03d}"
                     saved_op_doc = ""
                     if new_op_doc is not None:
                         try:
