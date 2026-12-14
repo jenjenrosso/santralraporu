@@ -35,7 +35,7 @@ def render():
     from theme import inject_corporate_css as _icc_dash
     _icc_dash()
     st.markdown("""<style>
-    div[data-testid="stMainBlockContainer"] { padding-top: 1.2rem !important; }
+    div[data-testid="stMainBlockContainer"] { padding-top: 0.75rem !important; }
     div[data-testid="stVerticalBlock"] { gap: 0.5rem !important; }
     </style>""", unsafe_allow_html=True)
     render_page_header_with_plant("Türbin Performansı (Aylık)",

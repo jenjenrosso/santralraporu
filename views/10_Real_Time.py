@@ -28,7 +28,7 @@ if 'df_scada' in st.session_state or 'df_event' in st.session_state:
 
 st.markdown("""
 <style>
-    div[data-testid="stMainBlockContainer"] { padding-top: 1.2rem !important; }
+    div[data-testid="stMainBlockContainer"] { padding-top: 0.75rem !important; }
     div[data-testid="stVerticalBlock"] { gap: 0.6rem !important; }
     .rt-container { display: flex; flex-direction: column; gap: 15px; }
     .rt-plant-card {

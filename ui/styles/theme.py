@@ -38,8 +38,65 @@ def get_logo_base64() -> str | None:
     return None
 
 
+_GLOBAL_SPACING_CSS = """
+div[data-testid="stMainBlockContainer"] { padding-top: 0.75rem !important; padding-bottom: 1rem !important; }
+header[data-testid="stHeader"] { height: 2.25rem !important; min-height: 2.25rem !important; }
+section[data-testid="stSidebar"] div[data-testid="stSidebarHeader"] { height: 1.5rem !important; min-height: 1.5rem !important; padding-top: 0.25rem !important; padding-bottom: 0 !important; }
+section[data-testid="stSidebar"] div[data-testid="stSidebarUserContent"] { padding-top: 0.35rem !important; }
+div[data-testid="stPlotlyChart"] { background: transparent !important; }
+div[data-testid="stDataFrame"] { border-radius: 12px; overflow: hidden;
+    box-shadow: 0 2px 10px rgba(15,45,89,0.12); }
+.page-header-container { margin-bottom: 6px !important; padding-bottom: 8px !important; }
+.page-header-container img { height: 44px !important; }
+div[data-testid="stMetric"], div[data-testid="stMetricLabel"] { background: transparent !important; }
+/* Hayalet 16px dikey bosluk birakan bos Streamlit element kaplarini gizle */
+div[data-testid="stElementContainer"]:has(> div[data-testid="stMarkdown"] > div[data-testid="stMarkdownContainer"] > style:only-child),
+div[data-testid="stElementContainer"]:has(> div[data-testid="stHtml"] > style:only-child),
+div[data-testid="stElementContainer"]:has(iframe[height="0"]) {
+    display: none !important;
+    margin: 0 !important;
+    padding: 0 !important;
+    height: 0 !important;
+}
+"""
+
+_NORMAL_BG_CSS = """
+div[data-testid="stAppViewContainer"] {
+    background-image: linear-gradient(180deg, #dce7f3 0%, #e4edf5 30%, #f2eee4 60%, #f7ecdc 85%, #f8e6cf 100%) !important;
+}
+header[data-testid="stHeader"] {
+    background: transparent !important;
+}
+"""
+
+_NIGHT_BG_CSS = """
+div[data-testid="stAppViewContainer"] {
+    background-image: linear-gradient(180deg, #07111e 0%, #0b1526 40%, #0f1e36 80%, #13233d 100%) !important;
+}
+header[data-testid="stHeader"] {
+    background: transparent !important;
+}
+"""
+
+_PTF_BADGE_CSS = """
+.metric-card { position: relative !important; overflow: visible !important; }
+.ptf-badge { position: absolute; top: 8px; right: 10px; z-index: 5; }
+.ptf-badge[open] { z-index: 60; }
+.ptf-badge-btn { list-style: none; cursor: pointer; width: 22px; height: 22px; border-radius: 50%; display: inline-flex; align-items: center; justify-content: center; font-size: 12px; font-weight: 800; color: #0f766e; background: rgba(15, 118, 110, 0.10); border: 1px solid rgba(15, 118, 110, 0.30); user-select: none; transition: all 0.15s ease; }
+.ptf-badge-btn::-webkit-details-marker { display: none; }
+.ptf-badge-btn:hover, .ptf-badge[open] > .ptf-badge-btn { background: #0f766e; color: #ffffff; }
+.ptf-badge-pop { position: absolute; top: 28px; right: 0; min-width: 215px; background: #0f172a; color: #f8fafc; border: 1px solid #334155; border-radius: 10px; padding: 10px 12px; box-shadow: 0 10px 26px rgba(15, 23, 42, 0.28); font-size: 11.5px; line-height: 1.45; text-align: left; }
+"""
+
+
 def inject_corporate_css():
-    """Kurumsal CSS stil dosyasını Streamlit sayfasına enjekte eder."""
+    """Kurumsal CSS stil dosyasını Streamlit sayfasına enjekte eder.
+
+    Tum katmanlar (corporate.css + global daraltma + tema + zemin gradyani +
+    ptf-badge) tek bir birlesik `<style>` blogunda basilir; aksi halde her
+    ayri `st.markdown("<style>...")` cagrisi duzende 1rem (~16px) hayalet
+    dikey bosluk birakir.
+    """
     css_content = ""
     if os.path.exists(CSS_PATH):
         try:
@@ -63,59 +120,32 @@ def inject_corporate_css():
         .metric-label { font-size: 12px; color: #6b7280; text-transform: uppercase; letter-spacing: 1px; }
         """
 
-    st.markdown(f"<style>\n{css_content}\n</style>", unsafe_allow_html=True)
-
-    # Global ust-bosluk daraltmasi (tum sayfalar; Streamlit varsayilani ~6rem).
-    st.markdown("""<style>
-    div[data-testid="stMainBlockContainer"] { padding-top: 1.2rem !important; padding-bottom: 1rem !important; }
-    div[data-testid="stPlotlyChart"] { background: transparent !important; }
-    div[data-testid="stDataFrame"] { border-radius: 12px; overflow: hidden;
-        box-shadow: 0 2px 10px rgba(15,45,89,0.12); }
-    .page-header-container { margin-bottom: 6px !important; padding-bottom: 8px !important; }
-    .page-header-container img { height: 44px !important; }
-    div[data-testid="stMetric"], div[data-testid="stMetricLabel"] { background: transparent !important; }
-    div[data-testid="stElementContainer"]:has(iframe[height="0"]) { display: none !important; margin: 0 !important; padding: 0 !important; }
-    </style>""", unsafe_allow_html=True)
-
     # Tema katmani (palet degiskenleri; varsayilan = mevcut gorunum, degisiklik yok).
+    tema_css_txt = ""
+    is_authenticated = bool(st.session_state.get("user") or st.session_state.get("logged_in") or st.session_state.get("username"))
+    tema_anahtari = ""
     try:
         from ui.styles.themes import tema_css, aktif_tema_anahtari, apply_plotly_defaults
-        st.markdown(f"<style>\n{tema_css()}\n</style>", unsafe_allow_html=True)
+        tema_css_txt = tema_css() or ""
         apply_plotly_defaults()
-        # Portal zemin gradyani: yalnizca giris yapilmisken (giris fotografi ezilmez)
-        # ve yalnizca Normal temada (acik zeminli: ustte celik mavisi, altta soft turuncu).
-        is_authenticated = bool(st.session_state.get("user") or st.session_state.get("logged_in") or st.session_state.get("username"))
-        if is_authenticated and aktif_tema_anahtari() == "normal":
-            st.markdown("""<style>
-            div[data-testid="stAppViewContainer"] {
-                background-image: linear-gradient(180deg, #dce7f3 0%, #e4edf5 30%, #f2eee4 60%, #f7ecdc 85%, #f8e6cf 100%) !important;
-            }
-            header[data-testid="stHeader"] {
-                background: transparent !important;
-            }
-            </style>""", unsafe_allow_html=True)
-        elif is_authenticated and aktif_tema_anahtari() == "gece_operasyon":
-            st.markdown("""<style>
-            div[data-testid="stAppViewContainer"] {
-                background-image: linear-gradient(180deg, #07111e 0%, #0b1526 40%, #0f1e36 80%, #13233d 100%) !important;
-            }
-            header[data-testid="stHeader"] {
-                background: transparent !important;
-            }
-            </style>""", unsafe_allow_html=True)
+        tema_anahtari = aktif_tema_anahtari()
     except Exception as ex:
         logger.debug(f"Tema CSS atlandi: {ex}")
 
+    # Portal zemin gradyani: yalnizca giris yapilmisken (giris fotografi ezilmez).
+    zemin_css = ""
+    if is_authenticated and tema_anahtari == "normal":
+        # Acik zeminli: ustte celik mavisi, altta soft turuncu.
+        zemin_css = _NORMAL_BG_CSS
+    elif is_authenticated and tema_anahtari == "gece_operasyon":
+        zemin_css = _NIGHT_BG_CSS
+
+    merged_css = "\n".join(
+        _p for _p in (css_content, _GLOBAL_SPACING_CSS, tema_css_txt, zemin_css, _PTF_BADGE_CSS) if _p
+    )
+    st.markdown(f"<style>\n{merged_css}\n</style>", unsafe_allow_html=True)
+
     inject_turkish_calendar_locale()
-    st.markdown("""<style>
-    .metric-card { position: relative !important; overflow: visible !important; }
-    .ptf-badge { position: absolute; top: 8px; right: 10px; z-index: 5; }
-    .ptf-badge[open] { z-index: 60; }
-    .ptf-badge-btn { list-style: none; cursor: pointer; width: 22px; height: 22px; border-radius: 50%; display: inline-flex; align-items: center; justify-content: center; font-size: 12px; font-weight: 800; color: #0f766e; background: rgba(15, 118, 110, 0.10); border: 1px solid rgba(15, 118, 110, 0.30); user-select: none; transition: all 0.15s ease; }
-    .ptf-badge-btn::-webkit-details-marker { display: none; }
-    .ptf-badge-btn:hover, .ptf-badge[open] > .ptf-badge-btn { background: #0f766e; color: #ffffff; }
-    .ptf-badge-pop { position: absolute; top: 28px; right: 0; min-width: 215px; background: #0f172a; color: #f8fafc; border: 1px solid #334155; border-radius: 10px; padding: 10px 12px; box-shadow: 0 10px 26px rgba(15, 23, 42, 0.28); font-size: 11.5px; line-height: 1.45; text-align: left; }
-    </style>""", unsafe_allow_html=True)
 
 
 def inject_turkish_calendar_locale():
