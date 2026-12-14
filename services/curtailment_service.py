@@ -25,7 +25,6 @@ from utils.time_helpers import istanbul_now as _istanbul_now
 
 
 PARQUET_FILE = "curtailment_intervals.parquet"
-EXCEL_FILE = "Talimat Kaynaklı Üretim Kayıpları (2).xlsx"
 
 VALID_TALIMAT_TURLERI = [
     "YAT TALİMATI",
@@ -541,8 +540,7 @@ def update_curtailment_entry(
     """Mevcut bir kısıntı/derate kaydını yerinde günceller (satır sayısı değişmez).
 
     Doğrulamalar `add_curtailment_entry` ile birebir aynıdır; satır aynı kanonik
-    sütun şemasıyla yazılır, `kaynak` alanı `web_form_edit (...)` damgalanır
-    (Excel yenilemesinde `web_form*` koruma kalkanı korur).
+    sütun şemasıyla yazılır ve `kaynak` alanı `web_form_edit (...)` damgalanır.
     """
     p_path = get_parquet_path()
     df = load_curtailment_dataframe()

@@ -280,18 +280,18 @@ def load_curtailment_intervals(plant_name=None):
         parquet_path = str(_dp_ortak4("curtailment_intervals.parquet"))
     except Exception:
         parquet_path = os.path.join("data", "curtailment_intervals.parquet")
-    try:
-        from config.data_paths import oku_ortak as _dp_ortak5
-        excel_path = str(_dp_ortak5("Talimat Kaynaklı Üretim Kayıpları (2).xlsx"))
-    except Exception:
-        excel_path = os.path.join("data", "Talimat Kaynaklı Üretim Kayıpları (2).xlsx")
+
+    # TEK KAYNAK: yalnızca `curtailment_intervals.parquet` okunur.
+    # Parquet yoksa veya okunamazsa Excel'e düşülmez; temizce [] dönülür.
+    if not os.path.exists(parquet_path):
+        return []
     
     # 1. ÖNCELİK: ULTRA HIZLI VE DÜŞÜK RAM TÜKETİMLİ PARQUET OKUMASI (< 5ms)
     if os.path.exists(parquet_path):
         try:
             df_p = pd.read_parquet(parquet_path)
             p_clean = plant_name.lower().replace('ı', 'i').replace('ğ', 'g').replace('ü', 'u').replace('ş', 's').replace('ö', 'o').replace('ç', 'c')
-            
+
             target_sheet = None
             all_sheets = df_p['sheet_name'].unique()
             for s in all_sheets:
@@ -301,58 +301,15 @@ def load_curtailment_intervals(plant_name=None):
                     break
             if not target_sheet:
                 return []
-                
+
             sub_df = df_p[df_p['sheet_name'] == target_sheet]
             if 'talimat_turu' in sub_df.columns:
                 sub_df = sub_df[is_active_curtailment_row_mask(sub_df).values]
             return list(zip(pd.to_datetime(sub_df['start_dt']), pd.to_datetime(sub_df['end_dt'])))
         except Exception as e:
-            print(f"Parquet curtailment read error, fallback to excel: {e}")
-
-    # 2. YEDEK: PARQUET YOKSA EXCEL'DEN OKUMA
-    if not os.path.exists(excel_path):
-        return []
-    try:
-        xl = pd.ExcelFile(excel_path)
-        sheet_target = None
-        p_clean = plant_name.lower()
-        for s in xl.sheet_names:
-            s_low = s.lower().replace('ı', 'i').replace('ğ', 'g').replace('ü', 'u').replace('ş', 's').replace('ö', 'o').replace('ç', 'c')
-            p_check = p_clean.replace('ı', 'i').replace('ğ', 'g').replace('ü', 'u').replace('ş', 's').replace('ö', 'o').replace('ç', 'c')
-            if p_check and (s_low in p_check or p_check in s_low):
-                sheet_target = s
-                break
-        if not sheet_target:
+            logger.warning("Parquet curtailment okunamadı, boş dönülüyor: %s", e)
             return []
-            
-        df = pd.read_excel(excel_path, sheet_name=sheet_target)
-        intervals = []
-        for idx, row in df.iterrows():
-            if pd.isna(row.get('Tarih')) or pd.isna(row.get('Başlangıç Saati')) or pd.isna(row.get('Bitiş Saati')):
-                continue
-            try:
-                date_val = pd.to_datetime(row['Tarih']).date()
-                start_str = str(row['Başlangıç Saati']).strip()
-                if len(start_str) >= 8: start_str = start_str[-8:]
-                start_time = pd.to_timedelta(start_str)
-                
-                end_str = str(row['Bitiş Saati']).strip()
-                if '1900' in end_str or '00:00:00' == end_str[-8:]:
-                    end_time = pd.to_timedelta('24:00:00')
-                else:
-                    if len(end_str) >= 8: end_str = end_str[-8:]
-                    end_time = pd.to_timedelta(end_str)
-                    
-                start_dt = pd.to_datetime(date_val) + start_time
-                end_dt = pd.to_datetime(date_val) + end_time
-                intervals.append((start_dt, end_dt))
-            except Exception as e_curt_row:
-                logger.debug("Kısıntı satırı atlandı: %s", e_curt_row)
-                continue
-        return intervals
-    except Exception as e:
-        print(f"Error loading curtailment: {e}")
-        return []
+    return []
 
 
 def load_bandirma_curtailment_intervals():

@@ -2,30 +2,27 @@
 YAT Talimat Kayıpları — TEİAŞ Yük Atma Talimatı / Enerji Ticareti Kısıntı Takibi
 Borusan EnBW Enerji — Rüzgar Santrali İşletme Platformu
 
-Veri kaynağı: `data/ortak/Talimat Kaynaklı Üretim Kayıpları (2).xlsx`
-Bu Excel, saatlik kısıntı kayıplarını taşır. Uygulama Excel'i doğrudan okumaz;
-`scripts/build_yat_parquet.py` ile zengin bir parquet'a dönüştürülür
-(`data/ortak/curtailment_intervals.parquet`) ve buradan okunur.
+Veri kaynağı (tek kaynak): `data/ortak/curtailment_intervals.parquet`
+Yeni talimat girişleri yalnızca İşletme → Talimat Girişleri ekranından yapılır;
+bu sayfa salt okunur raporlama sunar.
 
 Sayfa gösterdiği içerik:
 1) KPI kartları — toplam talimat kaybı (MWh), talimat süresi (saat), etkilenen santral
 2) Aylık / santral bazlı kayıp grafikleri
 3) Talimat türü dağılımı (YAT / YAL / Enerji Ticareti)
 4) Saatlik kayıp detay tablosu + CSV/Excel dışa aktarım
-5) "Excel'den Parquet'e Yenile" butonu (yeni talimat satırlarını sisteme alır)
 """
 import datetime
 import io
 import logging
 import os
-import sys
 
 import pandas as pd
 import streamlit as st
 
 from theme import inject_corporate_css, render_page_header, render_section_header, render_metric_card
 from config.data_paths import oku_ortak
-from services.curtailment_service import load_reconciled_curtailment_dataframe, clear_curtailment_caches
+from services.curtailment_service import load_reconciled_curtailment_dataframe
 
 from utils.date_filter_store import resolve_global_date_range
 
@@ -40,7 +37,6 @@ render_page_header(
 )
 
 PARQUET_AD = "curtailment_intervals.parquet"
-EXCEL_AD = "Talimat Kaynaklı Üretim Kayıpları (2).xlsx"
 
 # Parquet'te olması beklenen kanonik kolonlar (yeniden üretilmiş zengin sürüm).
 ZENGIN_KOLONLAR = ["saatlik_kayip_mwh", "kgup_mwh", "talimat_turu", "talimat_suresi_saat"]
@@ -68,51 +64,18 @@ def _yat_verisi():
     return df
 
 
-def _excel_parquet_yenile():
-    """Excel'i parquet'e dönüştürür (kullanıcı tetikler)."""
-    kok = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-    script = os.path.join(kok, "scripts", "build_yat_parquet.py")
-    if not os.path.exists(script):
-        return False, f"Dönüştürücü bulunamadı: {script}"
-    if kok not in sys.path:
-        sys.path.insert(0, kok)
-    try:
-        import importlib.util
-        spec = importlib.util.spec_from_file_location("_yat_builder", script)
-        mod = importlib.util.module_from_spec(spec)
-        spec.loader.exec_module(mod)
-        tum, _hedef = mod.excel_parquet_uret(mod.Path(oku_ortak(EXCEL_AD)), dry_run=False)
-        clear_curtailment_caches()
-        return True, f"{len(tum)} satır parquet'a aktarıldı."
-    except Exception as exc:
-        logger.exception("YAT parquet yenileme hatası")
-        return False, f"Hata: {exc}"
-
-
 df = _yat_verisi()
 
 # ---------------------------------------------------------------- kaynak durumu
 if df is None:
     st.error("❌ YAT talimat verisi bulunamadı. `data/ortak/" + PARQUET_AD + "` okunamadı.")
-    st.info("Excel dosyasını parquet'a dönüştürmek için aşağıdaki butonu kullanın veya "
-            "terminalden çalıştırın:\n\n"
-            "```\npython scripts/build_yat_parquet.py\n```")
-    if st.button("🔄 Excel'den Parquet'e Aktar", type="primary", key="btn_yat_ilk"):
-        with st.spinner("Excel okunuyor ve parquet'a yazılıyor..."):
-            basarili, mesaj = _excel_parquet_yenile()
-        if basarili:
-            st.success("✅ " + mesaj)
-            st.cache_data.clear()
-            st.rerun()
-        else:
-            st.error("❌ " + mesaj)
+    st.info("Yeni talimat kayıtları İşletme → Talimat Girişleri ekranından eklenir.")
     st.stop()
 
 zengin = all(k in df.columns for k in ZENGIN_KOLONLAR)
 if not zengin:
     st.warning(
-        "⚠️ Parquet'te kayıp değerleri (SAATLIK KAYIP, KGÜP) bulunmuyor — yalnızca zaman aralıkları var. "
-        "Aşağıdaki butonla Excel'den yeniden üretin.",
+        "⚠️ Parquet'te kayıp değerleri (SAATLIK KAYIP, KGÜP) bulunmuyor — yalnızca zaman aralıkları var.",
         icon="⚠️",
     )
 
@@ -147,25 +110,14 @@ with st.expander("🔎 Filtreler", expanded=True):
             help="Net mod: Aynı saatte aktif majör/normal arıza duruşundaki türbinlerin payını (SCADA → MW Oranı) düşerek mükerrer sayımı önler.",
         )
 
-kaynak_yolu = str(oku_ortak(EXCEL_AD))
 with st.expander("ℹ️ Veri Kaynağı"):
     st.markdown(
-        f"- **Excel:** `{kaynak_yolu}`\n"
         f"- **Parquet:** `{oku_ortak(PARQUET_AD)}` "
         f"({os.path.getsize(str(oku_ortak(PARQUET_AD))) / 1024:.1f} KB)\n"
         f"- **Kapsam:** {df['start_dt'].min():%d.%m.%Y} → {df['start_dt'].max():%d.%m.%Y} | "
         f"{len(df)} saatlik kayıt | {df['sheet_name'].nunique()} santral\n"
-        f"- Yenileme: `python scripts/build_yat_parquet.py` (yedek alır, geriye dönük uyumludur)"
+        f"- Yeni talimat girişleri yalnızca İşletme → Talimat Girişleri ekranından yapılır."
     )
-    if st.button("🔄 Excel'den Parquet'e Yenile", key="btn_yat_yenile"):
-        with st.spinner("Excel okunuyor..."):
-            basarili, mesaj = _excel_parquet_yenile()
-        if basarili:
-            st.success("✅ " + mesaj)
-            st.cache_data.clear()
-            st.rerun()
-        else:
-            st.error("❌ " + mesaj)
 
 # ------------------------------------------------------------------- filtrele
 k = df.copy()
@@ -403,7 +355,6 @@ with c_e2:
         st.caption(f"Excel dışa aktarımı yapılamadı: {exc}")
 
 st.caption(
-    "ℹ️ Kaynak: TEİAŞ YAT / enerji ticareti kısıntı kayıpları Excel'i. "
-    "Parquet yenilemesi yapıldığında `load_curtailment_intervals` hot-path'i de "
-    "aynı dosyadan beslenir (geriye dönük uyumlu)."
+    "ℹ️ Tek kaynak: `data/ortak/curtailment_intervals.parquet` "
+    "(yeni talimatlar İşletme → Talimat Girişleri ekranından girilir)."
 )

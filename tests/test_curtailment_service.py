@@ -145,76 +145,45 @@ def test_update_curtailment_entry_tmp(monkeypatch, tmp_path):
     assert len(cs.load_curtailment_dataframe()) == 2
 
 
-def test_excel_parquet_uret_web_form_korumasi(monkeypatch, tmp_path):
-    """Excel yenilemesi web_form / web_form_edit satırlarını ezemez."""
-    import pandas as pd
-    import scripts.build_yat_parquet as byp
+def test_excel_bagi_kaldirildi_kaynak_sozlesmesi():
+    """Excel bağı tamamen kalktı: views/services/loaders/scripts altında
+    Excel dosya adı, dönüştürücü ve yenileme fonksiyonuna referans yok."""
+    from pathlib import Path
+    kok = Path(__file__).resolve().parent.parent
+    assert not (kok / "scripts" / "build_yat_parquet.py").exists()
+    yasak = ["Talimat Kaynaklı Üretim Kayıpları", "build_yat_parquet", "excel_parquet_uret", "_excel_parquet_yenile"]
+    ihlal = []
+    for alt in ("views", "services", "loaders", "scripts"):
+        for p in sorted((kok / alt).rglob("*.py")):
+            try:
+                src = p.read_text(encoding="utf-8")
+            except Exception:
+                continue
+            for y in yasak:
+                if y in src:
+                    ihlal.append(f"{p.relative_to(kok)}: {y}")
+    assert not ihlal, "Excel bağı kalıntısı: " + "; ".join(ihlal)
 
+
+def test_load_curtailment_intervals_parquet_yokken_excel_okumaz(monkeypatch, tmp_path):
+    """Parquet yoksa Excel'e düşmeden temiz [] döner (tek kaynak parquet)."""
+    import pandas as pd
+    import config.data_paths as dp
+    from loaders import metadata_loader as ml
+
+    # Eşleşen sayfalı sahte Excel: eski yedek kod olsaydı aralık üretirdi.
     xls = tmp_path / "talimat.xlsx"
     with pd.ExcelWriter(xls, engine="openpyxl") as w:
         pd.DataFrame({
-            "Tarih": ["2026-03-20", "2026-03-20"],
-            "Başlangıç Saati": ["14:00:00", "15:00:00"],
-            "Bitiş Saati": ["15:00:00", "16:00:00"],
-            "SAATLİK KAYIP": [10.0, 12.0],
-            "KGÜP": [40.0, 42.0],
+            "Tarih": ["2026-03-20"],
+            "Başlangıç Saati": ["14:00:00"],
+            "Bitiş Saati": ["15:00:00"],
         }).to_excel(w, index=False, sheet_name="Saros")
 
-    hedef = tmp_path / "curtailment_intervals.parquet"
-    pd.DataFrame([
-        {
-            "sheet_name": "Saros",
-            "start_dt": pd.Timestamp("2026-03-20 10:00:00"),
-            "end_dt": pd.Timestamp("2026-03-20 11:00:00"),
-            "kaynak": "web_form (Test)",
-            "saatlik_kayip_mwh": 3.0, "talimat_turu": "YAT TALİMATI",
-        },
-        {
-            "sheet_name": "Saros",
-            "start_dt": pd.Timestamp("2026-03-20 14:00:00"),
-            "end_dt": pd.Timestamp("2026-03-20 15:00:00"),
-            "kaynak": "web_form_edit (Test)",
-            "saatlik_kayip_mwh": 9.9, "talimat_turu": "YAT TALİMATI",
-        },
-    ]).to_parquet(hedef, index=False)
+    def _sahte_oku(ad):
+        if ad == "curtailment_intervals.parquet":
+            return tmp_path / "yok.parquet"
+        return tmp_path / "talimat.xlsx"
 
-    monkeypatch.setattr(byp, "oku_ortak", lambda ad: hedef if ad == byp.PARQUET_AD else tmp_path / ad)
-    tum, yol = byp.excel_parquet_uret(xls, dry_run=False, preserve_web_entries=True)
-
-    assert str(yol) == str(hedef)
-    out = pd.read_parquet(hedef)
-    # İki web satırı da korunur
-    assert len(out[out["kaynak"] == "web_form (Test)"]) == 1
-    web_edit = out[out["kaynak"] == "web_form_edit (Test)"]
-    assert len(web_edit) == 1
-    assert float(web_edit.iloc[0]["saatlik_kayip_mwh"]) == 9.9
-    # Çakışan eski Excel satırı (14:00) ezilmiş, çakışmayan (15:00) duruyor
-    kalan_excel = out[out["kaynak"] == "excel"]
-    assert set(pd.to_datetime(kalan_excel["start_dt"]).dt.strftime("%H:%M")) == {"15:00"}
-    assert len(out) == 3
-
-
-def test_yat_sayfasi_yenileme_butonu_web_form_korumali():
-    """16_YAT_Talimat_Kayiplari._excel_parquet_yenile: bozuk mod.oku_ortak yok, cache temizlenir."""
-    from pathlib import Path
-    src = (Path(__file__).resolve().parent.parent / "views" / "16_YAT_Talimat_Kayiplari.py").read_text(encoding="utf-8")
-    assert "mod.oku_ortak" not in src
-    assert "oku_ortak(EXCEL_AD)" in src
-    assert "clear_curtailment_caches" in src
-
-
-def test_saat_parca_1900_kaymasi():
-    """1900-kaymalı saatlerde parça korunur; yalnızca 00:00:00 bitiş 24:00 olur."""
-    import pandas as pd
-    import scripts.build_yat_parquet as byp
-
-    tarih = pd.Series(["2026-05-16"])
-    # '1900-01-03 13:00:00' bitiş olsa bile 13:00 kalır (ASLA 24:00 değil!)
-    s1 = byp._saat_parca(pd.Series(["1900-01-03 13:00:00"]), tarih, is_end=True)
-    assert s1.iloc[0] == pd.Timestamp("2026-05-16 13:00:00")
-    # Başlangıç kolonu da aynı parçayı verir
-    s1b = byp._saat_parca(pd.Series(["1900-01-03 13:00:00"]), tarih, is_end=False)
-    assert s1b.iloc[0] == pd.Timestamp("2026-05-16 13:00:00")
-    # Tam gece yarısı bitiş -> ertesi gün 00:00
-    s2 = byp._saat_parca(pd.Series(["1900-01-01 00:00:00"]), tarih, is_end=True)
-    assert s2.iloc[0] == pd.Timestamp("2026-05-17 00:00:00")
+    monkeypatch.setattr(dp, "oku_ortak", _sahte_oku)
+    assert ml.load_curtailment_intervals("Saros") == []
