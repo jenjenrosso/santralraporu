@@ -260,6 +260,39 @@ def test_reconcile_curtailment_incremental_isolates_unchanged_plants(monkeypatch
     cmr.clear_reconciler_plant_cache()
 
 
+def test_reconcile_curtailment_disk_cache_survives_ram_clear(tmp_path, monkeypatch):
+    """RAM önbelleği sıfırlansa bile (sunucu restartı) disk önbelleği 0 yeniden hesaplamayla döner."""
+    import services.curtailment_major_reconciler as cmr
+
+    cmr.clear_reconciler_plant_cache()
+    calls = []
+    orig = cmr.reconcile_curtailment_with_major_downtimes
+
+    def _spy(df_in, *args, **kwargs):
+        calls.extend(df_in["sheet_name"].unique().tolist())
+        return orig(df_in, *args, **kwargs)
+
+    monkeypatch.setattr(cmr, "reconcile_curtailment_with_major_downtimes", _spy)
+    cdir = str(tmp_path / ".yat_reconciled_cache")
+
+    df1 = pd.DataFrame([
+        {"sheet_name": "Fuat", "start_dt": pd.Timestamp("2026-05-01 10:00"), "end_dt": pd.Timestamp("2026-05-01 11:00"),
+         "talimat_turu": "YAT", "talimat_suresi_saat": 1.0, "saatlik_kayip_mwh": 10.0, "possible_power_mwh": 20.0},
+        {"sheet_name": "Koru", "start_dt": pd.Timestamp("2026-05-01 10:00"), "end_dt": pd.Timestamp("2026-05-01 11:00"),
+         "talimat_turu": "YAT", "talimat_suresi_saat": 1.0, "saatlik_kayip_mwh": 15.0, "possible_power_mwh": 30.0},
+    ])
+    res1 = cmr.reconcile_curtailment_incremental(df1, use_scada=False, include_routine_faults=False, disk_cache_dir=cdir)
+    assert set(calls) == {"Fuat", "Koru"}
+
+    # Sunucu restart simülasyonu: RAM önbelleğini tamamen temizle
+    cmr.clear_reconciler_plant_cache()
+    calls.clear()
+    res2 = cmr.reconcile_curtailment_incremental(df1, use_scada=False, include_routine_faults=False, disk_cache_dir=cdir)
+    assert calls == [], f"Restart sonrası disk önbelleğinden gelmeliydi, çağrılanlar: {calls}"
+    assert list(res2["saatlik_kayip_mwh"]) == list(res1["saatlik_kayip_mwh"])
+    cmr.clear_reconciler_plant_cache()
+
+
 def test_meteo_local_cache_and_cooldown(tmp_path, monkeypatch):
     """Open-Meteo yerel parquet'i mtime ile önbellekler ve başarısız/eksik ağ çağrısını cooldown'a alır."""
     import loaders.meteo_service as ms

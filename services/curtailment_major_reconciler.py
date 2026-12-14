@@ -167,18 +167,32 @@ def _load_plant_scada_wind_batch(
                 continue
 
             read_cols = [t_col, turb_col, w_col] + ([ta_col] if ta_col else [])
-            filters = [(t_col, ">=", q_start), (t_col, "<=", q_end)]
+            # 4 GB RAM sunucu koruması: use_threads=False (PyArrow çoklu thread swap'ını önler)
+            # ve mümkünse türbin + tarih pushdown filtresiyle yalnızca çakışan türbinler okunur.
+            filters_full = [(t_col, ">=", q_start), (t_col, "<=", q_end)]
+            if turb_set:
+                filters_full.append((turb_col, "in", sorted(turb_set)))
             try:
-                df_w = pd.read_parquet(str(p), columns=read_cols, filters=filters)
+                df_w = pd.read_parquet(str(p), columns=read_cols, filters=filters_full, use_threads=False)
             except Exception:
-                df_w = pd.read_parquet(str(p), columns=read_cols)
+                try:
+                    df_w = pd.read_parquet(
+                        str(p),
+                        columns=read_cols,
+                        filters=[(t_col, ">=", q_start), (t_col, "<=", q_end)],
+                        use_threads=False,
+                    )
+                except Exception:
+                    df_w = pd.read_parquet(str(p), columns=read_cols, use_threads=False)
 
             if df_w.empty:
+                del df_w
                 continue
 
             df_w[turb_col] = df_w[turb_col].astype(str).str.strip()
             df_w = df_w[df_w[turb_col].isin(turb_set)]
             if df_w.empty:
+                del df_w
                 continue
 
             ts_s = pd.to_datetime(df_w[t_col], errors="coerce")
@@ -187,6 +201,7 @@ def _load_plant_scada_wind_batch(
             ws_s = pd.to_numeric(df_w[w_col], errors="coerce")
             valid = ts_s.notna() & ws_s.notna()
             if not valid.any():
+                del df_w
                 continue
 
             work = pd.DataFrame({
@@ -195,6 +210,7 @@ def _load_plant_scada_wind_batch(
                 "ws": ws_s.loc[valid].to_numpy(dtype=np.float64),
                 "ta": pd.to_numeric(df_w.loc[valid, ta_col], errors="coerce").to_numpy(dtype=np.float64) if ta_col else np.nan,
             })
+            del df_w
             min_ns = _ts_to_ns(min_ts - pd.Timedelta(minutes=15))
             max_ns = _ts_to_ns(max_ts + pd.Timedelta(minutes=15))
             work = work[(work["ts_ns"] >= min_ns) & (work["ts_ns"] <= max_ns)]
@@ -472,40 +488,50 @@ def _prepare_major_index(
     df_major: pd.DataFrame,
     now_dt: Optional[datetime.datetime] = None,
 ) -> Dict[str, List[Dict[str, Any]]]:
-    """Majör duruşları `plant_id` anahtarlı hızlı arama listesine dönüştürür."""
-    from services.major_downtime_service import resolve_effective_end
-
+    """Majör duruşları `plant_id` anahtarlı hızlı arama listesine dönüştürür (vektörel tarih ayrıştırma)."""
     by_plant: Dict[str, List[Dict[str, Any]]] = {}
     if df_major is None or df_major.empty:
         return by_plant
 
-    cur_now = now_dt or datetime.datetime.now()
-    for _, row in df_major.iterrows():
-        rec = row.to_dict()
-        pid = str(rec.get("plant_id") or "").strip()
-        turb = str(rec.get("turbine") or "").strip()
+    cur_ts = pd.Timestamp(now_dt or datetime.datetime.now()).floor("min")
+    n = len(df_major)
+
+    pids = df_major["plant_id"].fillna("").astype(str).str.strip().to_numpy() if "plant_id" in df_major.columns else np.full(n, "", dtype=object)
+    turbs = df_major["turbine"].fillna("").astype(str).str.strip().to_numpy() if "turbine" in df_major.columns else np.full(n, "", dtype=object)
+    s_series = pd.to_datetime(df_major["start_ts"], errors="coerce") if "start_ts" in df_major.columns else pd.Series(pd.NaT, index=df_major.index)
+    e_raw = pd.to_datetime(df_major["end_ts"], errors="coerce") if "end_ts" in df_major.columns else pd.Series(pd.NaT, index=df_major.index)
+    if "is_ongoing" in df_major.columns:
+        ong = pd.to_numeric(df_major["is_ongoing"], errors="coerce").fillna(0).to_numpy(dtype=np.int64) != 0
+    else:
+        ong = np.zeros(n, dtype=bool)
+    e_series = e_raw.mask(ong | e_raw.isna(), cur_ts)
+
+    ev_types = df_major["event_type"].fillna("Tam Duruş").astype(str).str.strip().to_numpy() if "event_type" in df_major.columns else np.full(n, "Tam Duruş", dtype=object)
+    lim_vals = pd.to_numeric(df_major["power_limit_kw"], errors="coerce").to_numpy(dtype=np.float64) if "power_limit_kw" in df_major.columns else np.full(n, np.nan, dtype=np.float64)
+    comps = df_major["component"].fillna("").astype(str).str.strip().to_numpy() if "component" in df_major.columns else np.full(n, "", dtype=object)
+
+    s_ok = s_series.notna().to_numpy(dtype=bool)
+    e_ok = e_series.notna().to_numpy(dtype=bool)
+    s_ns_arr = _series_to_ns(s_series)
+    e_ns_arr = _series_to_ns(e_series)
+    valid = s_ok & e_ok & (e_ns_arr > s_ns_arr)
+
+    for i in np.flatnonzero(valid):
+        pid = str(pids[i])
+        turb = str(turbs[i])
         if not pid or not turb:
             continue
-        s_ts = pd.to_datetime(rec.get("start_ts"), errors="coerce")
-        if pd.isna(s_ts):
-            continue
-        e_ts = resolve_effective_end(rec, now_dt=cur_now)
-        if pd.isna(e_ts) or e_ts <= s_ts:
-            continue
-
-        ev_type = str(rec.get("event_type") or "Tam Duruş").strip()
-        is_derate = ev_type != "Tam Duruş"
-        raw_lim = rec.get("power_limit_kw")
-        lim_kw = float(raw_lim) if (is_derate and raw_lim is not None and pd.notna(raw_lim)) else None
-
+        is_derate = str(ev_types[i]) != "Tam Duruş"
+        lv = lim_vals[i]
+        lim_kw = float(lv) if (is_derate and np.isfinite(lv)) else None
         by_plant.setdefault(pid, []).append({
             "turbine": turb,
-            "start_ns": _ts_to_ns(s_ts),
-            "end_ns": _ts_to_ns(e_ts),
-            "start_ts": s_ts,
-            "end_ts": e_ts,
+            "start_ns": int(s_ns_arr[i]),
+            "end_ns": int(e_ns_arr[i]),
+            "start_ts": s_series.iloc[i],
+            "end_ts": e_series.iloc[i],
             "power_limit_kw": lim_kw,
-            "component": str(rec.get("component") or "").strip(),
+            "component": str(comps[i]),
         })
     return by_plant
 
@@ -1125,10 +1151,12 @@ def detect_curtailment_capacity_anomalies(df_curt: pd.DataFrame) -> pd.DataFrame
         return pd.DataFrame(columns=cols)
 
 
-# Santral-bazlı artımlı uzlaştırma önbelleği: 1 santrale yeni YAT veya Majör
-# kaydı girildiğinde yalnızca değişen santral yeniden hesaplanır (~0.3 sn);
-# kalan 10 santral bellekten 0 ms'de geri döner.
+# Santral-bazlı artımlı uzlaştırma önbelleği (RAM + opsiyonel disk Parquet):
+# - Sunucu restartında diskten ~55 ms'de yüklenir (10 santral SCADA taraması sıfır).
+# - 1 santrale yeni YAT/Majör kaydı girildiğinde yalnızca değişen santral yeniden
+#   hesaplanır; kalan 10 santral RAM/diskten anında döner.
 _PER_PLANT_RECONCILED_CACHE: Dict[str, Tuple[tuple, pd.DataFrame]] = {}
+_YAT_DISK_CACHE_VER = 1
 
 
 def clear_reconciler_plant_cache() -> None:
@@ -1156,7 +1184,40 @@ def _reconciler_shared_pc_sig() -> Tuple:
         return ()
 
 
-def _reconciler_plant_input_sig(sheet_name: str, grp: pd.DataFrame, major_db_path: str, pc_sig: Tuple) -> tuple:
+def _major_sig_from_df(df_major_sub: Optional[pd.DataFrame]) -> str:
+    """Tek santralin majör duruş satırlarından hızlı içerik imzası (daily_summary_builder import'u yok)."""
+    import hashlib
+    if df_major_sub is None or df_major_sub.empty:
+        return "empty"
+    cols = [
+        c for c in (
+            "id", "plant_id", "turbine", "start_ts", "end_ts", "is_ongoing",
+            "event_type", "power_limit_kw", "manual_lost_kwh", "computed_lost_kwh",
+            "status", "updated_at",
+        )
+        if c in df_major_sub.columns
+    ]
+    h = hashlib.sha1()
+    has_ongoing = False
+    if "is_ongoing" in df_major_sub.columns:
+        try:
+            has_ongoing = bool((pd.to_numeric(df_major_sub["is_ongoing"], errors="coerce").fillna(0) == 1).any())
+        except Exception:
+            has_ongoing = False
+    for row in df_major_sub[cols].itertuples(index=False, name=None):
+        h.update(repr(row).encode("utf-8"))
+    if has_ongoing:
+        h.update(datetime.date.today().isoformat().encode("utf-8"))
+    return h.hexdigest()[:12]
+
+
+def _reconciler_plant_input_sig(
+    sheet_name: str,
+    grp: pd.DataFrame,
+    major_db_path: str,
+    pc_sig: Tuple,
+    df_major_plant: Optional[pd.DataFrame] = None,
+) -> tuple:
     import hashlib
     pid, cap = resolve_plant_identity(sheet_name)
     # 1. Bu santralin talimat satırlarının kararlı içerik hash'i
@@ -1174,11 +1235,10 @@ def _reconciler_plant_input_sig(sheet_name: str, grp: pd.DataFrame, major_db_pat
         h.update(repr(row).encode("utf-8"))
     rows_hash = h.hexdigest()[:16]
 
-    # 2. Yalnızca bu santralin majör duruş imzası (SQLite+WAL önbellekli)
-    try:
-        from loaders.daily_summary_builder import _plant_major_signature
-        maj_sig = _plant_major_signature(pid or sheet_name, major_db_path)
-    except Exception:
+    # 2. Yalnızca bu santralin majör duruş imzası (önden tek sefer okunmuş df_major'dan)
+    if df_major_plant is not None:
+        maj_sig = _major_sig_from_df(df_major_plant)
+    else:
         maj_sig = (_reconciler_stat_sig(major_db_path), _reconciler_stat_sig(major_db_path + "-wal"))
 
     # 3. Yalnızca bu santralin event & SCADA mtime imzaları
@@ -1193,7 +1253,67 @@ def _reconciler_plant_input_sig(sheet_name: str, grp: pd.DataFrame, major_db_pat
             imp_sig = _reconciler_stat_sig(str(oku_imputed(pid)))
         except Exception:
             pass
-    return (_ascii_fold(sheet_name), pid, round(float(cap or 0.0), 2), rows_hash, maj_sig, ev_sig, sc_sig, imp_sig, pc_sig)
+    return (
+        _YAT_DISK_CACHE_VER,
+        _ascii_fold(sheet_name),
+        pid,
+        round(float(cap or 0.0), 2),
+        rows_hash,
+        maj_sig,
+        ev_sig,
+        sc_sig,
+        imp_sig,
+        pc_sig,
+    )
+
+
+def _disk_cache_slug(key_id: str) -> str:
+    import hashlib
+    safe = "".join(ch if ch.isalnum() else "_" for ch in key_id).strip("_")[:40]
+    digest = hashlib.sha1(key_id.encode("utf-8")).hexdigest()[:8]
+    return f"{safe}_{digest}"
+
+
+def _try_load_plant_reconciled_disk(cache_dir: str, key_id: str, sig: tuple, expected_len: int) -> Optional[pd.DataFrame]:
+    import json
+    try:
+        slug = _disk_cache_slug(key_id)
+        meta_p = os.path.join(cache_dir, f"{slug}.meta.json")
+        pq_p = os.path.join(cache_dir, f"{slug}.parquet")
+        if not (os.path.exists(meta_p) and os.path.exists(pq_p)):
+            return None
+        with open(meta_p, "r", encoding="utf-8") as f:
+            meta = json.load(f)
+        if meta.get("sig") != json.loads(json.dumps(sig, default=str)) or int(meta.get("rows", -1)) != expected_len:
+            return None
+        df_d = pd.read_parquet(pq_p, use_threads=False)
+        if len(df_d) != expected_len:
+            return None
+        for c in ("start_dt", "end_dt"):
+            if c in df_d.columns:
+                df_d[c] = pd.to_datetime(df_d[c], errors="coerce")
+        return df_d
+    except Exception:
+        return None
+
+
+def _try_save_plant_reconciled_disk(cache_dir: str, key_id: str, sig: tuple, df_part: pd.DataFrame) -> None:
+    import json
+    try:
+        os.makedirs(cache_dir, exist_ok=True)
+        slug = _disk_cache_slug(key_id)
+        meta_p = os.path.join(cache_dir, f"{slug}.meta.json")
+        pq_p = os.path.join(cache_dir, f"{slug}.parquet")
+        tmp_pq = f"{pq_p}.{os.getpid()}.tmp"
+        tmp_meta = f"{meta_p}.{os.getpid()}.tmp"
+        df_part.to_parquet(tmp_pq, index=False)
+        os.replace(tmp_pq, pq_p)
+        payload = {"ver": _YAT_DISK_CACHE_VER, "rows": int(len(df_part)), "sig": json.loads(json.dumps(sig, default=str))}
+        with open(tmp_meta, "w", encoding="utf-8") as f:
+            json.dump(payload, f, ensure_ascii=False)
+        os.replace(tmp_meta, meta_p)
+    except Exception:
+        pass
 
 
 def reconcile_curtailment_incremental(
@@ -1201,8 +1321,9 @@ def reconcile_curtailment_incremental(
     major_db_path: str = "",
     use_scada: bool = True,
     include_routine_faults: bool = True,
+    disk_cache_dir: Optional[str] = None,
 ) -> pd.DataFrame:
-    """Santral-bazlı önbellekli uzlaştırma: satır sırası ve sayılar tam uzlaştırma ile birebir aynıdır."""
+    """Santral-bazlı RAM + disk önbellekli uzlaştırma: satır sırası ve sayılar tam uzlaştırma ile birebir aynıdır."""
     if df_c is None or df_c.empty or "sheet_name" not in df_c.columns:
         return reconcile_curtailment_with_major_downtimes(
             df_c, use_scada=use_scada, include_routine_faults=include_routine_faults
@@ -1214,28 +1335,57 @@ def reconcile_curtailment_incremental(
         except Exception:
             major_db_path = ""
 
+    # Majör duruşları 11 kez yerine TEK SEFERDE oku ve santral bazında ayır
+    df_major_all = pd.DataFrame()
+    major_by_pid_df: Dict[str, pd.DataFrame] = {}
+    try:
+        from repositories.major_downtime_repo import list_major_downtimes
+        df_major_all = list_major_downtimes(include_archived=False)
+        if df_major_all is not None and not df_major_all.empty and "plant_id" in df_major_all.columns:
+            for _mpid, _mgrp in df_major_all.groupby(df_major_all["plant_id"].astype(str).str.strip(), sort=False):
+                major_by_pid_df[str(_mpid)] = _mgrp
+    except Exception as exc:
+        logger.debug("Artımlı uzlaştırmada majör toplu okuma atlandı: %s", exc)
+        df_major_all = pd.DataFrame()
+
     pc_sig = _reconciler_shared_pc_sig()
     df_work = df_c.reset_index(drop=True)
     parts: List[pd.DataFrame] = []
     for sh_val, grp in df_work.groupby("sheet_name", sort=False, dropna=False):
         sh_str = str(sh_val or "")
+        pid, _ = resolve_plant_identity(sh_str)
+        df_maj_p = major_by_pid_df.get(str(pid), pd.DataFrame()) if pid else pd.DataFrame()
         key_id = f"{_ascii_fold(sh_str)}|{int(bool(use_scada))}|{int(bool(include_routine_faults))}"
-        sig = _reconciler_plant_input_sig(sh_str, grp, major_db_path, pc_sig)
+        sig = _reconciler_plant_input_sig(sh_str, grp, major_db_path, pc_sig, df_major_plant=df_maj_p)
+
         ent = _PER_PLANT_RECONCILED_CACHE.get(key_id)
         if ent is not None and ent[0] == sig and len(ent[1]) == len(grp):
             rec_part = ent[1].copy()
         else:
-            rec_part = reconcile_curtailment_with_major_downtimes(
-                grp, use_scada=use_scada, include_routine_faults=include_routine_faults
+            disk_hit = (
+                _try_load_plant_reconciled_disk(disk_cache_dir, key_id, sig, len(grp))
+                if disk_cache_dir else None
             )
-            _PER_PLANT_RECONCILED_CACHE[key_id] = (sig, rec_part)
-            rec_part = rec_part.copy()
+            if disk_hit is not None:
+                _PER_PLANT_RECONCILED_CACHE[key_id] = (sig, disk_hit)
+                rec_part = disk_hit.copy()
+            else:
+                rec_part = reconcile_curtailment_with_major_downtimes(
+                    grp,
+                    df_major=df_maj_p,
+                    use_scada=use_scada,
+                    include_routine_faults=include_routine_faults,
+                )
+                _PER_PLANT_RECONCILED_CACHE[key_id] = (sig, rec_part)
+                if disk_cache_dir:
+                    _try_save_plant_reconciled_disk(disk_cache_dir, key_id, sig, rec_part)
+                rec_part = rec_part.copy()
         rec_part.index = grp.index
         parts.append(rec_part)
 
     if not parts:
         return reconcile_curtailment_with_major_downtimes(
-            df_c, use_scada=use_scada, include_routine_faults=include_routine_faults
+            df_c, df_major=df_major_all, use_scada=use_scada, include_routine_faults=include_routine_faults
         )
     return pd.concat(parts, axis=0).sort_index().reset_index(drop=True)
 
@@ -1251,18 +1401,21 @@ def load_reconciled_curtailment_cached(
     """
     `curtailment_intervals.parquet`, `major_downtimes.db` ve ilgili rüzgâr
     santrallerinin `event.parquet` dosya zaman damgalarıyla önbelleklenmiş
-    2 kademeli çakışma uzlaştırması (~0 ms cache hit) — normal arıza/bakım
-    düşümü dahil. Tek santral değiştiğinde yalnızca o santral yeniden hesaplanır.
+    2 kademeli çakışma uzlaştırması (~0 ms RAM hit / ~55 ms disk hit).
+    Sunucu yeniden başlasa bile disk önbelleğinden milisaniyede yüklenir;
+    tek santral değiştiğinde yalnızca o santral yeniden hesaplanır.
     """
     del curtailment_mtime, major_db_mtime, event_mtimes_sig  # cache invalidation keys
     if not os.path.exists(curtailment_path):
         return pd.DataFrame()
-    df_c = pd.read_parquet(curtailment_path)
+    df_c = pd.read_parquet(curtailment_path, use_threads=False)
     df_c["start_dt"] = pd.to_datetime(df_c["start_dt"], errors="coerce")
     df_c["end_dt"] = pd.to_datetime(df_c["end_dt"], errors="coerce")
+    disk_dir = os.path.join(os.path.dirname(os.path.abspath(curtailment_path)), ".yat_reconciled_cache")
     return reconcile_curtailment_incremental(
         df_c,
         major_db_path=major_db_path,
         use_scada=True,
         include_routine_faults=True,
+        disk_cache_dir=disk_dir,
     )

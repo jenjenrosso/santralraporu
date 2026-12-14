@@ -64,7 +64,8 @@ def _yat_verisi():
     return df
 
 
-df = _yat_verisi()
+with st.spinner("YAT talimat kayıpları ve çakışma uzlaştırması yükleniyor..."):
+    df = _yat_verisi()
 
 # ---------------------------------------------------------------- kaynak durumu
 if df is None:
