@@ -20,6 +20,7 @@ from services.curtailment_service import (
 
 _MAKS_SECENEK = 500
 _OK_FLAG = "_talimat_edit_ok_msg"
+_WARN_FLAG = "_talimat_edit_warn_msgs"
 
 
 def _f(x, nd=2):
@@ -197,6 +198,15 @@ def render_talimat_edit_panel(df_table, df_scope, secili_santral, current_user,
                 )
             else:
                 kayip_yaz = float(e_kayip)
+            try:
+                from services.curtailment_service import validate_curtailment_entry as _panel_validate
+                _, _pre_warns = _panel_validate(
+                    df_scope, secili_santral, s_dt, e_dt,
+                    kayip_mwh=kayip_yaz, possible_power_mwh=e_pos, osos_uretim_mwh=e_osos,
+                    exclude_index=orig_idx,
+                )
+            except Exception:
+                _pre_warns = []
             ok, msg = update_curtailment_entry(
                 index=orig_idx,
                 santral_adi=secili_santral,
@@ -214,6 +224,7 @@ def render_talimat_edit_panel(df_table, df_scope, secili_santral, current_user,
             if ok:
                 _form_temizle(orig_idx)
                 st.session_state[_OK_FLAG] = msg
+                st.session_state[_WARN_FLAG] = [str(w) for w in (_pre_warns or [])]
                 st.rerun()
             else:
                 st.error(f"❌ {msg}")

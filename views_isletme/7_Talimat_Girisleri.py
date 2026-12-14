@@ -404,9 +404,23 @@ with tab_add:
             help="Yalnızca açıklama alanı opsiyoneldir."
         )
 
+    # Merkezi tutarlılık kalkanı: canlı çakışma + fiziksel tavan denetimi
+    try:
+        from services.curtailment_service import validate_curtailment_entry as _vce
+        _live_errs, _live_warns = _vce(
+            df_scope, secili_santral, dt_start_temp, dt_end_temp,
+            kayip_mwh=yeni_kayip, possible_power_mwh=yeni_possible, osos_uretim_mwh=yeni_osos,
+        )
+    except Exception:
+        _live_errs, _live_warns = [], []
+    for _we in _live_errs:
+        st.error(f"⛔ {_we}")
+    for _ww in _live_warns:
+        st.warning(f"⚠️ {_ww}")
+
     with c_btn:
         st.markdown("<div style='height: 28px;'></div>", unsafe_allow_html=True)
-        btn_ekle = st.button("💾 Kaydet", type="primary", width="stretch", disabled=sure_asim, key=f"btn_kaydet_direkt_{ver}")
+        btn_ekle = st.button("💾 Kaydet", type="primary", width="stretch", disabled=(sure_asim or bool(_live_errs)), key=f"btn_kaydet_direkt_{ver}")
 
     if sure_asim:
         st.error(f"⛔ Talimat süresi en fazla **1 saat (60 dk)** olabilir (seçili süre: **{insan_sure_label}**). 1 saati aşan talimatları saatlik dilimler halinde giriniz.")
@@ -524,6 +538,29 @@ with tab_list:
             df_f = df_f[df_f["talimat_turu"].astype(str).str.lower() != "talimat yok"]
 
         st.caption(f"{secili_santral} için toplam **{len(df_f):,}** kayıt listeleniyor.")
+
+        # Merkezi denetim bandı: çakışma + fiziksel tutarlılık (temizse yer kaplamaz)
+        try:
+            from services.curtailment_service import audit_curtailment_dataframe as _audit_df
+            _audit_res = _audit_df(df_f)
+        except Exception:
+            _audit_res = None
+        if _audit_res is not None and not _audit_res.empty:
+            _a_cak = int((_audit_res["issue_type"] == "zaman_cakismasi").sum())
+            _a_dgr = int((~_audit_res["issue_type"].isin(["zaman_cakismasi"])).sum())
+            st.warning(
+                f"⚠️ **Tutarsız / Çakışan Kayıt Tespit Edildi:** "
+                f"{int(_audit_res['index'].nunique())} kayıtta toplam {_a_cak} çakışma, "
+                f"{_a_dgr} fiziksel tutarlılık bulgusu var. Detay için listeyi açın."
+            )
+            with st.expander(f"⚠️ Tutarsız / Çakışan Kayıtlar ({len(_audit_res)} bulgu)"):
+                _show_audit = _audit_res.copy()
+                try:
+                    _show_audit["start_dt"] = pd.to_datetime(_show_audit["start_dt"], errors="coerce").dt.strftime("%d.%m.%Y %H:%M")
+                    _show_audit["end_dt"] = pd.to_datetime(_show_audit["end_dt"], errors="coerce").dt.strftime("%d.%m.%Y %H:%M")
+                except Exception:
+                    pass
+                st.dataframe(_show_audit, width="stretch", hide_index=True)
 
         # Vektörel Tablo Hazırlığı (Satır bazlı .apply(axis=1) olmadan)
         def _fmt_num_col(series: pd.Series) -> list[str]:
@@ -646,6 +683,9 @@ with tab_list:
         _ok_msg = st.session_state.pop("_talimat_edit_ok_msg", None)
         if _ok_msg:
             st.success(f"✅ {_ok_msg}")
+        _ok_warns = st.session_state.pop("_talimat_edit_warn_msgs", None) or []
+        for _ow in _ok_warns:
+            st.warning(f"⚠️ {_ow}")
         _duzenleyen = st.session_state.get("username") or logged_user.get("username") or "Saha Operatörü"
         if _sec_orig_idx is None:
             st.caption("👆 Düzenlemek için yukarıdaki tablodan bir satır seçin.")

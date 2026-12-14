@@ -2,10 +2,14 @@
 Unit tests for Curtailment & Derate Service
 """
 import datetime
+import pandas as pd
+import pytest
 from services.curtailment_service import (
     load_curtailment_dataframe,
     add_curtailment_entry,
     delete_curtailment_entry,
+    validate_curtailment_entry,
+    audit_curtailment_dataframe,
     VALID_TALIMAT_TURLERI
 )
 
@@ -187,3 +191,151 @@ def test_load_curtailment_intervals_parquet_yokken_excel_okumaz(monkeypatch, tmp
 
     monkeypatch.setattr(dp, "oku_ortak", _sahte_oku)
     assert ml.load_curtailment_intervals("Saros") == []
+
+
+
+def _kapi_tohum_df():
+    return pd.DataFrame([
+        {
+            "sheet_name": "Saros",
+            "start_dt": pd.Timestamp("2026-11-28 10:00:00"),
+            "end_dt": pd.Timestamp("2026-11-28 11:00:00"),
+            "talimat_turu": "YAT TALİMATI",
+            "talimat_suresi_saat": 1.0,
+            "possible_power_mwh": 100.0,
+            "kgup_mwh": 100.0,
+            "yat_talimati_mwh": 60.0,
+            "osos_uretim_mwh": 40.0,
+            "saatlik_kayip_mwh": 5.0,
+            "yat_kgup_orani": "Talimat: 60.0 MW",
+            "uyari": "tohum-1",
+            "kaynak": "web_form (Test)",
+        },
+        {
+            "sheet_name": "Saros",
+            "start_dt": pd.Timestamp("2026-11-28 14:00:00"),
+            "end_dt": pd.Timestamp("2026-11-28 15:00:00"),
+            "talimat_turu": "YAT TALİMATI",
+            "talimat_suresi_saat": 1.0,
+            "possible_power_mwh": 100.0,
+            "kgup_mwh": 100.0,
+            "yat_talimati_mwh": 60.0,
+            "osos_uretim_mwh": 40.0,
+            "saatlik_kayip_mwh": 6.0,
+            "yat_kgup_orani": "Talimat: 60.0 MW",
+            "uyari": "tohum-2",
+            "kaynak": "web_form (Test)",
+        },
+    ])
+
+
+def _kapi_giris(monkeypatch, tmp_path):
+    import services.curtailment_service as cs
+    p = tmp_path / "kapi.parquet"
+    _kapi_tohum_df().to_parquet(p, index=False)
+    monkeypatch.setattr(cs, "get_parquet_path", lambda: str(p))
+    return cs
+
+
+def test_kapi_cakisma_reddeder(monkeypatch, tmp_path):
+    """Aynı santral + çakışan aralık -> add reddeder."""
+    import datetime
+    cs = _kapi_giris(monkeypatch, tmp_path)
+    ok, msg = cs.add_curtailment_entry(
+        santral_adi="Saros",
+        start_dt=datetime.datetime(2026, 11, 28, 10, 30),
+        end_dt=datetime.datetime(2026, 11, 28, 11, 30),
+        talimat_turu="YAT TALİMATI", kayip_mwh=5.0,
+    )
+    assert not ok
+    assert "çakışan" in msg
+
+
+def test_kapi_bitisik_aralik_kabul(monkeypatch, tmp_path):
+    """Bitişik aralıklar (10:00-11:00 ve 11:00-12:00) çakışma sayılmaz."""
+    import datetime
+    cs = _kapi_giris(monkeypatch, tmp_path)
+    ok, msg = cs.add_curtailment_entry(
+        santral_adi="Saros",
+        start_dt=datetime.datetime(2026, 11, 28, 11, 0),
+        end_dt=datetime.datetime(2026, 11, 28, 12, 0),
+        talimat_turu="YAT TALİMATI", kayip_mwh=5.0,
+    )
+    assert ok, msg
+
+
+def test_kapi_guncelleme_kendi_satiriyla_cakismaz_baskasini_reddeder(monkeypatch, tmp_path):
+    """update: kendi dilimi serbest, başkasının dilimine taşma yasak."""
+    import datetime
+    cs = _kapi_giris(monkeypatch, tmp_path)
+    ok, msg = cs.update_curtailment_entry(
+        0, "Saros", datetime.datetime(2026, 11, 28, 10, 0),
+        datetime.datetime(2026, 11, 28, 11, 0), "YAT TALİMATI", kayip_mwh=5.0,
+    )
+    assert ok, msg
+    ok2, msg2 = cs.update_curtailment_entry(
+        0, "Saros", datetime.datetime(2026, 11, 28, 14, 30),
+        datetime.datetime(2026, 11, 28, 15, 30), "YAT TALİMATI", kayip_mwh=5.0,
+    )
+    assert not ok2
+    assert "çakışan" in msg2
+
+
+def test_kapi_kurulu_guc_asimi_reddeder(monkeypatch, tmp_path):
+    """Fuat 33,9 MW'ta 761 MWh kayıp yazılamaz."""
+    import datetime
+    cs = _kapi_giris(monkeypatch, tmp_path)
+    ok, msg = cs.add_curtailment_entry(
+        santral_adi="Fuat",
+        start_dt=datetime.datetime(2026, 5, 16, 10, 0),
+        end_dt=datetime.datetime(2026, 5, 16, 11, 0),
+        talimat_turu="YAT TALİMATI", kayip_mwh=761.0, osos_uretim_mwh=30.0,
+    )
+    assert not ok
+    assert "kurulu g" in msg
+
+
+def test_kapi_osos_kayip_toplam_asimi_reddeder(monkeypatch, tmp_path):
+    """Bandırma 91,05 MW'ta OSOS 73,2 + kayıp 78,7 = 151,9 > 104,7 reddedilir."""
+    import datetime
+    cs = _kapi_giris(monkeypatch, tmp_path)
+    ok, msg = cs.add_curtailment_entry(
+        santral_adi="Bandırma",
+        start_dt=datetime.datetime(2026, 11, 28, 10, 0),
+        end_dt=datetime.datetime(2026, 11, 28, 11, 0),
+        talimat_turu="YAT TALİMATI", kayip_mwh=78.7, osos_uretim_mwh=73.2,
+        possible_power_mwh=100.0,
+    )
+    assert not ok
+    assert "sınırını aş" in msg
+
+
+def test_kapi_possible_osos_uyarir_engellemez_ve_audit_yakalar(monkeypatch, tmp_path):
+    """possible (0,86) < osos (12,83): uyarı verir ama eklemeye engel olmaz;
+    audit hem çakışmayı hem tutarsızlığı yakalar."""
+    import datetime
+    cs = _kapi_giris(monkeypatch, tmp_path)
+    errs, warns = cs.validate_curtailment_entry(
+        _kapi_tohum_df(), "Fuat",
+        datetime.datetime(2026, 11, 28, 10, 0), datetime.datetime(2026, 11, 28, 11, 0),
+        kayip_mwh=2.0, possible_power_mwh=0.86, osos_uretim_mwh=12.83,
+    )
+    assert errs == []
+    assert any("Possible Power" in w for w in warns)
+
+    df = pd.DataFrame([
+        {"sheet_name": "Saros", "start_dt": pd.Timestamp("2026-11-28 10:00:00"),
+         "end_dt": pd.Timestamp("2026-11-28 11:00:00"), "talimat_turu": "YAT TALİMATI",
+         "talimat_suresi_saat": 1.0, "possible_power_mwh": 100.0, "kgup_mwh": 100.0,
+         "osos_uretim_mwh": 40.0, "saatlik_kayip_mwh": 5.0},
+        {"sheet_name": "Saros", "start_dt": pd.Timestamp("2026-11-28 10:30:00"),
+         "end_dt": pd.Timestamp("2026-11-28 11:30:00"), "talimat_turu": "YAT TALİMATI",
+         "talimat_suresi_saat": 1.0, "possible_power_mwh": 100.0, "kgup_mwh": 100.0,
+         "osos_uretim_mwh": 40.0, "saatlik_kayip_mwh": 6.0},
+        {"sheet_name": "Fuat", "start_dt": pd.Timestamp("2026-11-28 12:00:00"),
+         "end_dt": pd.Timestamp("2026-11-28 13:00:00"), "talimat_turu": "YAT TALİMATI",
+         "talimat_suresi_saat": 1.0, "possible_power_mwh": 0.86, "kgup_mwh": 10.0,
+         "osos_uretim_mwh": 12.83, "saatlik_kayip_mwh": 2.0},
+    ])
+    rep = cs.audit_curtailment_dataframe(df)
+    assert set(rep["issue_type"]) >= {"zaman_cakismasi", "possible_osos_tutarsizligi"}

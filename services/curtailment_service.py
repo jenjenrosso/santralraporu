@@ -444,6 +444,217 @@ def calculate_curtailment_loss_exact(
         return 0.0, "Üretim Kaybı Yoktur"
 
 
+def _norm_sheet_key(s):
+    """Santral adı normalizasyonu (büyük/küçük harf + TR karakter + boşluk duyarsız)."""
+    t = str(s or "").strip().lower()
+    for _a, _b in (("ı", "i"), ("İ", "i"), ("I", "i"), ("ş", "s"), ("ğ", "g"),
+                   ("ü", "u"), ("ö", "o"), ("ç", "c")):
+        t = t.replace(_a, _b)
+    return " ".join(t.split())
+
+
+def _cap_and_hydro(santral_adi):
+    """Kurulu güç (MW) + HES bayrağı; bilinmiyorsa (None, False)."""
+    try:
+        from services.curtailment_major_reconciler import resolve_plant_identity, _is_hydro_sheet
+        pid, cap = resolve_plant_identity(santral_adi)
+        if _is_hydro_sheet(santral_adi, pid):
+            return None, True
+        cap = float(cap or 0)
+        return (cap if cap > 0 else None), False
+    except Exception:
+        return None, False
+
+
+def validate_curtailment_entry(df_existing, santral_adi, start_dt, end_dt,
+                               kayip_mwh=0.0, possible_power_mwh=0.0, osos_uretim_mwh=0.0,
+                               exclude_index=None):
+    """Talimat kaydını yazmadan önce merkezi tutarlılık denetimi yapar.
+
+    Dönüş: (errors, warnings). `errors` doluysa kayıt/güncelleme/kopyalama
+    reddedilmelidir; `warnings` yalnızca UI'da sarı uyarı olarak gösterilir.
+    Saf fonksiyondur; dosyaya yazmaz, UI bağımlılığı yoktur.
+    """
+    errors, warnings = [], []
+    try:
+        s_dt = pd.to_datetime(start_dt)
+        e_dt = pd.to_datetime(end_dt)
+    except Exception:
+        return (["Geçersiz tarih/saat aralığı."], [])
+    if pd.isna(s_dt) or pd.isna(e_dt) or e_dt <= s_dt:
+        return (["Bitiş zamanı başlangıç zamanından sonra olmalıdır."], [])
+    sure_h = max(0.0, float((e_dt - s_dt).total_seconds()) / 3600.0)
+    try:
+        kayip = float(kayip_mwh or 0.0)
+    except (TypeError, ValueError):
+        kayip = 0.0
+    try:
+        poss = float(possible_power_mwh or 0.0)
+    except (TypeError, ValueError):
+        poss = 0.0
+    try:
+        osos = float(osos_uretim_mwh or 0.0)
+    except (TypeError, ValueError):
+        osos = 0.0
+
+    # 1) Aynı santralde zaman çakışması (exclude_index hariç)
+    try:
+        if df_existing is not None and not getattr(df_existing, "empty", True) \
+                and "sheet_name" in df_existing.columns:
+            hedef = _norm_sheet_key(santral_adi)
+            _s = pd.to_datetime(df_existing["start_dt"], errors="coerce")
+            _e = pd.to_datetime(df_existing["end_dt"], errors="coerce")
+            _sn = df_existing["sheet_name"].astype(str).map(_norm_sheet_key)
+            _idx = df_existing.index.to_numpy()
+            _m = (_sn == hedef).to_numpy() & _s.notna().to_numpy() & _e.notna().to_numpy() \
+                & (_s.to_numpy(dtype="datetime64[ns]") < e_dt.to_datetime64()) \
+                & (_e.to_numpy(dtype="datetime64[ns]") > s_dt.to_datetime64())
+            if exclude_index is not None:
+                try:
+                    _m = _m & (_idx != int(exclude_index))
+                except (TypeError, ValueError):
+                    pass
+            _hit = df_existing.loc[_m]
+            if not _hit.empty:
+                for _, _r in _hit.head(3).iterrows():
+                    try:
+                        _ks = pd.to_datetime(_r.get("start_dt"))
+                        _ke = pd.to_datetime(_r.get("end_dt"))
+                        _kk = float(_r.get("saatlik_kayip_mwh") or 0.0)
+                    except (TypeError, ValueError):
+                        _ks, _ke, _kk = _r.get("start_dt"), _r.get("end_dt"), 0.0
+                    errors.append(
+                        f"Aynı santralde çakışan talimat var: "
+                        f"{_ks:%d.%m %H:%M}-{_ke:%H:%M} (mevcut kayıp: {_kk:.1f} MWh)"
+                    )
+                if len(_hit) > 3:
+                    errors.append(f"... ve {len(_hit) - 3} çakışan kayıt daha.")
+    except Exception:
+        pass
+
+    # 2) Fiziksel kurulu güç tavanı (kurulu gücü bilinen rüzgâr santralleri, HES hariç)
+    cap_mw, _is_hes = _cap_and_hydro(santral_adi)
+    if cap_mw is not None and not _is_hes:
+        baz = cap_mw * max(sure_h, 1.0)
+        if kayip > baz * 1.05:
+            errors.append(
+                f"Saatlik kayıp ({kayip:.1f} MWh) santral kurulu gücünü "
+                f"({cap_mw:.1f} MW) aşıyor — kW/MW birim hatası olabilir."
+            )
+        if osos > 0 and kayip > 0 and (osos + kayip) > baz * 1.15:
+            errors.append(
+                f"OSOS ({osos:.1f}) + kayıp ({kayip:.1f}) toplamı "
+                f"({osos + kayip:.1f} MWh) kurulu güç sınırını aşıyor "
+                f"({baz * 1.15:.1f} MWh)."
+            )
+        if poss > 0 and osos > 0 and poss < osos * 0.98:
+            warnings.append(
+                f"Possible Power ({poss:.1f} MW) gerçekleşen OSOS üretiminden "
+                f"({osos:.1f} MWh) küçük — birim/virgül kontrolü önerilir."
+            )
+        if poss > cap_mw * 1.05:
+            warnings.append(
+                f"Possible Power ({poss:.1f} MW) kurulu gücü ({cap_mw:.1f} MW) aşıyor."
+            )
+        if osos > cap_mw * 1.05:
+            warnings.append(
+                f"OSOS üretim ({osos:.1f} MWh) kurulu gücü ({cap_mw:.1f} MW) aşıyor."
+            )
+    return errors, warnings
+
+
+def audit_curtailment_dataframe(df):
+    """Talimat tablosundaki çakışma ve fiziksel tutarsızlıkları tarar.
+
+    Döner: ["index", "sheet_name", "start_dt", "end_dt", "issue_type", "detail"]
+    issue_type: zaman_cakismasi | kapasite_asimi | enerji_toplam_asimi |
+    possible_osos_tutarsizligi. Vektörel/sıralı tarama; saf fonksiyondur.
+    """
+    cols = ["index", "sheet_name", "start_dt", "end_dt", "issue_type", "detail"]
+    try:
+        import numpy as _np
+    except Exception:
+        return pd.DataFrame(columns=cols)
+    if df is None or getattr(df, "empty", True) or "sheet_name" not in df.columns:
+        return pd.DataFrame(columns=cols)
+    try:
+        work = df.copy()
+        s_arr = pd.to_datetime(work.get("start_dt"), errors="coerce")
+        e_arr = pd.to_datetime(work.get("end_dt"), errors="coerce")
+        ok = s_arr.notna() & e_arr.notna() & (e_arr > s_arr)
+        kayip = pd.to_numeric(work.get("saatlik_kayip_mwh"), errors="coerce").fillna(0.0).to_numpy(dtype=float)
+        poss = pd.to_numeric(work.get("possible_power_mwh"), errors="coerce").fillna(0.0).to_numpy(dtype=float)
+        osos = pd.to_numeric(work.get("osos_uretim_mwh"), errors="coerce").fillna(0.0).to_numpy(dtype=float)
+        sure = pd.to_numeric(work.get("talimat_suresi_saat"), errors="coerce").to_numpy(dtype=float)
+        calc = ((e_arr - s_arr).dt.total_seconds() / 3600.0).to_numpy(dtype=float)
+        sure = _np.where(_np.isfinite(sure) & (sure > 0), sure, _np.where(_np.isfinite(calc) & (calc > 0), calc, 1.0))
+        sheets = work["sheet_name"].astype(str).to_numpy()
+        norms = _np.array([_norm_sheet_key(s) for s in sheets])
+        s_ns = s_arr.to_numpy(dtype="datetime64[ns]").astype("int64")
+        e_ns = e_arr.to_numpy(dtype="datetime64[ns]").astype("int64")
+        cap_by_sheet = {}
+        for sn in pd.unique(sheets):
+            cap, is_hes = _cap_and_hydro(sn)
+            cap_by_sheet[sn] = None if (cap is None or is_hes) else float(cap)
+        caps = _np.array([cap_by_sheet.get(sn) if cap_by_sheet.get(sn) is not None else _np.nan for sn in sheets], dtype=float)
+
+        recs = []
+
+        def _push(i, itype, detail):
+            try:
+                recs.append({
+                    "index": work.index[i],
+                    "sheet_name": sheets[i],
+                    "start_dt": s_arr.iloc[i],
+                    "end_dt": e_arr.iloc[i],
+                    "issue_type": itype,
+                    "detail": detail,
+                })
+            except Exception:
+                pass
+
+        # A) Aynı santralde kesişen aralıklar (sıralı süpürme, santral başına)
+        for _sn in pd.unique(norms[ok.to_numpy()]):
+            _sel = _np.flatnonzero((norms == _sn) & ok.to_numpy())
+            if len(_sel) < 2:
+                continue
+            _ord = _sel[_np.argsort(s_ns[_sel], kind="mergesort")]
+            _ss, _ee = s_ns[_ord], e_ns[_ord]
+            _seen_pairs = set()
+            for _k in range(len(_ord)):
+                _r = int(_np.searchsorted(_ss, _ee[_k], side="left"))
+                for _j in range(_k + 1, min(_r, len(_ord))):
+                    _a, _b = int(_ord[_k]), int(_ord[_j])
+                    if (_a, _b) in _seen_pairs:
+                        continue
+                    _seen_pairs.add((_a, _b))
+                    _push(_a, "zaman_cakismasi",
+                          f"{sheets[_b]} {s_arr.iloc[_b]:%d.%m %H:%M}-{e_arr.iloc[_b]:%H:%M} ile çakışıyor")
+                    _push(_b, "zaman_cakismasi",
+                          f"{sheets[_a]} {s_arr.iloc[_a]:%d.%m %H:%M}-{e_arr.iloc[_a]:%H:%M} ile çakışıyor")
+
+        # B) Kapasite / enerji toplamı / possible-osos tutarlılığı (vektörel)
+        _baz = caps * _np.maximum(sure, 1.0)
+        _okc = ok.to_numpy() & _np.isfinite(caps)
+        _m1 = _okc & (kayip > _baz * 1.05)
+        for _i in _np.flatnonzero(_m1):
+            _push(_i, "kapasite_asimi",
+                  f"Saatlik kayıp {kayip[_i]:.1f} MWh > {caps[_i]:.1f} MW x {max(sure[_i], 1.0):.2f} sa x 1.05")
+        _m2 = _okc & (osos > 0) & (kayip > 0) & ((osos + kayip) > _baz * 1.15)
+        for _i in _np.flatnonzero(_m2):
+            _push(_i, "enerji_toplam_asimi",
+                  f"OSOS {osos[_i]:.1f} + kayıp {kayip[_i]:.1f} = {osos[_i] + kayip[_i]:.1f} MWh "
+                  f"> {_baz[_i] * 1.15:.1f} MWh")
+        _m3 = ok.to_numpy() & (poss > 0) & (osos > 0) & (poss < osos * 0.98)
+        for _i in _np.flatnonzero(_m3):
+            _push(_i, "possible_osos_tutarsizligi",
+                  f"Possible Power {poss[_i]:.1f} MW < OSOS {osos[_i]:.1f} MWh x 0.98")
+        return pd.DataFrame(recs, columns=cols)
+    except Exception as exc:
+        logger.debug("Talimat denetimi atlandı: %s", exc)
+        return pd.DataFrame(columns=cols)
+
+
 def add_curtailment_entry(
     santral_adi: str,
     start_dt: datetime.datetime,
@@ -469,9 +680,17 @@ def add_curtailment_entry(
         return False, "Geçerli bir talimat türü seçilmelidir."
 
     p_path = get_parquet_path()
-    _backup_parquet(p_path)
 
     df = load_curtailment_dataframe()
+
+    _v_errs, _ = validate_curtailment_entry(
+        df, santral_adi, start_dt, end_dt,
+        kayip_mwh=kayip_mwh, possible_power_mwh=possible_power_mwh, osos_uretim_mwh=osos_uretim_mwh,
+    )
+    if _v_errs:
+        return False, " | ".join(_v_errs)
+
+    _backup_parquet(p_path)
 
     s_dt = pd.to_datetime(start_dt)
     e_dt = pd.to_datetime(end_dt)
@@ -554,6 +773,14 @@ def update_curtailment_entry(
         return False, "Talimat süresi en fazla 1 saat (60 dk) olabilir. 1 saati aşan talimatları saatlik dilimler halinde giriniz."
     if talimat_turu not in VALID_TALIMAT_TURLERI and not talimat_turu.strip():
         return False, "Geçerli bir talimat türü seçilmelidir."
+
+    _v_errs, _ = validate_curtailment_entry(
+        df, santral_adi, start_dt, end_dt,
+        kayip_mwh=kayip_mwh, possible_power_mwh=possible_power_mwh, osos_uretim_mwh=osos_uretim_mwh,
+        exclude_index=index,
+    )
+    if _v_errs:
+        return False, " | ".join(_v_errs)
 
     _backup_parquet(p_path)
 
