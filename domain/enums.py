@@ -71,6 +71,11 @@ UTILITY_CATEGORIES = frozenset({
     "Grid / Utility",
 })
 
+# Çevresel duruş kırılım kategorileri (Utility Emre Amadelik dışına çıkarılmaz;
+# yalnızca Arıza ve Duruş Analizi pasta/Gantt kırılımında ayrı görünür).
+BAT_SHIELD_CATEGORY = "Yarasa Koruması (Bat Shield)"
+BIRD_MIGRATION_CATEGORY = "Kuş Göçü Duruşu"
+
 import re as _re
 
 # Kademe 1 — kesin harici kısıntı / uzaktan talimat metin desenleri.
@@ -107,6 +112,233 @@ YAT_EVENT_TEXT_REGEX = _re.compile(
     r"|te[iİı]a[sş]"
     r")"
 )
+
+# Yarasa koruması metin desenleri (kanonik, saf, vektörel):
+#  1) Gamesa: `WTG paused by Bat Shield`
+#  2) Vestas Kıyıköy: `SWDS Low Wind: X.Xm/s dir:YYY`
+# `SWDS High Wind` ve `UPS Battery` / `HubSafetySystem Batt` bilerek eşleşmez.
+_BAT_SHIELD_REGEX = _re.compile(r"(?i)bat\s*shield")
+_SWDS_LOW_WIND_REGEX = _re.compile(r"(?i)\bswds\s+low\s+wind\b")
+
+# Kuş göçü tam-duruş aday desenleri (yalnızca tam duruş; derate/regülatör asla aday olamaz):
+#  Gamesa: `Stop by OPC` | Vestas: `Pause over RCS 13`
+_GAMESA_OPC_REGEX = _re.compile(r"(?i)stop\s+by\s+opc")
+_VESTAS_RCS13_REGEX = _re.compile(r"(?i)pause\s+over\s+rcs\s*13\b")
+
+
+def is_bat_shield_event_mask(df_event):
+    """Yarasa koruması duruşlarını işaretleyen kanonik boolean maske.
+
+    `Event text` (yoksa `Event`) alanında `bat shield` veya `SWDS Low Wind`
+    geçen satırlar True döner. `SWDS High Wind` (yüksek rüzgar/sektör yönetimi)
+    ve `UPS Battery` / `HubSafetySystem Batt` kesinlikle False kalır.
+    Metin kolonu yoksa veya tablo boşsa tamamı False döner.
+    """
+    import numpy as _np
+
+    if df_event is None or getattr(df_event, "empty", True):
+        return _np.zeros(0, dtype=bool)
+    n = len(df_event)
+    txt_col = "Event text" if "Event text" in df_event.columns else ("Event" if "Event" in df_event.columns else None)
+    if txt_col is None:
+        return _np.zeros(n, dtype=bool)
+    try:
+        txt_s = df_event[txt_col].fillna("").astype(str)
+        m1 = txt_s.str.contains(_BAT_SHIELD_REGEX, na=False).to_numpy(dtype=bool)
+        m2 = txt_s.str.contains(_SWDS_LOW_WIND_REGEX, na=False).to_numpy(dtype=bool)
+        return (m1 | m2)
+    except Exception:
+        return _np.zeros(n, dtype=bool)
+
+
+def _bird_scada_time_col(df_scada):
+    """SCADA zaman kolonunu kanonik öncelikle çözer (PCTimeStamp öncelikli)."""
+    for _c in ("PCTimeStamp", "Timestamp", "Time", "Time from", "time", "timestamp"):
+        if _c in df_scada.columns:
+            return _c
+    return None
+
+
+def _apply_bird_scada_veto(df_event, df_scada, result, dur_arr, t_from):
+    """Kuş adaylarında SCADA tam-duruş doğrulaması: kısıtlı çalışanı ele.
+
+    - Uzun duruşlar (`dur >= 10 dk`): olay aralığındaki SCADA diliminde
+      `ActivePower_kW > 50` varsa veto (türbin gerçekten durmamış).
+    - Kısıtlı çalışma geçişi (tüm adaylar): olayın bulunduğu 10 dk dilimde
+      `ActivePower_kW > 50` VE `50 < ActivePowerLimit_kW < 3000` varsa veto
+      (kısmi curtailment altında çalışıyor, tam durmamış).
+    Saf yardımcıdır; hata durumunda `result` aynen döner.
+    """
+    import numpy as _np
+    import pandas as _pd
+
+    try:
+        if result is None or not bool(_np.asarray(result, dtype=bool).any()):
+            return result
+        tcol = _bird_scada_time_col(df_scada)
+        if tcol is None or "Turbine" not in df_scada.columns or "Turbine" not in df_event.columns:
+            return result
+        has_limit = "ActivePowerLimit_kW" in df_scada.columns
+        sc_time = _pd.to_datetime(df_scada[tcol], errors="coerce")
+        sc_turb = df_scada["Turbine"].astype(str).to_numpy()
+        sc_pow = _pd.to_numeric(df_scada["ActivePower_kW"], errors="coerce").to_numpy(dtype=float)
+        sc_lim = _pd.to_numeric(df_scada["ActivePowerLimit_kW"], errors="coerce").to_numpy(dtype=float) if has_limit else None
+        ok_sc = sc_time.notna().to_numpy(dtype=bool)
+        if not bool(ok_sc.any()):
+            return result
+        sc_ns_all = sc_time.to_numpy(dtype="datetime64[ns]").astype("int64")
+        # Türbin bazında sıralı dizinler (dar zaman filtresi searchsorted ile)
+        out = _np.asarray(result, dtype=bool).copy()
+        ev_turb = df_event["Turbine"].astype(str).to_numpy()
+        ev_idx_all = _np.flatnonzero(out)
+        # Time to çözümü (yoksa start + süre)
+        if "Time to" in df_event.columns:
+            t_to = _pd.to_datetime(df_event["Time to"], errors="coerce")
+            t_to_ns = t_to.to_numpy(dtype="datetime64[ns]").astype("int64")
+            t_to_ok = t_to.notna().to_numpy(dtype=bool)
+        else:
+            t_to_ns = None
+            t_to_ok = _np.zeros(len(df_event), dtype=bool)
+        t_from_ns = t_from.to_numpy(dtype="datetime64[ns]").astype("int64")
+        t_from_ok = t_from.notna().to_numpy(dtype=bool)
+        dur = _np.asarray(dur_arr, dtype=float)
+
+        for _turb in _pd.unique(ev_turb[ev_idx_all]):
+            _e_sel = ev_idx_all[ev_turb[ev_idx_all] == _turb]
+            _s_sel = _np.flatnonzero(ok_sc & (sc_turb == _turb))
+            if len(_s_sel) == 0:
+                continue
+            _ord = _np.argsort(sc_ns_all[_s_sel], kind="mergesort")
+            _s_sorted = _s_sel[_ord]
+            _st = sc_ns_all[_s_sorted]
+            _sp = sc_pow[_s_sorted]
+            _sl = sc_lim[_s_sorted] if sc_lim is not None else None
+            for _ei in _e_sel:
+                if not bool(t_from_ok[_ei]):
+                    continue
+                _s_ns = int(t_from_ns[_ei])
+                _d = float(dur[_ei]) if _ei < len(dur) else float("nan")
+                if not _np.isfinite(_d):
+                    continue
+                # Bitiş: Time to geçerliyse o, yoksa start + süre
+                if t_to_ns is not None and bool(t_to_ok[_ei]) and int(t_to_ns[_ei]) > _s_ns:
+                    _e_ns = int(t_to_ns[_ei])
+                else:
+                    _e_ns = _s_ns + int(round(_d * 60.0 * 1_000_000_000))
+                # 1) Uzun duruş tam-duruş kontrolü
+                if _d >= 10.0:
+                    _l = int(_np.searchsorted(_st, _s_ns, side="left"))
+                    _r = int(_np.searchsorted(_st, _e_ns, side="right"))
+                    if _r > _l and bool(_np.nanmax(_sp[_l:_r] > 50.0)):
+                        out[_ei] = False
+                        continue
+                # 2) Kısıtlı çalışma geçiş elemesi (bulunduğu 10 dk dilim)
+                if _sl is not None:
+                    _f0 = (_s_ns // 600_000_000_000) * 600_000_000_000
+                    _f1 = _f0 + 600_000_000_000
+                    _l2 = int(_np.searchsorted(_st, _f0, side="left"))
+                    _r2 = int(_np.searchsorted(_st, _f1, side="left"))
+                    if _r2 > _l2:
+                        _pw = _sp[_l2:_r2]
+                        _lm = _sl[_l2:_r2]
+                        _hit = (_pw > 50.0) & _np.isfinite(_lm) & (_lm > 50.0) & (_lm < 3000.0)
+                        if bool(_np.any(_hit)):
+                            out[_ei] = False
+        return out
+    except Exception:
+        return result
+
+
+def is_bird_migration_event_mask(df_event, df_scada=None):
+    """Kıyıköy çapraz-OEM manuel kuş göçü duruşlarını işaretleyen kanonik maske.
+
+    Yalnızca tam duruş adayları (Gamesa `Stop by OPC`, Vestas `Pause over
+    RCS 13`) değerlendirilir; kısmi derate/regülatör olayları asla aday olamaz.
+    Şartlar (tümü birlikte): göç ayları `{3,4,5,8,9,10}`, gündüz `07–19`,
+    `0 < süre <= 120 dk`, `±120 sn` penceresinde en az `3` Gamesa + `3`
+    Vestas birlikte başlangıcı (`O(N log N)` vektörel `searchsorted`).
+    Gerekli kolonlar yoksa veya tek OEM sahaysa tamamı False döner.
+    `df_scada` verilip `ActivePower_kW` varsa tam-duruş doğrulaması uygulanır;
+    `None` ise event-bazlı kural geriye dönük uyumlu çalışır.
+    """
+    import numpy as _np
+    import pandas as _pd
+
+    if df_event is None or getattr(df_event, "empty", True):
+        return _np.zeros(0, dtype=bool)
+    n = len(df_event)
+    if "Time from" not in df_event.columns or "Turbine" not in df_event.columns:
+        return _np.zeros(n, dtype=bool)
+    txt_col = "Event text" if "Event text" in df_event.columns else ("Event" if "Event" in df_event.columns else None)
+    if txt_col is None:
+        return _np.zeros(n, dtype=bool)
+    has_timeto = "Time to" in df_event.columns
+    has_dur = "Duration (Min)" in df_event.columns
+    if not has_timeto and not has_dur:
+        return _np.zeros(n, dtype=bool)
+    try:
+        txt_s = df_event[txt_col].fillna("").astype(str)
+        is_gamesa = txt_s.str.contains(_GAMESA_OPC_REGEX, na=False).to_numpy(dtype=bool)
+        is_vestas = txt_s.str.contains(_VESTAS_RCS13_REGEX, na=False).to_numpy(dtype=bool)
+        is_cand = is_gamesa | is_vestas
+        if not bool(is_cand.any()):
+            return _np.zeros(n, dtype=bool)
+        if not bool(is_gamesa.any()) or not bool(is_vestas.any()):
+            return _np.zeros(n, dtype=bool)
+
+        t_from = _pd.to_datetime(df_event["Time from"], errors="coerce")
+        if has_dur:
+            dur = _pd.to_numeric(df_event["Duration (Min)"], errors="coerce").to_numpy(dtype=float)
+            if has_timeto:
+                try:
+                    _t_to = _pd.to_datetime(df_event["Time to"], errors="coerce")
+                    _calc = (_t_to - t_from).dt.total_seconds().to_numpy(dtype=float) / 60.0
+                    _need = (~_np.isfinite(dur)) | (dur <= 0)
+                    _use = _need & _np.isfinite(_calc) & (_calc > 0)
+                    if bool(_use.any()):
+                        dur = dur.copy()
+                        dur[_use] = _calc[_use]
+                except Exception:
+                    pass
+        else:
+            _t_to = _pd.to_datetime(df_event["Time to"], errors="coerce")
+            dur = (_t_to - t_from).dt.total_seconds().to_numpy(dtype=float) / 60.0
+
+        months = t_from.dt.month.to_numpy(dtype=float)
+        hours = t_from.dt.hour.to_numpy(dtype=float)
+        month_ok = _np.array([(m in (3, 4, 5, 8, 9, 10)) for m in months], dtype=bool)
+        hour_ok = _np.isfinite(hours) & (hours >= 7) & (hours <= 19)
+        dur_ok = _np.isfinite(dur) & (dur > 0) & (dur <= 120.0)
+        eligible = is_cand & month_ok & hour_ok & dur_ok & t_from.notna().to_numpy(dtype=bool)
+        if not bool(eligible.any()):
+            return _np.zeros(n, dtype=bool)
+
+        elig_g = eligible & is_gamesa
+        elig_v = eligible & is_vestas
+        if not bool(elig_g.any()) or not bool(elig_v.any()):
+            return _np.zeros(n, dtype=bool)
+
+        t_ns = t_from.to_numpy(dtype="datetime64[ns]").astype("int64")
+        g_times = _np.sort(t_ns[elig_g])
+        v_times = _np.sort(t_ns[elig_v])
+        q = t_ns[eligible]
+        win = 120 * 1_000_000_000
+        cg = _np.searchsorted(g_times, q + win, side="right") - _np.searchsorted(g_times, q - win, side="left")
+        cv = _np.searchsorted(v_times, q + win, side="right") - _np.searchsorted(v_times, q - win, side="left")
+        sync_elig = (cg >= 3) & (cv >= 3)
+        result = _np.zeros(n, dtype=bool)
+        elig_idx = _np.flatnonzero(eligible)
+        result[elig_idx[sync_elig]] = True
+
+        if df_scada is not None and not getattr(df_scada, "empty", True) and "ActivePower_kW" in df_scada.columns:
+            try:
+                result = _apply_bird_scada_veto(df_event, df_scada, result, dur, t_from)
+            except Exception:
+                pass
+        return result
+    except Exception:
+        return _np.zeros(n, dtype=bool)
+
 
 
 def is_yat_dispatch_event_mask(df_event):
@@ -157,10 +389,26 @@ def is_yat_dispatch_event_mask(df_event):
     txt_s = df_event[txt_col].fillna("").astype(str)
     is_kadem1 = _kadem1_mask(cat_s, txt_s)
     if not is_utility_cat.any():
-        return is_explicit_yat | is_kadem1
+        _base = is_explicit_yat | is_kadem1
+    else:
+        is_yat_text = txt_s.str.contains(YAT_EVENT_TEXT_REGEX, na=False).to_numpy(dtype=bool)
+        _base = is_explicit_yat | (is_utility_cat & is_yat_text) | is_kadem1
 
-    is_yat_text = txt_s.str.contains(YAT_EVENT_TEXT_REGEX, na=False).to_numpy(dtype=bool)
-    return is_explicit_yat | (is_utility_cat & is_yat_text) | is_kadem1
+    # UTILITY EMRE AMADELİK KİLİDİ: Yarasa Koruması ve Kuş Göçü duruşları
+    # kesinlikle YAT sayılmaz (Down_Hours / Down_Loss ve Availability içinde kalır).
+    try:
+        _bat = _np.asarray(is_bat_shield_event_mask(df_event), dtype=bool)
+        if len(_bat) == len(_base) and bool(_bat.any()):
+            _base = _base & (~_bat)
+    except Exception:
+        pass
+    try:
+        _bird = _np.asarray(is_bird_migration_event_mask(df_event, df_scada=None), dtype=bool)
+        if len(_bird) == len(_base) and bool(_bird.any()):
+            _base = _base & (~_bird)
+    except Exception:
+        pass
+    return _base
 
 
 def _kadem1_mask(cat_s, txt_s):
@@ -187,14 +435,20 @@ def _kadem1_mask(cat_s, txt_s):
         return _np.zeros(n, dtype=bool)
 
 
-def split_utility_and_yat_categories(df_event):
-    """Grafik ve pasta kırılımı için YAT/RCS talimatı olaylarını ayrı kategoriye böler.
+def split_utility_and_yat_categories(df_event, df_scada=None):
+    """Grafik ve pasta kırılımı için YAT/RCS + çevresel kategori ayrımı yapar.
 
-    `is_yat_dispatch_event_mask` True olup `YAT_EXPLICIT_CATEGORIES` içinde OLMAYAN
-    satırlar (Utility, Owner, State, Diğer Türbin Duruşları içinden yakalanan kesin
-    YAT/RCS/OPC/ExternalCutOut kayıtları) `'YAT / RCS (Talimat)'` olarak etiketlenir;
-    şebeke gerilim/frekans/diğer `Utility` olayları `'Utility'` olarak kalır.
-    `YAT_EXPLICIT_CATEGORIES` üyeleri kendi açık kategori adını korur.
+    Öncelik sırası:
+      1. `YAT_EXPLICIT_CATEGORIES` kendi adını korur;
+         `(~explicit) & is_yat_dispatch_event_mask` → `'YAT / RCS (Talimat)'`.
+      2. Kalanlar içinden `is_bat_shield_event_mask` → `'Yarasa Koruması (Bat Shield)'`.
+      3. Kalanlar içinden `is_bird_migration_event_mask(df_event, df_scada)` →
+         `'Kuş Göçü Duruşu'`.
+      4. Diğer satırlar ham `Category` değerini korur (`Majör Komponent Hasarı`
+         dahil hiçbir majör/ariza kategorisi ezilmez).
+
+    Yarasa ve kuş duruşları Utility Emre Amadelik / Down hesaplarından
+    çıkarılmaz; yalnızca kırılım görünürlüğü için ayrıştırılır.
     """
     import numpy as _np
     import pandas as _pd
@@ -204,8 +458,31 @@ def split_utility_and_yat_categories(df_event):
 
     cat_out = df_event["Category"].astype(str).copy()
     is_yat = _np.asarray(is_yat_dispatch_event_mask(df_event), dtype=bool)
+    m_bat_assign = _np.zeros(len(cat_out), dtype=bool)
     if len(is_yat) == len(cat_out) and bool(is_yat.any()):
         is_explicit = cat_out.isin(YAT_EXPLICIT_CATEGORIES).to_numpy(dtype=bool)
-        cat_out.loc[(~is_explicit) & is_yat] = "YAT / RCS (Talimat)"
+        yat_assign = ((~is_explicit) & is_yat)
+        cat_out.loc[yat_assign] = "YAT / RCS (Talimat)"
+    else:
+        is_explicit = cat_out.isin(YAT_EXPLICIT_CATEGORIES).to_numpy(dtype=bool)
+        yat_assign = _np.zeros(len(cat_out), dtype=bool)
+    try:
+        is_bat = _np.asarray(is_bat_shield_event_mask(df_event), dtype=bool)
+        if len(is_bat) == len(cat_out) and bool(is_bat.any()):
+            rem = (~is_explicit) & (~yat_assign)
+            m_bat_assign = rem & is_bat
+            if bool(m_bat_assign.any()):
+                cat_out.loc[m_bat_assign] = BAT_SHIELD_CATEGORY
+    except Exception:
+        m_bat_assign = _np.zeros(len(cat_out), dtype=bool)
+    try:
+        is_bird = _np.asarray(is_bird_migration_event_mask(df_event, df_scada=df_scada), dtype=bool)
+        if len(is_bird) == len(cat_out) and bool(is_bird.any()):
+            rem2 = (~is_explicit) & (~yat_assign) & (~m_bat_assign)
+            m_bird = rem2 & is_bird
+            if bool(m_bird.any()):
+                cat_out.loc[m_bird] = BIRD_MIGRATION_CATEGORY
+    except Exception:
+        pass
     return cat_out
 
