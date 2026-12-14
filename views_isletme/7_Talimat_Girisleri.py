@@ -178,20 +178,21 @@ if not df_scope.empty:
     )
 
 # ==============================================================================
-# SEKME YAPISI (Majör giriş ekranı mimarisi): giriş ve liste/düzenleme ayrı.
+# YATAY SEKME YAPISI (yalnızca aktif sekme çalışır — gizli sekme yükü sıfır).
 # ==============================================================================
-tab_add, tab_list = st.tabs(
-    [
-        "➕ Yeni Talimat Ekle",
-        "📋 Kayıtlı Talimatlar & Düzenle",
-    ]
-)
+from theme import render_horizontal_tabs as _talimat_htabs
+_talimat_tab_labels = [
+    "➕ Yeni Talimat Ekle",
+    "📋 Kayıtlı Talimatlar & Düzenle",
+]
+_active_talimat_tab = _talimat_htabs(_talimat_tab_labels, key="talimat_active_tab")
+st.markdown("<div style='margin-bottom: 10px;'></div>", unsafe_allow_html=True)
 
 # ==============================================================================
 # ➕ YENİ TALİMAT EKLEME PANELİ — TÜM HÜCRELER TEK SATIRDA (SINGLE ROW ENTRY)
 # Sütunlar: Tarih | Talimat Tipi | Başlangıç Saati | Bitiş Saati | Talimat Süresi | Possible Power | KGÜP | OSOS Üretim | SAATLİK KAYIP | Açıklama
 # ==============================================================================
-with tab_add:
+if _active_talimat_tab == _talimat_tab_labels[0]:
     st.caption("Yeni operasyonel talimat kaydını buradan girin; kayıtlı talimatlar diğer sekmede listelenir ve düzenlenir.")
     yeni_sinir = float(st.session_state.get("_val_sinir", 0.0))
 
@@ -490,9 +491,7 @@ with tab_add:
             else:
                 st.error(f"❌ {msg}")
 
-st.markdown("<div style='margin-bottom: 10px;'></div>", unsafe_allow_html=True)
-
-with tab_list:
+elif _active_talimat_tab == _talimat_tab_labels[1]:
     # ==============================================================================
     # 📋 SİSTEMDE KAYITLI TALİMATLAR TABLOSU + TABLO ÜZERİNDEN DÜZENLEME
     # Sıralama: Tarih | Talimat Tipi | Başlangıç Saati | Bitiş Saati | Talimat Süresi | Possible Power | KGÜP | OSOS Üretim | SAATLİK KAYIP | Açıklama

@@ -266,18 +266,26 @@ def render(**kwargs):
         </div>
         """, unsafe_allow_html=True)
 
-    # Sekmeler
-    tab_yan_yana, tab_detay, tab_tablo, tab_cds = st.tabs([
+    # Ortak dönem seçenekleri (Sekme 2 ve Sekme 3 bağımsız erişir)
+    all_options = [p["code"] for p in all_periods]
+    all_labels = {p["code"]: f"{p['name']} ({p['type']})" for p in all_periods}
+    detay_def_idx = all_options.index(sec_ay_code) if sec_ay_code in all_options else 0
+
+    # Yatay Sekmeler (yalnızca aktif sekme çalışır)
+    from theme import render_horizontal_tabs as _era5_htabs
+    _era5_tab_labels = [
         f"📊 2A & 2B Yan Yana {kaynak_ad} Görünümü",
         "🔍 Tekil Detaylı Harita İnceleme",
         f"📋 81 İl & Portföy {kaynak_ad} Tablosu",
-        "📡 Copernicus CDS Entegrasyonu & Bilgi"
-    ])
+        "📡 Copernicus CDS Entegrasyonu & Bilgi",
+    ]
+    _active_era5_tab = _era5_htabs(_era5_tab_labels, key="era5_active_tab")
+    st.markdown("<div style='margin-bottom: 10px;'></div>", unsafe_allow_html=True)
 
     # ==========================================================================
     # SEKME 1: 2A & 2B YAN YANA BÜLTEN GÖRÜNÜMÜ (RÜZGAR VEYA GÜNEŞ)
     # ==========================================================================
-    with tab_yan_yana:
+    if _active_era5_tab == _era5_tab_labels[0]:
         m_2a = calculate_portfolio_metrics(sec_ay_code, kaynak=kaynak_kod)
         m_2b = calculate_portfolio_metrics(sec_ytd_code, kaynak=kaynak_kod)
         sel_month_name = month_labels.get(sec_ay_code, sec_ay_code)
@@ -380,13 +388,9 @@ def render(**kwargs):
     # ==========================================================================
     # SEKME 2: TEKİL DETAYLI HARİTA İNCELEME
     # ==========================================================================
-    with tab_detay:
+    elif _active_era5_tab == _era5_tab_labels[1]:
         c_sel_d1, c_sel_d2, c_sel_d3 = st.columns([3.5, 2.5, 3.0])
         with c_sel_d1:
-            all_options = [p["code"] for p in all_periods]
-            all_labels = {p["code"]: f"{p['name']} ({p['type']})" for p in all_periods}
-            detay_def_idx = all_options.index(sec_ay_code) if sec_ay_code in all_options else 0
-            
             donem_key_detay = st.selectbox(
                 "Haritada İncelemek İstediğiniz Dönem:",
                 options=all_options,
@@ -455,7 +459,7 @@ def render(**kwargs):
     # ==========================================================================
     # SEKME 3: 81 İL & PORTFÖY SAPMA SIRALAMA TABLOSU
     # ==========================================================================
-    with tab_tablo:
+    elif _active_era5_tab == _era5_tab_labels[2]:
         c_tbl_sel, c_tbl_down1, c_tbl_down2 = st.columns([4.0, 2.5, 2.5])
         with c_tbl_sel:
             tbl_donem_key = st.selectbox(
@@ -500,21 +504,28 @@ def render(**kwargs):
                 width="stretch"
             )
         with c_tbl_down2:
-            xl_buf = io.BytesIO()
-            with pd.ExcelWriter(xl_buf, engine='openpyxl') as writer:
-                df_display.to_excel(writer, index=False, sheet_name=f"{kaynak_kod}_{tbl_donem_key}"[:31])
-            st.download_button(
-                "📊 Tabloyu Excel Olarak İndir",
-                data=xl_buf.getvalue(),
-                file_name=f"era5_{kaynak_kod}_sapma_{tbl_donem_key}.xlsx",
-                mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-                width="stretch"
-            )
+            _e5_sig = (str(kaynak_kod), str(tbl_donem_key), int(len(df_display)))
+            _e5_ready = st.session_state.get("_era5_xlsx_payload")
+            if _e5_ready is not None and _e5_ready[0] == _e5_sig:
+                st.download_button(
+                    "📊 Tabloyu Excel Olarak İndir",
+                    data=_e5_ready[1],
+                    file_name=f"era5_{kaynak_kod}_sapma_{tbl_donem_key}.xlsx",
+                    mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                    width="stretch",
+                    key="btn_era5_xlsx_dl",
+                )
+            elif st.button("📊 Excel Dosyasını Hazırla", width="stretch", key="btn_era5_xlsx_prep"):
+                xl_buf = io.BytesIO()
+                with pd.ExcelWriter(xl_buf, engine='openpyxl') as writer:
+                    df_display.to_excel(writer, index=False, sheet_name=f"{kaynak_kod}_{tbl_donem_key}"[:31])
+                st.session_state["_era5_xlsx_payload"] = (_e5_sig, xl_buf.getvalue())
+                st.rerun()
 
     # ==========================================================================
     # SEKME 4: COPERNICUS CDS ENTEGRASYONU VE BİLGİ
     # ==========================================================================
-    with tab_cds:
+    elif _active_era5_tab == _era5_tab_labels[3]:
         st.markdown(r"""
         ### 🌐 ECMWF Copernicus Climate Data Store (CDS) - Rüzgar & Güneş Reanalysis
         Bu platform, Avrupa Birliği **Copernicus İklim Değişikliği Servisi (C3S)** tarafından yayınlanan 

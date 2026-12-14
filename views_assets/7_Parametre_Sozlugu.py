@@ -95,17 +95,23 @@ def render():
                 st.success(f"✅ {len(counts)} sütun kaydedildi! Tüm ekranlardaki açılır listeler artık güncel değerlerden besleniyor.")
                 st.rerun()
         with col_s2:
-            buf = io.BytesIO()
-            with pd.ExcelWriter(buf, engine="openpyxl") as writer:
-                df_matrix.to_excel(writer, index=False, sheet_name="ParametreSozlugu")
-            st.download_button(
-                "📥 Matrisi Excel İndir (.xlsx)",
-                data=buf.getvalue(),
-                file_name="Parametre_Acilir_Liste_Sozlugu.xlsx",
-                mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-                width="stretch",
-                key="lkp_dl_xlsx",
-            )
+            _lkp_sig = (int(len(df_matrix)), tuple(df_matrix.columns.tolist()))
+            _lkp_ready = st.session_state.get("_lkp_xlsx_payload")
+            if _lkp_ready is not None and _lkp_ready[0] == _lkp_sig:
+                st.download_button(
+                    "📥 Matrisi Excel İndir (.xlsx)",
+                    data=_lkp_ready[1],
+                    file_name="Parametre_Acilir_Liste_Sozlugu.xlsx",
+                    mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                    width="stretch",
+                    key="lkp_dl_xlsx",
+                )
+            elif st.button("📊 Matris Excel'ini Hazırla", width="stretch", key="lkp_prep_xlsx"):
+                buf = io.BytesIO()
+                with pd.ExcelWriter(buf, engine="openpyxl") as writer:
+                    df_matrix.to_excel(writer, index=False, sheet_name="ParametreSozlugu")
+                st.session_state["_lkp_xlsx_payload"] = (_lkp_sig, buf.getvalue())
+                st.rerun()
 
         with st.expander("➕ Yeni Parametre Sütunu (Kategori) Ekle veya Excel'den Matris Yükle", expanded=False):
             nc1, nc2, nc3 = st.columns([1.5, 2.0, 1.0])

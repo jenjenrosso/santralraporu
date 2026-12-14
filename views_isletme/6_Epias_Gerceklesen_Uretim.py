@@ -444,19 +444,22 @@ def render():
 
     st.markdown("<div style='margin-bottom: 20px;'></div>", unsafe_allow_html=True)
 
-    # 5. Sekmeli Detay Görünümü
-    tab_trend, tab_dist, tab_diurnal, tab_saros, tab_data = st.tabs([
+    # 5. Yatay Sekmeli Detay Görünümü (yalnızca aktif sekme çalışır)
+    from theme import render_horizontal_tabs as _epias_htabs
+    _epias_tab_labels = [
         "📈 Üretim Zaman Serisi & Kırılım",
         "🏢 Santral Karşılaştırma Matrisi",
         "⏰ 24 Saatlik Üretim Profili",
         "☀️ Saros Hibrit (RES + GES) Analizi",
-        "📋 Veri Tablosu & Excel Aktarımı"
-    ])
+        "📋 Veri Tablosu & Excel Aktarımı",
+    ]
+    _active_epias_tab = _epias_htabs(_epias_tab_labels, key="epias_active_tab")
+    st.markdown("<div style='margin-bottom: 10px;'></div>", unsafe_allow_html=True)
 
     # -------------------------------------------------------------
     # SEKME 1: Zaman Serisi Üretim Grafiği
     # -------------------------------------------------------------
-    with tab_trend:
+    if _active_epias_tab == _epias_tab_labels[0]:
         st.markdown("#### 📊 Gerçekleşen Üretim Akışı")
         col_t1, col_t2 = st.columns([1.4, 2.6])
         with col_t2:
@@ -582,7 +585,7 @@ def render():
     # -------------------------------------------------------------
     # SEKME 2: Santral Karşılaştırma Matrisi
     # -------------------------------------------------------------
-    with tab_dist:
+    elif _active_epias_tab == _epias_tab_labels[1]:
         st.markdown("#### 🏢 Santral Bazlı Toplam Üretim Sıralaması")
         plant_summary = df_filtered.groupby("Plant_Key").agg(
             Toplam_GWh=("Generation_MWh", lambda s: s.sum() / 1000),
@@ -635,7 +638,7 @@ def render():
     # -------------------------------------------------------------
     # SEKME 3: 24 Saatlik Üretim Profili
     # -------------------------------------------------------------
-    with tab_diurnal:
+    elif _active_epias_tab == _epias_tab_labels[2]:
         st.markdown("#### ⏰ Gün İçi 24 Saatlik Ortalama Üretim Deseni (00:00 - 23:00)")
         st.caption("Bu grafik, günün hangi saatlerinde rüzgar ve güneş üretiminin yoğunlaştığını ortaya koyar.")
 
@@ -706,7 +709,7 @@ def render():
     # -------------------------------------------------------------
     # SEKME 4: Saros Hibrit RES + GES Özel İnceleme
     # -------------------------------------------------------------
-    with tab_saros:
+    elif _active_epias_tab == _epias_tab_labels[3]:
         st.markdown("#### ☀️ Saros Hibrit Santrali (RES + Yardımcı Kaynak GES) Analizi")
         df_saros = df_raw[df_raw["Plant_Key"] == "9 - Saros WPP"].copy()
 
@@ -764,7 +767,7 @@ def render():
     # -------------------------------------------------------------
     # SEKME 5: Veri Tablosu & Excel/CSV Dışa Aktarımı
     # -------------------------------------------------------------
-    with tab_data:
+    elif _active_epias_tab == _epias_tab_labels[4]:
         st.markdown("#### 📋 Saatlik Kayıtlar ve Dışa Aktarım")
         st.caption(f"Seçilen kriterlere göre filtrelenmiş toplam **{len(df_filtered):,}** kayıt listelenmektedir.")
 
@@ -776,7 +779,7 @@ def render():
 
         col_d1, col_d2, col_d3 = st.columns([2, 1, 1])
 
-        # CSV İndirme
+        # CSV İndirme (yalnızca bu sekme açıkken)
         with col_d2:
             csv_data = df_table.to_csv(index=False).encode('utf-8-sig')
             st.download_button(
@@ -787,24 +790,34 @@ def render():
                 width="stretch"
             )
 
-        # Excel İndirme
+        # Excel İndirme (İsteğe bağlı / Lazy — her yenilemede 100k satır openpyxl yazılmaz)
         with col_d3:
-            excel_buffer = io.BytesIO()
-            # Hızlı Excel export (ilk 100.000 satır veya tamamı)
-            df_export = df_table.head(100_000).copy()
-            # Excel timezone desteklemez; timezone-aware kolonları tz-unaware yap
-            for col in df_export.select_dtypes(include=["datetimetz"]).columns:
-                df_export[col] = df_export[col].dt.tz_localize(None)
-            with pd.ExcelWriter(excel_buffer, engine="openpyxl") as writer:
-                df_export.to_excel(writer, index=False, sheet_name="EPİAŞ_Üretim")
-            excel_buffer.seek(0)
-            st.download_button(
-                label="📊 Excel Olarak İndir (.xlsx)",
-                data=excel_buffer,
-                file_name=f"epias_uretim_{start_date_input}_{end_date_input}.xlsx",
-                mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-                width="stretch"
+            _ep_xl_sig = (
+                int(len(df_table)),
+                str(start_date_input),
+                str(end_date_input),
+                round(float(df_table["Generation_MWh"].sum()), 2) if not df_table.empty else 0.0,
             )
+            _ep_xl_ready = st.session_state.get("_epias_xlsx_payload")
+            if _ep_xl_ready is not None and _ep_xl_ready[0] == _ep_xl_sig:
+                st.download_button(
+                    label="📊 Excel Olarak İndir (.xlsx)",
+                    data=_ep_xl_ready[1],
+                    file_name=f"epias_uretim_{start_date_input}_{end_date_input}.xlsx",
+                    mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                    width="stretch",
+                    key="btn_epias_xlsx_dl",
+                )
+            elif st.button("📊 Excel Dosyasını Hazırla", width="stretch", key="btn_epias_xlsx_prep"):
+                with st.spinner("Excel dosyası hazırlanıyor..."):
+                    excel_buffer = io.BytesIO()
+                    df_export = df_table.head(100_000).copy()
+                    for col in df_export.select_dtypes(include=["datetimetz"]).columns:
+                        df_export[col] = df_export[col].dt.tz_localize(None)
+                    with pd.ExcelWriter(excel_buffer, engine="openpyxl") as writer:
+                        df_export.to_excel(writer, index=False, sheet_name="EPİAŞ_Üretim")
+                    st.session_state["_epias_xlsx_payload"] = (_ep_xl_sig, excel_buffer.getvalue())
+                st.rerun()
 
         # Ekranda Gösterilen Tablo
         st.dataframe(

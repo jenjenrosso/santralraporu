@@ -399,50 +399,45 @@ def render(**kwargs):
 
         file_tag = "EventLog" if is_event else "SCADA"
         excel_limit = 1_048_000
+        _ed_sig = (str(safe_plant), file_tag, int(len(export_df)), tuple(export_df.columns.tolist()))
+        _ed_ready = st.session_state.get("_editor_export_payload")
 
-        if len(export_df) > excel_limit:
-            # Excel sınırını aşan büyük veri setleri için CSV indirme
-            csv_bytes = export_df.to_csv(index=False).encode('utf-8-sig')
-            st.download_button(
-                label=f"📥 Büyük Veri CSV İndir ({len(export_df):,} satır)",
-                data=csv_bytes,
-                file_name=f"{safe_plant}_{file_tag}_NihaiVeri_{datetime.date.today().strftime('%Y%m%d')}.csv",
-                mime="text/csv",
-                width="stretch",
-                key="btn_download_edited_csv",
-                help="Satır sayısı Excel sınırını (1.048.576) aştığı için güvenli CSV formatında sunulmuştur."
-            )
-        else:
-            excel_bytes = None
-            if not export_df.empty:
-                try:
-                    output_io = io.BytesIO()
-                    with pd.ExcelWriter(output_io, engine='openpyxl') as writer:
-                        export_df.to_excel(writer, index=False, sheet_name="Nihai_Veri")
-                    excel_bytes = output_io.getvalue()
-                except Exception as ex_xl:
-                    logger.warning(f"Excel export hatası, CSV yedeğe geçiliyor: {ex_xl}")
-                    excel_bytes = None
-
-            if excel_bytes:
+        if _ed_ready is not None and _ed_ready[0] == _ed_sig:
+            _ed_kind, _ed_bytes = _ed_ready[1], _ed_ready[2]
+            if _ed_kind == "xlsx":
                 st.download_button(
                     label="📥 Excel Olarak İndir",
-                    data=excel_bytes,
+                    data=_ed_bytes,
                     file_name=f"{safe_plant}_{file_tag}_NihaiVeri_{datetime.date.today().strftime('%Y%m%d')}.xlsx",
                     mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
                     width="stretch",
                     key="btn_download_edited_excel"
                 )
             else:
-                csv_bytes = export_df.to_csv(index=False).encode('utf-8-sig')
                 st.download_button(
-                    label="📥 CSV Olarak İndir",
-                    data=csv_bytes,
+                    label=f"📥 CSV Olarak İndir ({len(export_df):,} satır)",
+                    data=_ed_bytes,
                     file_name=f"{safe_plant}_{file_tag}_NihaiVeri_{datetime.date.today().strftime('%Y%m%d')}.csv",
                     mime="text/csv",
                     width="stretch",
-                    key="btn_download_edited_csv_fallback"
+                    key="btn_download_edited_csv"
                 )
+        elif st.button("📊 İndirme Dosyasını Hazırla", width="stretch", key="btn_prep_edited_export"):
+            with st.spinner("İndirme dosyası hazırlanıyor..."):
+                if len(export_df) > excel_limit or export_df.empty:
+                    _b = export_df.to_csv(index=False).encode('utf-8-sig')
+                    st.session_state["_editor_export_payload"] = (_ed_sig, "csv", _b)
+                else:
+                    try:
+                        output_io = io.BytesIO()
+                        with pd.ExcelWriter(output_io, engine='openpyxl') as writer:
+                            export_df.to_excel(writer, index=False, sheet_name="Nihai_Veri")
+                        st.session_state["_editor_export_payload"] = (_ed_sig, "xlsx", output_io.getvalue())
+                    except Exception as ex_xl:
+                        logger.warning(f"Excel export hatası, CSV yedeğe geçiliyor: {ex_xl}")
+                        _b = export_df.to_csv(index=False).encode('utf-8-sig')
+                        st.session_state["_editor_export_payload"] = (_ed_sig, "csv", _b)
+            st.rerun()
 
     with c_btn3:
         if st.button("🔄 Orijinal Veriye Dön", width="stretch", key="btn_reset_editor_data"):

@@ -454,22 +454,28 @@ def render_action_performance_tab(actions, plants_in_acts=None, all_companies=No
     col_rep_btn, _ = st.columns([2, 2])
     with col_rep_btn:
         if comp_list or pers_list:
-            perf_buffer = io.BytesIO()
-            with pd.ExcelWriter(perf_buffer, engine='openpyxl') as writer:
-                if c_table_rows:
-                    pd.DataFrame(c_table_rows).to_excel(writer, index=False, sheet_name='Sirket_Performans_Karnesi')
-                if p_table_rows:
-                    pd.DataFrame(p_table_rows).to_excel(writer, index=False, sheet_name='Kisi_Performans_Karnesi')
-                if bn_rows:
-                    pd.DataFrame(bn_rows).to_excel(writer, index=False, sheet_name='Geciken_Kritik_Aksiyonlar')
-                    
-            st.download_button(
-                label="📊 Çözüm & SLA Performans Raporunu İndir (Excel Çıktısı)",
-                data=perf_buffer.getvalue(),
-                file_name=f"Santral_Cozum_Performansi_SLA_Raporu_{datetime.now().strftime('%Y%m%d')}.xlsx",
-                mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-                width="stretch",
-                type="primary"
-            )
+            _ap_sig = (len(c_table_rows), len(p_table_rows), len(bn_rows))
+            _ap_ready = st.session_state.get("_action_perf_xlsx_payload")
+            if _ap_ready is not None and _ap_ready[0] == _ap_sig:
+                st.download_button(
+                    label="📊 Çözüm & SLA Performans Raporunu İndir (Excel Çıktısı)",
+                    data=_ap_ready[1],
+                    file_name=f"Santral_Cozum_Performansi_SLA_Raporu_{datetime.now().strftime('%Y%m%d')}.xlsx",
+                    mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                    width="stretch",
+                    type="primary",
+                    key="btn_action_perf_xlsx_dl",
+                )
+            elif st.button("📊 Çözüm & SLA Excel Raporunu Hazırla", width="stretch", type="primary", key="btn_action_perf_xlsx_prep"):
+                perf_buffer = io.BytesIO()
+                with pd.ExcelWriter(perf_buffer, engine='openpyxl') as writer:
+                    if c_table_rows:
+                        pd.DataFrame(c_table_rows).to_excel(writer, index=False, sheet_name='Sirket_Performans_Karnesi')
+                    if p_table_rows:
+                        pd.DataFrame(p_table_rows).to_excel(writer, index=False, sheet_name='Kisi_Performans_Karnesi')
+                    if bn_rows:
+                        pd.DataFrame(bn_rows).to_excel(writer, index=False, sheet_name='Geciken_Kritik_Aksiyonlar')
+                st.session_state["_action_perf_xlsx_payload"] = (_ap_sig, perf_buffer.getvalue())
+                st.rerun()
         else:
             st.caption("Excel çıktısı oluşturmak için sistemde kayıtlı aksiyon verisi bulunmalıdır.")

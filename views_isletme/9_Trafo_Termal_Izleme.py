@@ -32,13 +32,16 @@ def render():
     user = st.session_state.get("user", {}) or {}
     username = user.get("username", "sistem")
 
-    tab_fleet, tab_detail, tab_integrated, tab_quality, tab_ingest = st.tabs([
+    from theme import render_horizontal_tabs as _thm_htabs
+    _thm_tab_labels = [
         "🌡️ Filo Termal Sağlık Matrisi",
         "📈 Trafo Detay & Faz Farkı",
         "⚡ Üretim & Ortam Entegre Analizi",
         "🩺 Veri Kalitesi & Sensör Sağlığı",
         "📥 Termal CSV İçe Aktar / Yenile",
-    ])
+    ]
+    _active_thm_tab = _thm_htabs(_thm_tab_labels, key="thermal_active_tab")
+    st.markdown("<div style='margin-bottom: 10px;'></div>", unsafe_allow_html=True)
 
     has_data = repo.has_thermal_data()
     df_daily = svc.load_daily_cached() if has_data else pd.DataFrame()
@@ -52,9 +55,9 @@ def render():
             df_daily = df_daily[df_daily["thermal_key"].astype(str).isin(allowed_tkeys)]
 
     # ==================================================================
-    # TAB 4: VERİ YÜKLEME / YENİLEME (İlk açılışta veri yoksa yönlendirir)
+    # TAB 5: VERİ YÜKLEME / YENİLEME (İlk açılışta veri yoksa yönlendirir)
     # ==================================================================
-    with tab_ingest:
+    if _active_thm_tab == _thm_tab_labels[4]:
         if not can_see_all:
             st.warning("⛔ Termal CSV içe aktarma yalnızca tüm sahaları görme yetkisi olan kullanıcılara açıktır. Bu dosya tüm filonun ortak parquet'ini günceller.")
             st.info("ℹ️ Kendi sahanıza ait termal görüntüleme sekmelerini kullanmaya devam edebilirsiniz.")
@@ -83,16 +86,10 @@ def render():
                         log_activity("İşletme & Operasyon", "Trafo Termal İzleme", "CSV Yükleme", "📥 Termal CSV Yükleme", f"{stats['rows_15m']} satır")
                         st.success(f"✅ {stats['rows_15m']:,} satır işlendi.")
                         st.rerun()
+        return
 
     if not has_data or df_daily.empty:
-        with tab_fleet:
-            st.info("ℹ️ Henüz işlenmiş termal veri yok. Sağdaki **📥 Termal CSV İçe Aktar / Yenile** sekmesinden tek tıkla veriyi içeri alabilirsiniz.")
-        with tab_detail:
-            st.info("ℹ️ Önce termal veriyi içe aktarın.")
-        with tab_integrated:
-            st.info("ℹ️ Önce termal veriyi içe aktarın.")
-        with tab_quality:
-            st.info("ℹ️ Önce termal veriyi içe aktarın.")
+        st.info("ℹ️ Henüz işlenmiş termal veri yok. Yukarıdaki **📥 Termal CSV İçe Aktar / Yenile** sekmesinden tek tıkla veriyi içeri alabilirsiniz.")
         return
 
     min_d = str(df_daily["tarih"].min())
@@ -102,7 +99,7 @@ def render():
     # ==================================================================
     # TAB 1: FİLO TERMAL SAĞLIK MATRİSİ
     # ==================================================================
-    with tab_fleet:
+    if _active_thm_tab == _thm_tab_labels[0]:
         f1, f2 = st.columns(2)
         with f1:
             d_start = st.date_input(
@@ -180,7 +177,7 @@ def render():
     # ==================================================================
     # TAB 2: TRAFO DETAY & FAZ DENGESİZLİĞİ
     # ==================================================================
-    with tab_detail:
+    elif _active_thm_tab == _thm_tab_labels[1]:
         keys = sorted(df_daily["thermal_key"].astype(str).unique().tolist())
         dc1, dc2, dc3 = st.columns([1.4, 1.0, 1.0])
         with dc1:
@@ -232,13 +229,13 @@ def render():
     # ==================================================================
     # TAB 3: ÜRETİM & ORTAM SICAKLIĞI ENTEGRE ANALİZİ
     # ==================================================================
-    with tab_integrated:
+    elif _active_thm_tab == _thm_tab_labels[2]:
         render_integrated_thermal_tab(df_daily, min_d, max_d, default_start)
 
     # ==================================================================
     # TAB 4: VERİ KALİTESİ & SENSÖR SAĞLIĞI
     # ==================================================================
-    with tab_quality:
+    elif _active_thm_tab == _thm_tab_labels[3]:
         render_section_header("🩺 Sensör & Kamera Kanal Kalite Dağılımı (01.08.2026 Sonrası Sağlıklı Dönem)")
         df_q_src = df_daily[df_daily["tarih"] >= default_start] if default_start else df_daily
         q_grp = df_q_src.groupby("thermal_key", observed=True).agg(
@@ -250,9 +247,13 @@ def render():
         q_grp.columns = ["Trafo (Termal Anahtar)", "Toplam Kayıt", "Geçerli Kayıt (OK)", "Geçerli (%)", "Geçersiz / Eksik (%)"]
         st.dataframe(q_grp.sort_values("Geçerli (%)"), width="stretch", hide_index=True)
 
-        if not series_df.empty and not qual_df.empty:
-            st.markdown(f"**Seçili Trafo (`{sel_tk}`) Kanal Bazlı Kalite Bayrakları:**")
-            st.dataframe(qual_df, width="stretch", hide_index=True)
+        _q_keys = sorted(df_daily["thermal_key"].astype(str).unique().tolist())
+        if _q_keys:
+            _q_tk = st.selectbox("Kanal Bazlı Kalite Bayrakları — Trafo Seçin", _q_keys, key="thm_qual_tk")
+            _, _, _q_df = svc.get_transformer_detail_series(_q_tk, default_start, max_d)
+            if not _q_df.empty:
+                st.markdown(f"**Seçili Trafo (`{_q_tk}`) Kanal Bazlı Kalite Bayrakları:**")
+                st.dataframe(_q_df, width="stretch", hide_index=True)
 
 
 if __name__ == "__main__":
