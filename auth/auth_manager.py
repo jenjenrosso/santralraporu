@@ -296,24 +296,41 @@ def authenticate_user(identifier: str, password: str, users: dict) -> tuple[bool
 
 from theme import get_logo_base64
 
+_AUTH_ASSET_CACHE: dict = {}
+
+
+def _cached_b64_file(path: str):
+    if not path or not os.path.exists(path):
+        return None
+    try:
+        st_res = os.stat(path)
+        sig = (os.path.abspath(path), st_res.st_mtime_ns, st_res.st_size)
+    except OSError:
+        return None
+    ent = _AUTH_ASSET_CACHE.get(sig[0])
+    if ent is not None and ent[0] == sig:
+        return ent[1]
+    try:
+        with open(path, "rb") as f:
+            val = base64.b64encode(f.read()).decode("utf-8")
+        _AUTH_ASSET_CACHE[sig[0]] = (sig, val)
+        return val
+    except Exception:
+        return None
+
+
 def get_bg_base64():
-    bg_path = "assets/login_bg.jpg"
-    if os.path.exists(bg_path):
-        with open(bg_path, "rb") as f:
-            return base64.b64encode(f.read()).decode("utf-8")
-    return None
+    return _cached_b64_file("assets/login_bg.jpg")
+
 
 def get_app_logo_base64():
     """Uygulamaya ozel logo (acilis animasyonunda kullanilir).
     Once ventiq yatay PNG, yoksa SVG yedegi doner. (mime, base64) dondurur."""
     for aday, mime in (("assets/borusan_enbw_logo.jpg", "image/jpeg"),
                        (os.path.join(os.getcwd(), "assets", "borusan_enbw_logo.jpg"), "image/jpeg")):
-        if os.path.exists(aday):
-            try:
-                with open(aday, "rb") as f:
-                    return mime, base64.b64encode(f.read()).decode("utf-8")
-            except Exception:
-                pass
+        b64 = _cached_b64_file(aday)
+        if b64:
+            return mime, b64
     return None, None
 
 def render_login_overlay(users: dict):

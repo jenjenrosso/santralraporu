@@ -1089,25 +1089,170 @@ def _source_fingerprint(objects) -> str:
     return h.hexdigest()[:12]
 
 
+_SCHEMA_SIG_CACHE: dict = {}
+_STATIC_PROV_HASHES: dict = {}
+_PLANT_CURT_SIG_CACHE: dict = {"sig": None, "map": {}}
+_PLANT_MAJOR_SIG_CACHE: dict = {"sig": None, "map": {}}
+
+
+def _stat_sig(path: str):
+    try:
+        st_res = os.stat(path)
+        return (os.path.abspath(path), st_res.st_mtime_ns, st_res.st_size)
+    except OSError:
+        return (str(path), None, None)
+
+
+def _norm_plant_sig_key(name) -> str:
+    s = str(name or "").strip()
+    if not s:
+        return ""
+    tr = str.maketrans({
+        "İ": "i", "I": "i", "ı": "i",
+        "Ğ": "g", "ğ": "g",
+        "Ü": "u", "ü": "u",
+        "Ş": "s", "ş": "s",
+        "Ö": "o", "ö": "o",
+        "Ç": "c", "ç": "c",
+    })
+    return s.translate(tr).lower().replace("\u0307", "").strip()
+
+
+def _plant_curtailment_signature(plant_name: str, curt_path: str) -> str:
+    """Ortak `curtailment_intervals.parquet` içinden YALNIZCA ilgili santralin
+    satırlarına ait kararlı içerik imzasını döndürür (dosya mtime önbellekli).
+
+    Böylece A santraline yeni talimat eklendiğinde B santralinin günlük özeti
+    bayatlamaz; yalnızca A santralinin imzası değişir.
+    """
+    import hashlib
+    if not curt_path or not os.path.exists(curt_path):
+        return "empty"
+    sig = _stat_sig(curt_path)
+    if _PLANT_CURT_SIG_CACHE["sig"] != sig:
+        sheet_map: dict = {}
+        try:
+            import pyarrow.parquet as pq
+            avail = set(pq.ParquetFile(curt_path).schema.names)
+            want = [
+                c for c in (
+                    "sheet_name", "start_dt", "end_dt", "talimat_turu",
+                    "saatlik_kayip_mwh", "kgup_mwh", "yat_talimati_mwh",
+                    "enerji_ticaret_curtailment_mwh",
+                )
+                if c in avail
+            ]
+            if "sheet_name" in want:
+                df_c = pd.read_parquet(curt_path, columns=want, use_threads=False)
+                if not df_c.empty:
+                    df_c["_sk"] = df_c["sheet_name"].map(_norm_plant_sig_key)
+                    val_cols = [c for c in want if c != "sheet_name"]
+                    for sk, grp in df_c.groupby("_sk", sort=False):
+                        if not sk:
+                            continue
+                        g_sort = grp.sort_values(val_cols[:2] if len(val_cols) >= 2 else val_cols, kind="mergesort")
+                        h = hashlib.sha1()
+                        for row in g_sort[val_cols].itertuples(index=False, name=None):
+                            h.update(repr(row).encode("utf-8"))
+                        sheet_map[sk] = h.hexdigest()[:12]
+        except Exception as exc:
+            logger.debug("Santral curtailment imzasi hesaplanamadi: %s", exc)
+            return f"err:{sig[1]}"
+        _PLANT_CURT_SIG_CACHE["sig"] = sig
+        _PLANT_CURT_SIG_CACHE["map"] = sheet_map
+
+    p_norm = _norm_plant_sig_key(plant_name)
+    if not p_norm:
+        return "empty"
+    smap = _PLANT_CURT_SIG_CACHE["map"]
+    hits = [smap[sk] for sk in sorted(smap) if sk and (sk in p_norm or p_norm in sk)]
+    if not hits:
+        return "empty"
+    if len(hits) == 1:
+        return hits[0]
+    return hashlib.sha1("|".join(hits).encode("utf-8")).hexdigest()[:12]
+
+
+def _plant_major_signature(plant_name: str, db_path: str) -> str:
+    """Ortak `major_downtimes.db` (WAL dahil) içinden YALNIZCA ilgili santralin
+    kayıtlarına ait kararlı içerik imzasını döndürür (dosya+WAL mtime önbellekli).
+    """
+    import hashlib
+    if not db_path or not os.path.exists(db_path):
+        return "empty"
+    sig = (_stat_sig(db_path), _stat_sig(db_path + "-wal"))
+    if _PLANT_MAJOR_SIG_CACHE["sig"] != sig:
+        pmap: dict = {}
+        try:
+            import sqlite3
+            conn = sqlite3.connect(str(db_path), timeout=5.0)
+            try:
+                cur = conn.execute(
+                    "SELECT plant_id, turbine, start_ts, end_ts, is_ongoing, "
+                    "event_type, power_limit_kw, manual_lost_kwh, computed_lost_kwh, "
+                    "status, updated_at FROM major_downtimes ORDER BY id"
+                )
+                rows_by_p: dict = {}
+                for r in cur.fetchall():
+                    pk = _norm_plant_sig_key(r[0])
+                    if not pk:
+                        continue
+                    rows_by_p.setdefault(pk, []).append(r[1:])
+                for pk, rlist in rows_by_p.items():
+                    h = hashlib.sha1()
+                    for row in rlist:
+                        h.update(repr(row).encode("utf-8"))
+                    pmap[pk] = h.hexdigest()[:12]
+            finally:
+                conn.close()
+        except Exception as exc:
+            logger.debug("Santral major imzasi hesaplanamadi: %s", exc)
+            return f"err:{sig[0][1]}:{sig[1][1]}"
+        _PLANT_MAJOR_SIG_CACHE["sig"] = sig
+        _PLANT_MAJOR_SIG_CACHE["map"] = pmap
+
+    p_norm = _norm_plant_sig_key(plant_name)
+    if not p_norm:
+        return "empty"
+    pmap = _PLANT_MAJOR_SIG_CACHE["map"]
+    if p_norm in pmap:
+        return pmap[p_norm]
+    hits = [pmap[pk] for pk in sorted(pmap) if pk and (pk in p_norm or p_norm in pk)]
+    if not hits:
+        return "empty"
+    if len(hits) == 1:
+        return hits[0]
+    return hashlib.sha1("|".join(hits).encode("utf-8")).hexdigest()[:12]
+
+
 def scada_schema_signature(scada_path: str) -> str:
-    """SCADA kolon listesinin parmak izi.
+    """SCADA kolon listesinin parmak izi (dosya mtime önbellekli).
 
     wideclean gibi kolon kaldirma/yeniden adlandirma islemleri, veri dosyasinin
     mtime'i disinda HESAP SEMANTIGINI de degistirir; bu imza onu yakalar.
     """
     import hashlib
+    if not scada_path:
+        return "unknown"
+    sig = _stat_sig(scada_path)
+    ent = _SCHEMA_SIG_CACHE.get(sig[0])
+    if ent is not None and ent[0] == sig:
+        return ent[1]
     try:
         import pyarrow.parquet as pq
         names = list(pq.ParquetFile(scada_path).schema.names)
     except Exception:
         return "unknown"
-    return hashlib.sha1("|".join(names).encode("utf-8")).hexdigest()[:12]
+    val = hashlib.sha1("|".join(names).encode("utf-8")).hexdigest()[:12]
+    _SCHEMA_SIG_CACHE[sig[0]] = (sig, val)
+    return val
 
 
 # Okuma sirasinda karsilastirilan damgalar. pc_map/curves/meta hash'leri bilincli
 # olarak YOK: onlar cagri argumanlarina bagli ve zaten dep_mtime ile korunuyor;
 # karsilastirmaya katilirlarsa onbellek her cagrida gereksiz yeniden uretilir.
 PROVENANCE_COMPARE_KEYS = ("code_hash", "deps_hash", "schema_hash")
+PROVENANCE_SHARED_PLANT_KEYS = ("plant_curt_hash", "plant_major_hash")
 
 
 def provenance_mismatch(cached_prov, current_prov) -> list:
@@ -1122,18 +1267,35 @@ def provenance_mismatch(cached_prov, current_prov) -> list:
             reasons.append(key + "_eksik")
         elif old != new:
             reasons.append(key)
+    for key in PROVENANCE_SHARED_PLANT_KEYS:
+        old = cached_prov.get(key)
+        new = (current_prov or {}).get(key)
+        if old is not None and new is not None and old != new:
+            reasons.append(key)
     return reasons
 
 
-@safe_cache_data(show_spinner=False, ttl=3600, max_entries=15)
+def _get_static_code_deps_hashes():
+    """Süreç boyunca sabit kalan build_daily_summary + bağımlılık kod hash'lerini 1 kez hesaplar."""
+    if "code_hash" not in _STATIC_PROV_HASHES:
+        import hashlib
+        import inspect
+        try:
+            code_str = inspect.getsource(build_daily_summary)
+        except Exception:
+            code_str = "unknown"
+        _STATIC_PROV_HASHES["code_hash"] = hashlib.sha1(str(code_str).encode("utf-8")).hexdigest()[:12]
+        _STATIC_PROV_HASHES["deps_hash"] = _source_fingerprint(_ppc_provenance_deps())
+    return _STATIC_PROV_HASHES["code_hash"], _STATIC_PROV_HASHES["deps_hash"]
+
+
 def daily_build_provenance(plant_name, mapping=None, curves=None, turbine_meta=None):
     """
     Günlük özetin HANGİ girdilerle kurulduğunun parmak izi: eğri eşleşmesi,
-    meta ve builder kodunun hash'i. Dosya değişince veya kod değişince damga değişir.
+    meta, builder kodu ve santral-bazlı YAT/Majör içerik imzası.
     """
     import hashlib
     import json
-    import inspect
     try:
         plant_map = (mapping or {}).get(plant_name, mapping or {})
         map_str = json.dumps(plant_map, sort_keys=True, default=str)
@@ -1152,29 +1314,32 @@ def daily_build_provenance(plant_name, mapping=None, curves=None, turbine_meta=N
                               sort_keys=True, default=str)
     except Exception:
         meta_str = str(len(turbine_meta or {}))
-    try:
-        code_str = inspect.getsource(build_daily_summary)
-    except Exception:
-        code_str = "unknown"
     h = lambda s: hashlib.sha1(str(s).encode('utf-8')).hexdigest()[:12]
     import datetime as _dt
+    _code_hash, _deps_hash = _get_static_code_deps_hashes()
     try:
-        from config.data_paths import oku_scada as _dp_scada_prov
+        from config.data_paths import oku_scada as _dp_scada_prov, oku_ortak as _dp_ortak_prov
         _schema_hash = scada_schema_signature(str(_dp_scada_prov(plant_name)))
+        _plant_curt_hash = _plant_curtailment_signature(plant_name, str(_dp_ortak_prov("curtailment_intervals.parquet")))
+        _plant_major_hash = _plant_major_signature(plant_name, str(_dp_ortak_prov("major_downtimes.db")))
     except Exception:
         _schema_hash = "unknown"
+        _plant_curt_hash = "unknown"
+        _plant_major_hash = "unknown"
     return {
         'plant': str(plant_name),
         'built_at': _dt.datetime.now().strftime('%d.%m.%Y %H:%M:%S'),
         'pc_map_hash': h(map_str),
         'curves_hash': h(curve_str),
         'meta_hash': h(meta_str),
-        'code_hash': h(code_str),
+        'code_hash': _code_hash,
         # Yardimci modullerin kodu + girdi semasi: sessiz bayatliga karsi koruma.
         # Esik/kural degisikliginde eski onbellekler otomatik bayatlasin diye
         # PPC dedektoru ve KGUP satir filtresi de parmak izine dahildir.
-        'deps_hash': _source_fingerprint(_ppc_provenance_deps()),
+        'deps_hash': _deps_hash,
         'schema_hash': _schema_hash,
+        'plant_curt_hash': _plant_curt_hash,
+        'plant_major_hash': _plant_major_hash,
     }
 
 
@@ -1225,8 +1390,11 @@ def is_daily_summary_cache_fresh(
         str(oku_ortak("pc_mapping.parquet")),
         str(oku_ortak("PowerCurveMaster.xlsx")),
         str(oku_ortak("turbine_metadata.json")),
+    ]
+    shared_dep_paths = [
         str(oku_ortak("curtailment_intervals.parquet")),
         str(oku_ortak("major_downtimes.db")),
+        str(oku_ortak("major_downtimes.db")) + "-wal",
     ]
     cache_mtime = os.path.getmtime(cache_path)
     dep_mtime = max([os.path.getmtime(p) for p in dep_paths if os.path.exists(p)] or [0])
@@ -1242,6 +1410,17 @@ def is_daily_summary_cache_fresh(
                 _cached_prov = _json.load(_pf)
         _current_prov = daily_build_provenance(plant_name, _pc_mapping, _pc_curves, _turbine_meta)
         _reasons = provenance_mismatch(_cached_prov, _current_prov)
+        # Eski provenance dosyalarında santral-bazlı YAT/Majör imzası yoksa
+        # güvenli geriye uyumluluk için ortak dosya mtime kontrolüne düşülür.
+        _has_plant_shared_sigs = bool(
+            _cached_prov
+            and _cached_prov.get("plant_curt_hash") is not None
+            and _cached_prov.get("plant_major_hash") is not None
+        )
+        if not _has_plant_shared_sigs:
+            shared_mtime = max([os.path.getmtime(p) for p in shared_dep_paths if os.path.exists(p)] or [0])
+            if cache_mtime < shared_mtime:
+                _reasons.append("shared_dep_mtime_legacy")
         if (_cached_prov or {}).get("major_override") == "hata":
             _reasons.append("major_override_hata")
         if _reasons:
@@ -1571,7 +1750,6 @@ def _build_daily_summary_from_parquet_low_mem(
             del _df_chunk
             if _part is not None and not _part.empty:
                 parts.append(_part)
-            gc.collect()
 
     # Yol 2: Tek türbinli büyük dosya veya türbin filtresi başarısızsa -> yıl bazlı parçalı üretim
     if not parts:
@@ -1628,7 +1806,6 @@ def _build_daily_summary_from_parquet_low_mem(
                     del _df_chunk
                     if _part is not None and not _part.empty:
                         parts.append(_part)
-                    gc.collect()
 
         if not _used_year_chunks and not parts:
             df_sc = pd.read_parquet(scada_path, columns=needed_cols, use_threads=False)
@@ -1689,16 +1866,22 @@ def get_or_load_daily_summary(plant_name, _df_scada=None, _df_event=None, _pc_ma
     scada_path = str(oku_scada(plant_name))
     event_path = str(oku_event(plant_name))
     prov_path = str(oku_provenance(plant_name, suffix))
-    # Eğri/meta kaynakları da bayatlık kontrolüne girer (önceden yalnızca SCADA/Event bakılıyordu).
+    # Eğri/meta kaynakları mtime ile izlenir; ortak curtailment/major dosyaları ise
+    # santral-bazlı içerik imzasıyla (plant_curt_hash / plant_major_hash) izlenir ki
+    # 1 santrale yeni kayıt girildiğinde diğer 9 santral gereksiz yeniden üretilmesin.
     dep_paths = [scada_path, event_path,
                  str(oku_ortak("power_curves.parquet")),
                  str(oku_ortak("pc_mapping.parquet")),
                  str(oku_ortak("PowerCurveMaster.xlsx")),
-                 str(oku_ortak("turbine_metadata.json")),
-                 str(oku_ortak("curtailment_intervals.parquet")),
-                 str(oku_ortak("major_downtimes.db"))]
+                 str(oku_ortak("turbine_metadata.json"))]
+    shared_dep_paths = [
+        str(oku_ortak("curtailment_intervals.parquet")),
+        str(oku_ortak("major_downtimes.db")),
+        str(oku_ortak("major_downtimes.db")) + "-wal",
+    ]
 
     is_valid = False
+    cache_mtime = 0.0
     if os.path.exists(cache_path):
         cache_mtime = os.path.getmtime(cache_path)
         dep_mtime = max([os.path.getmtime(p) for p in dep_paths if os.path.exists(p)] or [0])
@@ -1706,8 +1889,8 @@ def get_or_load_daily_summary(plant_name, _df_scada=None, _df_event=None, _pc_ma
             is_valid = True
 
     if is_valid:
-        # mtime tek basina yeterli degil: hesaplama kodu veya SCADA semasi
-        # degismisse onbellek bayattir (yanlis ruzgar kolonu vakasi).
+        # mtime tek basina yeterli degil: hesaplama kodu, SCADA semasi veya
+        # bu santrale ait YAT/Majör kayıtları degismisse onbellek bayattir.
         try:
             import json as _json
             _cached_prov = None
@@ -1716,6 +1899,15 @@ def get_or_load_daily_summary(plant_name, _df_scada=None, _df_event=None, _pc_ma
                     _cached_prov = _json.load(_pf)
             _current_prov = daily_build_provenance(plant_name, _pc_mapping, _pc_curves, _turbine_meta)
             _reasons = provenance_mismatch(_cached_prov, _current_prov)
+            _has_plant_shared_sigs = bool(
+                _cached_prov
+                and _cached_prov.get("plant_curt_hash") is not None
+                and _cached_prov.get("plant_major_hash") is not None
+            )
+            if not _has_plant_shared_sigs:
+                shared_mtime = max([os.path.getmtime(p) for p in shared_dep_paths if os.path.exists(p)] or [0])
+                if cache_mtime < shared_mtime:
+                    _reasons.append("shared_dep_mtime_legacy")
             # Override'sız/hatalı üretilmiş cache geçerli sayılmaz.
             if (_cached_prov or {}).get("major_override") == "hata":
                 _reasons.append("major_override_hata")

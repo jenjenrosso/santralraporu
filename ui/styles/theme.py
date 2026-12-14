@@ -14,9 +14,20 @@ logger = logging.getLogger(__name__)
 
 CSS_PATH = os.path.join(os.path.dirname(__file__), "corporate.css")
 
+# Dosya (yol, mtime_ns, size) imzalı RAM önbelleği — her rerun'da disk I/O önlenir.
+_ASSET_CACHE: dict = {"css": None, "logo": None}
+
+
+def _file_sig(path: str):
+    try:
+        st_res = os.stat(path)
+        return (os.path.abspath(path), st_res.st_mtime_ns, st_res.st_size)
+    except OSError:
+        return (str(path), None, None)
+
 
 def get_logo_base64() -> str | None:
-    """Sirket logosunu base64 doner — yol company.yaml > logo_path'tan gelir."""
+    """Sirket logosunu base64 doner — yol company.yaml > logo_path'tan gelir (mtime önbellekli)."""
     try:
         from config.company import get_logo_path
         company_logo = get_logo_path()
@@ -29,13 +40,36 @@ def get_logo_base64() -> str | None:
         os.path.join(os.path.dirname(os.path.dirname(os.path.dirname(__file__))), "assets", "borusan_enbw_logo.jpg")
     ]
     for path in candidates:
-        if os.path.exists(path):
+        if path and os.path.exists(path):
+            sig = _file_sig(path)
+            ent = _ASSET_CACHE.get("logo")
+            if ent is not None and ent[0] == sig:
+                return ent[1]
             try:
                 with open(path, "rb") as f:
-                    return base64.b64encode(f.read()).decode("utf-8")
+                    b64 = base64.b64encode(f.read()).decode("utf-8")
+                _ASSET_CACHE["logo"] = (sig, b64)
+                return b64
             except Exception as e:
                 logger.debug(f"Logo okunamadı: {e}")
     return None
+
+
+def _read_corporate_css() -> str:
+    """corporate.css dosyasını mtime imzalı bellek önbelleğinden okur."""
+    sig = _file_sig(CSS_PATH)
+    ent = _ASSET_CACHE.get("css")
+    if ent is not None and ent[0] == sig:
+        return ent[1]
+    css_content = ""
+    if os.path.exists(CSS_PATH):
+        try:
+            with open(CSS_PATH, "r", encoding="utf-8") as f:
+                css_content = f.read()
+        except Exception as ex:
+            logger.debug(f"CSS okunamadı: {ex}")
+    _ASSET_CACHE["css"] = (sig, css_content)
+    return css_content
 
 
 _GLOBAL_SPACING_CSS = """
@@ -97,13 +131,7 @@ def inject_corporate_css():
     ayri `st.markdown("<style>...")` cagrisi duzende 1rem (~16px) hayalet
     dikey bosluk birakir.
     """
-    css_content = ""
-    if os.path.exists(CSS_PATH):
-        try:
-            with open(CSS_PATH, "r", encoding="utf-8") as f:
-                css_content = f.read()
-        except Exception as ex:
-            logger.debug(f"CSS okunamadı: {ex}")
+    css_content = _read_corporate_css()
 
     if not css_content:
         # Fallback CSS

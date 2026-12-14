@@ -1116,20 +1116,6 @@ def main():
 
     render_methodology_guide()
 
-    import gc
-    for _v in ['_df_ev_disp', 'df_combo', 'df_bg', 'df_rel', 'df_daily_sub', 'df_daily_all', 'df_event_raw', 'df_event']:
-        if _v in locals():
-            try:
-                del locals()[_v]
-            except Exception:
-                pass
-    gc.collect()
-    try:
-        from utils.state_manager import release_os_memory
-        release_os_memory()
-    except Exception:
-        pass
-
 
 if __name__ == '__main__' or True:
     main()

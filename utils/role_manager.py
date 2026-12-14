@@ -278,7 +278,24 @@ def _ensure_universal_operations_pages(data: dict) -> dict:
     return data
 
 
-def load_role_permissions():
+import copy as _copy
+
+_ROLE_PERMS_CACHE = {"sig": None, "data": None}
+
+
+def _role_perms_file_sig():
+    try:
+        st_res = os.stat(ROLE_PERMISSIONS_FILE)
+        return (os.path.abspath(ROLE_PERMISSIONS_FILE), st_res.st_mtime_ns, st_res.st_size)
+    except OSError:
+        return (str(ROLE_PERMISSIONS_FILE), None, None)
+
+
+def _load_role_permissions_cached_ro():
+    """Salt-okunur yetki sözlüğünü mtime imzalı bellek önbelleğinden döndürür."""
+    sig = _role_perms_file_sig()
+    if _ROLE_PERMS_CACHE["data"] is not None and _ROLE_PERMS_CACHE["sig"] == sig:
+        return _ROLE_PERMS_CACHE["data"]
     if os.path.exists(ROLE_PERMISSIONS_FILE):
         try:
             with open(ROLE_PERMISSIONS_FILE, 'r', encoding='utf-8') as f:
@@ -291,13 +308,22 @@ def load_role_permissions():
                         'modules': list(ALL_MODULES.keys()),
                         'pages': {mod: ALL_MODULES[mod]['pages'][:] for mod in ALL_MODULES.keys()}
                     }
+                    _ROLE_PERMS_CACHE["sig"] = sig
+                    _ROLE_PERMS_CACHE["data"] = data
                     return data
         except Exception as e:
             logger.debug("sessiz gecildi [Exception/gec] load_role_permissions: %s", e)
-            
+
     defaults = get_default_permissions()
     save_role_permissions(defaults)
+    _ROLE_PERMS_CACHE["sig"] = _role_perms_file_sig()
+    _ROLE_PERMS_CACHE["data"] = defaults
     return defaults
+
+
+def load_role_permissions():
+    return _copy.deepcopy(_load_role_permissions_cached_ro())
+
 
 def save_role_permissions(permissions_dict):
     os.makedirs(os.path.dirname(ROLE_PERMISSIONS_FILE), exist_ok=True)
@@ -307,9 +333,11 @@ def save_role_permissions(permissions_dict):
     }
     with open(ROLE_PERMISSIONS_FILE, 'w', encoding='utf-8') as f:
         json.dump(permissions_dict, f, ensure_ascii=False, indent=4)
+    _ROLE_PERMS_CACHE["sig"] = None
+    _ROLE_PERMS_CACHE["data"] = None
 
 def get_user_overrides():
-    perms = load_role_permissions()
+    perms = _load_role_permissions_cached_ro()
     return perms.get("_user_overrides", {})
 
 def get_user_override(username):
@@ -358,7 +386,7 @@ def can_access_module(role, module_id, username=None):
             return module_id in user_cfg.get("modules", [])
     if not role:
         return False
-    perms = load_role_permissions()
+    perms = _load_role_permissions_cached_ro()
     role_perm = perms.get(role, {})
     allowed_modules = role_perm.get('modules', [])
     return module_id in allowed_modules
@@ -403,7 +431,7 @@ def can_access_page(role, module_id, page_name, username=None):
             return False
     if not role:
         return False
-    perms = load_role_permissions()
+    perms = _load_role_permissions_cached_ro()
     role_perm = perms.get(role, {})
     module_pages = role_perm.get('pages', {}).get(module_id, [])
     

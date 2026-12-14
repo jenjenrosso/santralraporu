@@ -344,12 +344,6 @@ def main():
     render_energy_balance_table(df_daily_sub, use_density)
     render_methodology_guide(active_plant, date_str, kpi_metrics)
 
-    try:
-        from utils.state_manager import release_os_memory
-        release_os_memory()
-    except Exception:
-        pass
-
 
 if __name__ == '__main__' or True:
     main()

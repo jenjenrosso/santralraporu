@@ -322,9 +322,3 @@ Nominal rüzgar hızında ($v \ge 11.5\text{ m/s}$) türbinin jeneratör nominal
 İncelenen dönemde türbinin çalışma süresinin belirlenen santral hedefinin (örn. $\%95$) altında kalması ve en çok duruş üreten ilk 3 arıza kodunun otomatik sınıflandırılmasıdır:
 $$A_{\text{türbin}} = \left(\frac{T_{\text{çalışma}}}{T_{\text{dönem}}}\right) \times 100 < \text{Hedef (\%95)}$$
 """)
-
-try:
-    from utils.state_manager import release_os_memory
-    release_os_memory()
-except Exception:
-    pass

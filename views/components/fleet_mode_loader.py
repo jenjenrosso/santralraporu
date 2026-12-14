@@ -90,19 +90,49 @@ def get_fleet_total_capacity_mw(plants: List[str]) -> float:
     return round(total, 2)
 
 
-@st.cache_data(ttl=120, show_spinner=False, max_entries=6)
-def load_fleet_daily_summary_by_plant_cached(
+def _stat_mtime_ns(path: str) -> int:
+    try:
+        return int(os.stat(path).st_mtime_ns) if path and os.path.exists(path) else 0
+    except OSError:
+        return 0
+
+
+def _fleet_daily_sig(plants: List[str]) -> Tuple:
+    """Filo günlük özetleri için hafif dosya mtime imzası (ttl yerine gerçek değişiklik izleme)."""
+    from config.data_paths import oku_daily, oku_event, oku_scada, oku_ortak
+    parts = []
+    for pid in plants:
+        parts.append((
+            pid,
+            _stat_mtime_ns(str(oku_daily(pid))),
+            _stat_mtime_ns(str(oku_scada(pid))),
+            _stat_mtime_ns(str(oku_event(pid))),
+        ))
+    parts.append((
+        "__shared__",
+        _stat_mtime_ns(str(oku_ortak("curtailment_intervals.parquet"))),
+        _stat_mtime_ns(str(oku_ortak("major_downtimes.db"))),
+    ))
+    return tuple(parts)
+
+
+def _fleet_events_sig(plants: List[str]) -> Tuple:
+    """Filo event çerçeveleri için hafif dosya mtime imzası."""
+    from config.data_paths import oku_ortak
+    parts = [(pid, _stat_mtime_ns(str(oku_event(pid)))) for pid in plants]
+    parts.append(("__major__", _stat_mtime_ns(str(oku_ortak("major_downtimes.db")))))
+    return tuple(parts)
+
+
+@st.cache_data(show_spinner=False, max_entries=6)
+def _load_fleet_daily_summary_by_plant_impl(
     start_iso: str,
     end_iso: str,
-    plants_tuple: Tuple[str, ...] = (),
+    plants_tuple: Tuple[str, ...],
+    mtimes_sig: Tuple,
 ) -> Tuple[Dict[str, pd.DataFrame], List[str], List[str]]:
-    """Her RES santralinin `daily_summary.parquet` dilimini ayrı sözlük olarak döndürür.
-
-    Türbin kodları orijinal haliyle korunur (`WTG01` vb.) ki SSOT `compute_fleet_kpis()`,
-    `compute_fleet_monthly_kpis()` ve `compute_fleet_turbine_kpis()` her santrali
-    kendi metadatası, kendi majör duruşları ve kendi kapsanan günleriyle hesaplayabilsin.
-    """
-    plants = list(plants_tuple) if plants_tuple else list_fleet_wind_plants()
+    del mtimes_sig  # cache invalidation key
+    plants = list(plants_tuple)
     s_ts = pd.Timestamp(start_iso)
     e_ts = pd.Timestamp(end_iso)
     by_plant: Dict[str, pd.DataFrame] = {}
@@ -130,14 +160,36 @@ def load_fleet_daily_summary_by_plant_cached(
     return by_plant, covered, missing
 
 
-@st.cache_data(ttl=120, show_spinner=False, max_entries=4)
-def load_fleet_daily_summary_cached(
+def load_fleet_daily_summary_by_plant_cached(
     start_iso: str,
     end_iso: str,
     plants_tuple: Tuple[str, ...] = (),
+) -> Tuple[Dict[str, pd.DataFrame], List[str], List[str]]:
+    """Her RES santralinin `daily_summary.parquet` dilimini ayrı sözlük olarak döndürür (mtime önbellekli).
+
+    Türbin kodları orijinal haliyle korunur (`WTG01` vb.) ki SSOT `compute_fleet_kpis()`,
+    `compute_fleet_monthly_kpis()` ve `compute_fleet_turbine_kpis()` her santrali
+    kendi metadatası, kendi majör duruşları ve kendi kapsanan günleriyle hesaplayabilsin.
+    """
+    plants = tuple(plants_tuple) if plants_tuple else tuple(list_fleet_wind_plants())
+    return _load_fleet_daily_summary_by_plant_impl(
+        start_iso, end_iso, plants, _fleet_daily_sig(list(plants))
+    )
+
+
+load_fleet_daily_summary_by_plant_cached.clear = _load_fleet_daily_summary_by_plant_impl.clear
+
+
+@st.cache_data(show_spinner=False, max_entries=4)
+def _load_fleet_daily_summary_impl(
+    start_iso: str,
+    end_iso: str,
+    plants_tuple: Tuple[str, ...],
+    mtimes_sig: Tuple,
 ) -> Tuple[pd.DataFrame, List[str], List[str]]:
-    """Tüm RES santrallerinin `daily_summary.parquet` verilerini birleştirir."""
-    by_plant, covered, missing = load_fleet_daily_summary_by_plant_cached(start_iso, end_iso, plants_tuple)
+    by_plant, covered, missing = _load_fleet_daily_summary_by_plant_impl(
+        start_iso, end_iso, plants_tuple, mtimes_sig
+    )
     if not by_plant:
         return pd.DataFrame(), covered, missing
     frames: List[pd.DataFrame] = []
@@ -151,18 +203,34 @@ def load_fleet_daily_summary_cached(
     return pd.concat(frames, ignore_index=True), covered, missing
 
 
-@st.cache_data(ttl=120, show_spinner=False, max_entries=4)
-def load_fleet_events_cached(
+def load_fleet_daily_summary_cached(
     start_iso: str,
     end_iso: str,
-    use_density: bool = True,
     plants_tuple: Tuple[str, ...] = (),
 ) -> Tuple[pd.DataFrame, List[str], List[str]]:
-    """Tüm RES santrallerinin `event.parquet` verilerini (majör duruş override dahil) birleştirir."""
+    """Tüm RES santrallerinin `daily_summary.parquet` verilerini birleştirir (mtime önbellekli)."""
+    plants = tuple(plants_tuple) if plants_tuple else tuple(list_fleet_wind_plants())
+    return _load_fleet_daily_summary_impl(
+        start_iso, end_iso, plants, _fleet_daily_sig(list(plants))
+    )
+
+
+load_fleet_daily_summary_cached.clear = _load_fleet_daily_summary_impl.clear
+
+
+@st.cache_data(show_spinner=False, max_entries=4)
+def _load_fleet_events_impl(
+    start_iso: str,
+    end_iso: str,
+    use_density: bool,
+    plants_tuple: Tuple[str, ...],
+    mtimes_sig: Tuple,
+) -> Tuple[pd.DataFrame, List[str], List[str]]:
+    del mtimes_sig  # cache invalidation key
     from services.plant_data_service import apply_density_mode
     from services.major_downtime_service import apply_major_downtime_overrides
 
-    plants = list(plants_tuple) if plants_tuple else list_fleet_wind_plants()
+    plants = list(plants_tuple)
     s_ts = pd.Timestamp(start_iso)
     e_ts = pd.Timestamp(end_iso) + pd.Timedelta(days=1) - pd.Timedelta(seconds=1)
     frames: List[pd.DataFrame] = []
@@ -223,3 +291,19 @@ def load_fleet_events_cached(
     if not frames:
         return pd.DataFrame(), covered, missing
     return pd.concat(frames, ignore_index=True), covered, missing
+
+
+def load_fleet_events_cached(
+    start_iso: str,
+    end_iso: str,
+    use_density: bool = True,
+    plants_tuple: Tuple[str, ...] = (),
+) -> Tuple[pd.DataFrame, List[str], List[str]]:
+    """Tüm RES santrallerinin `event.parquet` verilerini (majör duruş override dahil) birleştirir (mtime önbellekli)."""
+    plants = tuple(plants_tuple) if plants_tuple else tuple(list_fleet_wind_plants())
+    return _load_fleet_events_impl(
+        start_iso, end_iso, use_density, plants, _fleet_events_sig(list(plants))
+    )
+
+
+load_fleet_events_cached.clear = _load_fleet_events_impl.clear
