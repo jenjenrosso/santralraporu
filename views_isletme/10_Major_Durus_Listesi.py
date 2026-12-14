@@ -158,15 +158,16 @@ def render() -> None:
         st.stop()
     now_dt = datetime.datetime.now()
 
-    tab_list, tab_add, tab_edit = st.tabs(
-        [
-            "📋 Aktif & Geçmiş Majör Duruşlar",
-            "➕ Yeni Majör Duruş Ekle",
-            "✏️ Majör Duruş Düzenle & Yönet",
-        ]
-    )
+    from theme import render_horizontal_tabs as _md_htabs
+    _md_tab_labels = [
+        "📋 Aktif & Geçmiş Majör Duruşlar",
+        "➕ Yeni Majör Duruş Ekle",
+        "✏️ Majör Duruş Düzenle & Yönet",
+    ]
+    _active_md_tab = _md_htabs(_md_tab_labels, key="major_durus_active_tab")
+    st.markdown("<div style='margin-bottom: 10px;'></div>", unsafe_allow_html=True)
 
-    with tab_list:
+    if _active_md_tab == _md_tab_labels[0]:
         from views.components.major_downtime_charts import render_major_filters_and_charts
 
         df_view = render_major_filters_and_charts(df_all, now_dt=now_dt)
@@ -209,7 +210,7 @@ def render() -> None:
                     key="md_list_excel_dl",
                 )
 
-    with tab_add:
+    elif _active_md_tab == _md_tab_labels[1]:
         st.caption("Yeni majör duruş kaydı oluşturun. Kayıt sonrası kayıp, 4 kademeli motorla otomatik hesaplanır.")
         p_default = default_plant if default_plant in all_plants else all_plants[0]
         c_sel1, c_sel2 = st.columns(2)
@@ -461,7 +462,7 @@ def render() -> None:
                 st.rerun()
 
 
-    with tab_edit:
+    elif _active_md_tab == _md_tab_labels[2]:
         from views.components.major_downtime_edit_tab import render_major_edit_tab
 
         render_major_edit_tab(all_plants, default_plant, str(curr_user), now_dt)

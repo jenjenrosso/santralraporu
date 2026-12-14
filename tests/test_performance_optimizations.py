@@ -159,8 +159,14 @@ def test_perf_source_contracts():
     for rel in (
         "views_isletme/6_Epias_Gerceklesen_Uretim.py",
         "views_isletme/7_Talimat_Girisleri.py",
-        "views_forecast/5_ERA5_Ruzgar_Sapma_Haritasi.py",
         "views_isletme/9_Trafo_Termal_Izleme.py",
+        "views_isletme/10_Major_Durus_Listesi.py",
+        "views_isletme/11_Salt_Ariza_Bakim.py",
+        "views_isletme/3_Islem_Kaydi.py",
+        "views_forecast/5_ERA5_Ruzgar_Sapma_Haritasi.py",
+        "views_assets/2_Santral_ve_Turbinler.py",
+        "views_assets/3_Trafo_ve_Salt_Ekipmanlari.py",
+        "views_assets/6_Varlik_Agaci_ve_Alt_Ekipmanlar.py",
     ):
         txt = (REPO_ROOT / rel).read_text(encoding="utf-8")
         assert "st.tabs(" not in txt, f"{rel} gizli sekme yükü oluşturan st.tabs kullanmamalı"
@@ -168,6 +174,10 @@ def test_perf_source_contracts():
 
     fml = (REPO_ROOT / "views/components/fleet_mode_loader.py").read_text(encoding="utf-8")
     assert "ttl=120" not in fml, "fleet_mode_loader.py mtime imzalı olmalı, ttl=120 olmamalı"
+
+    fo = (REPO_ROOT / "views/9_Filo_Ozeti.py").read_text(encoding="utf-8")
+    assert "ttl=600" not in fo, "9_Filo_Ozeti.py mtime imzalı olmalı, ttl=600 olmamalı"
+    assert "plants_tuple, mtimes_sig" in fo, "9_Filo_Ozeti.py yetkili santralleri cache anahtarına almalı"
 
     uh = (REPO_ROOT / "utils/user_hub.py").read_text(encoding="utf-8")
     assert "st.tabs(" not in uh, "user_hub.py gizli sekme yükü oluşturan st.tabs kullanmamalı"

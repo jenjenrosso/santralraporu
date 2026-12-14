@@ -119,12 +119,15 @@ def render():
     df_p = filter_df_by_authorized_plants(repo.list_plants(), "plant_id")
     plant_ids = df_p["plant_id"].tolist() if not df_p.empty else []
 
-    tab_tr, tab_sub = st.tabs(["⚡ Güç Trafoları Sicili", "🔌 Açık / Kapalı Şalt Ekipmanları (CT / VT / Kesici / DC)"])
+    from theme import render_horizontal_tabs as _trs_htabs
+    _trs_tab_labels = ["⚡ Güç Trafoları Sicili", "🔌 Açık / Kapalı Şalt Ekipmanları (CT / VT / Kesici / DC)"]
+    _active_trs_tab = _trs_htabs(_trs_tab_labels, key="assets_trafo_salt_tab")
+    st.markdown("<div style='margin-bottom: 10px;'></div>", unsafe_allow_html=True)
 
     # ------------------------------------------------------------------
     # TAB 1: GÜÇ TRAFOLARI
     # ------------------------------------------------------------------
-    with tab_tr:
+    if _active_trs_tab == _trs_tab_labels[0]:
         _tr_opts = (["Tümü"] + plant_ids) if can_see_all else plant_ids
         if not _tr_opts:
             st.warning("Yetkili olduğunuz santral bulunamadı.")
@@ -207,7 +210,7 @@ def render():
     # ------------------------------------------------------------------
     # TAB 2: ŞALT EKİPMANLARI (CT / VT / KESİCİ / PARAFUDR / 110V DC)
     # ------------------------------------------------------------------
-    with tab_sub:
+    elif _active_trs_tab == _trs_tab_labels[1]:
         fc1, fc2 = st.columns(2)
         _sub_opts = (["Tümü"] + plant_ids) if can_see_all else plant_ids
         if not _sub_opts:

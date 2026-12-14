@@ -145,23 +145,20 @@ def render(*args, **kwargs) -> None:
 
     st.markdown("<div style='margin-bottom: 10px;'></div>", unsafe_allow_html=True)
 
-    # 2. Sekmeler
+    # 2. Yatay Sekmeler (yalnızca aktif sekme çalışır)
+    from theme import render_horizontal_tabs as _op_htabs
     is_sys_admin = (str(user_role).strip() == "Sistem Yöneticisi")
+    _op_tab_labels = [
+        "📋 Aktif & Geçmiş İşlem Kayıtları",
+        "➕ Yeni İşlem Ekle / Durum Güncelle",
+    ]
     if is_sys_admin:
-        tab_list, tab_manage, tab_teams = st.tabs([
-            "📋 Aktif & Geçmiş İşlem Kayıtları",
-            "➕ Yeni İşlem Ekle / Durum Güncelle",
-            "⚙️ Teams Bildirim Ayarları",
-        ])
-    else:
-        tab_list, tab_manage = st.tabs([
-            "📋 Aktif & Geçmiş İşlem Kayıtları",
-            "➕ Yeni İşlem Ekle / Durum Güncelle",
-        ])
-        tab_teams = None
+        _op_tab_labels.append("⚙️ Teams Bildirim Ayarları")
+    _active_op_tab = _op_htabs(_op_tab_labels, key="islem_kaydi_active_tab")
+    st.markdown("<div style='margin-bottom: 10px;'></div>", unsafe_allow_html=True)
 
     # SEKME 1: AKTİF & GEÇMİŞ İŞLEM KAYITLARI
-    with tab_list:
+    if _active_op_tab == _op_tab_labels[0]:
         extra_systems = sorted(
             {str(o.get("sistem", "")).strip() for o in op_data if str(o.get("sistem", "")).strip() and str(o.get("sistem", "")).strip() not in DEFAULT_SYSTEM_CHOICES}
         )
@@ -252,7 +249,8 @@ def render(*args, **kwargs) -> None:
                 if st.button("🔄 Güncelleme Formuna Yükle", width="stretch", key="op_btn_load_update"):
                     st.session_state["_op_pending_manage_mode"] = "🔄 Mevcut İşlemi Güncelle / Kapat"
                     st.session_state["_op_pending_edit_id"] = sel_quick_id
-                    st.info(f"**{sel_quick_id}** kaydı hazırlandı — üstten **➕ Yeni İşlem Ekle / Durum Güncelle** sekmesine geçerek güncelleyebilirsiniz.")
+                    st.session_state["islem_kaydi_active_tab"] = _op_tab_labels[1]
+                    st.rerun()
             with c_act3:
                 st.download_button(
                     "📥 CSV İndir",
@@ -277,7 +275,7 @@ def render(*args, **kwargs) -> None:
                 )
 
     # SEKME 2: YENİ İŞLEM EKLE / DURUM GÜNCELLE
-    with tab_manage:
+    elif _active_op_tab == _op_tab_labels[1]:
         _pmode = st.session_state.pop("_op_pending_manage_mode", None)
         if _pmode in ("➕ Yeni İşlem Kaydı Başlat", "🔄 Mevcut İşlemi Güncelle / Kapat"):
             st.session_state["op_manage_mode_radio"] = _pmode
@@ -512,8 +510,8 @@ def render(*args, **kwargs) -> None:
                                     st.rerun()
 
     # SEKME 3: MICROSOFT TEAMS BİLDİRİM AYARLARI
-    if tab_teams is not None:
-        with tab_teams:
+    elif is_sys_admin and len(_op_tab_labels) > 2 and _active_op_tab == _op_tab_labels[2]:
+        if True:
             teams_cfg = get_teams_config()
             st.markdown("<div style='background: #eff6ff; border-left: 4px solid #3b82f6; padding: 12px 16px; border-radius: 6px; margin-bottom: 14px; font-size: 13px; color: #1e3a8a;'><strong>📌 Microsoft Teams Otomasyonu:</strong> Yeni bir işletme kaydı açıldığında (🔴) veya tamamlandığında (🟢) Teams grubunuza otomatik bildirim kartı iletilir.</div>", unsafe_allow_html=True)
             tc1, tc2 = st.columns([3, 1])

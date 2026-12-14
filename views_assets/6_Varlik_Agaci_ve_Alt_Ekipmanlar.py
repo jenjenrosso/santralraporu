@@ -162,16 +162,19 @@ def render():
         str(r["type_code"]): r.to_dict() for _, r in df_tpls.iterrows()
     } if not df_tpls.empty else {}
 
-    tab_tree, tab_bulk, tab_tpl = st.tabs([
+    from theme import render_horizontal_tabs as _va_htabs
+    _va_tab_labels = [
         "🌳 Varlık Ağacı & Alt Ekipmanlar",
         "⚡ Filoya Şablon Uygula (Toplu İskelet)",
         "⚙️ Ekipman Tipi & Şablon Yöneticisi",
-    ])
+    ]
+    _active_va_tab = _va_htabs(_va_tab_labels, key="assets_tree_active_tab")
+    st.markdown("<div style='margin-bottom: 10px;'></div>", unsafe_allow_html=True)
 
     # ==================================================================
     # TAB 1: HİYERARŞİK VARLIK AĞACI & ETİKETLER
     # ==================================================================
-    with tab_tree:
+    if _active_va_tab == _va_tab_labels[0]:
         if df_plants.empty:
             st.warning("Henüz tanımlı santral yok.")
         else:
@@ -439,7 +442,7 @@ def render():
     # ==================================================================
     # TAB 2: FİLOYA ŞABLON UYGULA (TOPLU ALT KOMPONENT İSKELETİ)
     # ==================================================================
-    with tab_bulk:
+    elif _active_va_tab == _va_tab_labels[1]:
         render_section_header(
             "Santral Ünitelerine Toplu Alt Komponent İskeleti Uygula",
             "Örn: Bir RES'teki tüm türbinlerin altına Gearbox, Jeneratör, Kanat A/B/C ve Türbin Trafosu kayıtlarını tek tıkla açın (mevcut seri noları ezmez).",
@@ -532,7 +535,7 @@ def render():
     # ==================================================================
     # TAB 3: EKİPMAN TİPİ & ŞABLON YÖNETİCİSİ (ESNEK ŞEMA)
     # ==================================================================
-    with tab_tpl:
+    elif _active_va_tab == _va_tab_labels[2]:
         render_section_header(
             "Ekipman Tipi & Dinamik Etiket Şablon Yöneticisi",
             "Gearbox alt komponentleri veya yeni GES/BESS ekipmanları netleştiğinde kod değiştirmeden buradan yeni ekipman tipi ve etiket alanları tanımlayabilirsiniz.",

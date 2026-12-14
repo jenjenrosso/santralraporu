@@ -183,23 +183,54 @@ def _read_plant_daily_frame(plant, start_ts=None, end_excl_ts=None):
     return d
 
 
-@st.cache_data(show_spinner=False, ttl=600, max_entries=6)
-def _load_fleet_monthly_matrix(months_tuple, use_density=True):
-    """Her santral × 12 ay için (üretim, CF, availability) — yok ay None (kırmızı hücre).
+def _fleet_stat_mtime_ns(path: str) -> int:
+    try:
+        return int(os.stat(path).st_mtime_ns) if path and os.path.exists(path) else 0
+    except OSError:
+        return 0
 
-    months_tuple: ((yil, ay), ...) kronolojik. SSOT compute_plant_kpis ile aynı matematik.
+
+def _fleet_authorized_plants_and_sig():
+    """Yetkili santral listesini ve dosya mtime imzasını önbellek anahtarı olarak döndürür.
+
+    Böylece:
+    1) Farklı yetkiye sahip kullanıcılar aynı cache girdisini asla paylaşmaz (yetki izolasyonu).
+    2) Sabit süre sonu yerine yalnızca gerçek dosya değişikliğinde önbellek tazelenir.
     """
-    from services.kpi_engine import compute_plant_kpis
-
-    mapping_all, _curves, site_list = get_power_curve_metadata()
+    _, _, site_list = get_power_curve_metadata()
     plants = sort_plant_names(site_list)
     try:
         from utils.role_manager import filter_authorized_plants
         plants = filter_authorized_plants(plants)
     except Exception:
         pass
+    plants_tuple = tuple(plants)
+    sig_parts = [
+        (
+            p,
+            _fleet_stat_mtime_ns(str(oku_daily(p))),
+            _fleet_stat_mtime_ns(str(oku_scada(p))),
+            _fleet_stat_mtime_ns(str(oku_event(p))),
+        )
+        for p in plants_tuple
+    ]
+    sig_parts.append((
+        "__shared__",
+        _fleet_stat_mtime_ns(str(oku_ortak('turbine_metadata.json'))),
+        _fleet_stat_mtime_ns(str(oku_ortak('curtailment_intervals.parquet'))),
+        _fleet_stat_mtime_ns(str(oku_ortak('major_downtimes.db'))),
+        _fleet_stat_mtime_ns(str(oku_ortak('major_downtimes.db')) + "-wal"),
+    ))
+    return plants_tuple, tuple(sig_parts)
+
+
+@st.cache_data(show_spinner=False, max_entries=12)
+def _load_fleet_monthly_matrix_impl(months_tuple, use_density, plants_tuple, mtimes_sig):
+    del mtimes_sig  # cache invalidation key
+    from services.kpi_engine import compute_plant_kpis
+
     matrix = {}
-    for plant in plants:
+    for plant in plants_tuple:
         try:
             df = _read_plant_daily_frame(plant)
         except Exception as ex:
@@ -230,14 +261,19 @@ def _load_fleet_monthly_matrix(months_tuple, use_density=True):
     return matrix
 
 
-@st.cache_data(show_spinner=False, ttl=600, max_entries=6)
-def _load_fleet_rows(start_iso=None, end_iso=None, use_density=True):
-    """Her saha için özet satırı üretir (günlük özet öncelikli, SCADA yedeği).
-    Tarih aralığı verilirse (ISO 'YYYY-MM-DD') satırlar o aralığa kırpılır."""
-    mapping_all, _curves, site_list = get_power_curve_metadata()
-    plants = sort_plant_names(site_list)
-    from utils.role_manager import filter_authorized_plants
-    plants = filter_authorized_plants(plants)
+def _load_fleet_monthly_matrix(months_tuple, use_density=True):
+    """Her santral × 12 ay için (üretim, CF, availability) — yetki + mtime önbellekli."""
+    plants_tuple, mtimes_sig = _fleet_authorized_plants_and_sig()
+    return _load_fleet_monthly_matrix_impl(months_tuple, use_density, plants_tuple, mtimes_sig)
+
+
+if hasattr(_load_fleet_monthly_matrix_impl, "clear"):
+    _load_fleet_monthly_matrix.clear = _load_fleet_monthly_matrix_impl.clear
+
+
+@st.cache_data(show_spinner=False, max_entries=12)
+def _load_fleet_rows_impl(start_iso, end_iso, use_density, plants_tuple, mtimes_sig):
+    del mtimes_sig  # cache invalidation key
     try:
         meta_path = str(oku_ortak('turbine_metadata.json'))
         with open(meta_path, 'r', encoding='utf-8') as f:
@@ -250,7 +286,7 @@ def _load_fleet_rows(start_iso=None, end_iso=None, use_density=True):
     _e = _e if _e is not None and not pd.isna(_e) else None
 
     rows = []
-    for plant in plants:
+    for plant in plants_tuple:
         safe = _safe_plant(plant)
         cap_mw, n_meta = _plant_capacity_mw(meta_all.get(plant, {}))
         d_path = str(oku_daily(plant))
@@ -320,6 +356,16 @@ def _load_fleet_rows(start_iso=None, end_iso=None, use_density=True):
 
         rows.append(row)
     return rows
+
+
+def _load_fleet_rows(start_iso=None, end_iso=None, use_density=True):
+    """Her saha için özet satırı üretir — yetki + mtime önbellekli."""
+    plants_tuple, mtimes_sig = _fleet_authorized_plants_and_sig()
+    return _load_fleet_rows_impl(start_iso, end_iso, use_density, plants_tuple, mtimes_sig)
+
+
+if hasattr(_load_fleet_rows_impl, "clear"):
+    _load_fleet_rows.clear = _load_fleet_rows_impl.clear
 
 
 # Filo Özeti sabit 12-ay pencere kullanır (tarih filtresi UI'ı bu sayfada gizlidir).

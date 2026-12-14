@@ -16,8 +16,13 @@ def _load_mod():
     _mod = _ilu.module_from_spec(_spec)
     _src = open(_p, encoding="utf-8").read()
     # Sayfa govdesi Streamlit gerektirir; yalnizca yardimci bloklari calistir.
-    _cut = _src.find('@st.cache_data(show_spinner=False, ttl=600, max_entries=6)\ndef _load_fleet_rows')
+    _cut = _src.find('\ndef _load_fleet_rows_impl(')
+    if _cut < 0:
+        _cut = _src.find('\ndef _load_fleet_rows(')
     assert _cut > 0
+    _prev_nl = _src.rfind('\n', 0, _cut)
+    if _prev_nl >= 0 and _src[_prev_nl + 1:_cut].lstrip().startswith('@'):
+        _cut = _prev_nl
     _helpers = _src[:_cut]
     import streamlit as _st
 

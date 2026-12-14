@@ -26,12 +26,15 @@ def render():
     from utils.role_manager import filter_df_by_authorized_plants, has_all_plants_access, is_plant_authorized
     can_see_all = bool(has_all_plants_access())
 
-    tab_plants, tab_turbines = st.tabs(["🏭 Santral & Tesis Sicili", "🌀 Türbin Envanteri"])
+    from theme import render_horizontal_tabs as _svt_htabs
+    _svt_tab_labels = ["🏭 Santral & Tesis Sicili", "🌀 Türbin Envanteri"]
+    _active_svt_tab = _svt_htabs(_svt_tab_labels, key="assets_plants_turbs_tab")
+    st.markdown("<div style='margin-bottom: 10px;'></div>", unsafe_allow_html=True)
 
     # ------------------------------------------------------------------
     # TAB 1: SANTRALLER
     # ------------------------------------------------------------------
-    with tab_plants:
+    if _active_svt_tab == _svt_tab_labels[0]:
         df_p = filter_df_by_authorized_plants(repo.list_plants(), "plant_id")
         p_list = df_p["plant_id"].tolist() if not df_p.empty else []
         if not can_see_all and not p_list:
@@ -90,7 +93,7 @@ def render():
     # ------------------------------------------------------------------
     # TAB 2: TÜRBİNLER
     # ------------------------------------------------------------------
-    with tab_turbines:
+    elif _active_svt_tab == _svt_tab_labels[1]:
         df_p = filter_df_by_authorized_plants(repo.list_plants(), "plant_id")
         p_list = df_p["plant_id"].tolist() if not df_p.empty else []
         plant_opts = (["Tümü"] + p_list) if can_see_all else p_list

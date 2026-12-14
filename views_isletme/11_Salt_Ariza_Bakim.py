@@ -270,12 +270,15 @@ def render() -> None:
 
     _render_substation_alerts()
 
-    tab_main, tab_edit = st.tabs([
+    from theme import render_horizontal_tabs as _salt_htabs
+    _salt_tab_labels = [
         "📊 Şalt Analitik & Kesinti Listesi",
         "✏️ Kayıt Düzenle / Kapat",
-    ])
+    ]
+    _active_salt_tab = _salt_htabs(_salt_tab_labels, key="salt_active_tab")
+    st.markdown("<div style='margin-bottom: 10px;'></div>", unsafe_allow_html=True)
 
-    with tab_main:
+    if _active_salt_tab == _salt_tab_labels[0]:
         if df_enr.empty:
             st.info("Henüz şalt arıza/bakım kaydı bulunmuyor. **📝 İşlem Kaydı** menüsünden yeni şalt kaydı başlatabilirsiniz.")
         else:
@@ -380,7 +383,8 @@ def render() -> None:
                 with c_dl2:
                     if st.button("✏️ Düzenleme Sekmesine Yükle", width="stretch", key="sub_btn_load_edit"):
                         st.session_state["sub_edit_record_id"] = int(sel_action_id)
-                        st.info(f"Kayıt **#{sel_action_id}** yüklendi; üstten **✏️ Kayıt Düzenle / Kapat** sekmesine geçebilirsiniz.")
+                        st.session_state["salt_active_tab"] = _salt_tab_labels[1]
+                        st.rerun()
                 with c_dl3:
                     csv_bytes = df_disp.to_csv(index=False).encode("utf-8-sig")
                     st.download_button(
@@ -392,7 +396,7 @@ def render() -> None:
                         key="sub_btn_csv",
                     )
 
-    with tab_edit:
+    elif _active_salt_tab == _salt_tab_labels[1]:
         st.info(
             "📌 **Yeni Şalt Arıza / Bakım Girişleri:** Yeni kesinti ve bakım kayıtları tek merkezden **⚙️ Operasyon Süreçleri → 📝 İşlem Kaydı** "
             "ekranından girilir (otomatik Teams bildirimi + bu tabloya senkronizasyon). Bu sekmeden mevcut kayıtları düzenleyebilir veya kapatabilirsiniz."
