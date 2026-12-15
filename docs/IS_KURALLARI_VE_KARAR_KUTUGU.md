@@ -135,6 +135,7 @@ Tüm ekleme, düzenleme ve `+1 saat` kopyalama işlemleri tek merkezden (`valida
   4. Kesintisiz süre `≥ 30 dk` (`≥ 3` dilim, ardışık boşluk toleransı `≤ 20 dk`).
 * **Gürültü Koruması:** Ayın son günü `00:00–00:10` → sonraki ayın 1'i `00:00` (`23,5–24,5 sa`) aylık export boşlukları (Saros vakası) elenir.
 * **Kalıcı Olmama Kuralı:** `İşletme → Şalt Arıza, Bakım ve Duruş Listesi` sayfasındaki uyarı, kayıt girilince (`±2 sa` kesişim) **otomatik kapanır**; şalt kesintisi değilse kullanıcı **"Şalt Kesintisi Değil (Kapat)"** ile kalıcı kapatır (`substation_outages.db::substation_alert_dismissals`). Bekleyen `0` olsa bile kapatılan kayıt varsa alttaki **"🗂️ Kapatılan Uyarılar (↩️ Geri Al)"** panelinden geri alınabilir.
+* **Uyarı Kapatma vs Veri & Open-Meteo Etkisi:** *"Şalt Kesintisi Değil (Kapat)"* yalnızca uyarıyı gizler; SCADA verisini, rüzgârı, Possible Power'ı veya kayıpları değiştirmez. Haberleşme kopukluğunda (Event Log yok) `missing_power_mask` gereği `Theo_kW = 0` ve kayıp `0 MWh` kalır (Open-Meteo'dan sentetik SCADA üretimi/rüzgârı uydurulmaz); Open-Meteo yalnızca gerçek Event Log / Majör duruş kayıp hesabında (`calculators/imputation.py`) ve eksik sıcaklık tamamlamada devrededir.
 * **Kod:** `services/substation_alert_service.py`, `repositories/substation_outage_repo.py`, `views_isletme/11_Salt_Ariza_Bakim.py` | **Test:** `tests/test_substation_alerts.py`
 
 ### 3.4 Şalt Sınıflandırma ve Kayıt Kuralları *(Dalga 3–4 teyidi)*
