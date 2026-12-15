@@ -2,8 +2,9 @@
 İşletme Modülü — Şalt Arıza Bakım ve Duruş Listesi (154 kV / 30 kV & ENH)
 Borusan EnBW Enerji — Santral İşletme & Operasyon Platformu
 
-Yeni kayıt girişleri Operasyon Süreçleri -> İşlem Kaydı ekranından tek noktadan
-yapılır ve bu tabloya otomatik senkronize edilir.
+Yeni kayıt girişleri bu sayfadaki ➕ Yeni Şalt Kaydı Ekle sekmesinden veya
+Operasyon Süreçleri -> İşlem Kaydı ekranından yapılır ve tabloya otomatik
+senkronize edilir.
 """
 from __future__ import annotations
 
@@ -248,7 +249,7 @@ def render() -> None:
                 </div>
                 <span style="background: rgba(255,255,255,0.16); color: #ffffff; border: 1px solid rgba(255,255,255,0.35);
                              padding: 5px 14px; border-radius: 20px; font-size: 12px; font-weight: 700;">
-                    🔗 Yeni Girişler: İşlem Kaydı Senkronlu
+                    ⚡ Doğrudan Giriş & İşlem Kaydı Senkronlu
                 </span>
             </div>
         </div>
@@ -291,14 +292,15 @@ def render() -> None:
     from theme import render_horizontal_tabs as _salt_htabs
     _salt_tab_labels = [
         "📊 Şalt Analitik & Kesinti Listesi",
-        "✏️ Kayıt Düzenle / Kapat",
+        "➕ Yeni Şalt Kaydı Ekle",
+        "✏️ Şalt Kaydı Düzenle & Yönet",
     ]
     _active_salt_tab = _salt_htabs(_salt_tab_labels, key="salt_active_tab")
     st.markdown("<div style='margin-bottom: 10px;'></div>", unsafe_allow_html=True)
 
     if _active_salt_tab == _salt_tab_labels[0]:
         if df_enr.empty:
-            st.info("Henüz şalt arıza/bakım kaydı bulunmuyor. **📝 İşlem Kaydı** menüsünden yeni şalt kaydı başlatabilirsiniz.")
+            st.info("Henüz şalt arıza/bakım kaydı bulunmuyor. Bu sayfadaki **➕ Yeni Şalt Kaydı Ekle** sekmesinden veya **📝 İşlem Kaydı** menüsünden yeni şalt kaydı başlatabilirsiniz.")
         else:
             # Filtre Şeridi
             plants_avail = sorted(df_enr["plant_id"].dropna().unique().tolist())
@@ -401,7 +403,7 @@ def render() -> None:
                 with c_dl2:
                     if st.button("✏️ Düzenleme Sekmesine Yükle", width="stretch", key="sub_btn_load_edit"):
                         st.session_state["sub_edit_record_id"] = int(sel_action_id)
-                        st.session_state["salt_active_tab"] = _salt_tab_labels[1]
+                        st.session_state["salt_active_tab"] = _salt_tab_labels[2]
                         st.rerun()
                 with c_dl3:
                     csv_bytes = df_disp.to_csv(index=False).encode("utf-8-sig")
@@ -415,9 +417,89 @@ def render() -> None:
                     )
 
     elif _active_salt_tab == _salt_tab_labels[1]:
+        st.caption("Yeni şalt kesintisi / bakım kaydını doğrudan bu ekrandan oluşturun. Kayıt sonrası ilgili SCADA uyarısı (±2 saat kuralıyla) otomatik kapanır.")
+        _add_ok = st.session_state.pop("_sub_add_ok_msg", None)
+        if _add_ok:
+            st.success(f"✅ {_add_ok}")
+        # Yetkili santraller (fail-closed): kayıt ekranı, liste ve düzenleme ile aynı yetki filtresini kullanır.
+        try:
+            from utils.role_manager import filter_authorized_plants as _faf_add
+            _cand_add = list(st.session_state.get("pc_site_list") or [])
+            if not _cand_add and not df_raw.empty and "plant_id" in df_raw.columns:
+                _cand_add = sorted(df_raw["plant_id"].dropna().astype(str).unique().tolist())
+            _auth_add = [str(p) for p in _faf_add(_cand_add) if _s_ipa(p)]
+        except Exception:
+            _auth_add = []
+        if not _auth_add:
+            st.warning("Yetkili olduğunuz santral bulunamadı; yeni kayıt ekleyemezsiniz.")
+        else:
+            _def_add = st.session_state.get("selected_plant")
+            if _def_add not in _auth_add:
+                _def_add = _auth_add[0]
+            c_a1, c_a2 = st.columns(2)
+            with c_a1:
+                sel_add_plant = st.selectbox(
+                    "Santral*:",
+                    _auth_add,
+                    index=_auth_add.index(_def_add),
+                    disabled=len(_auth_add) <= 1,
+                    key="sub_add_plant",
+                )
+            with c_a2:
+                add_volt = st.selectbox("Gerilim Seviyesi:", VOLTAGE_LEVELS, index=0, key="sub_add_volt")
+            c_a3, c_a4 = st.columns(2)
+            with c_a3:
+                add_cat = st.selectbox("Kesinti Kategorisi:", SUBSTATION_CATEGORIES, index=0, key="sub_add_cat")
+            with c_a4:
+                add_pl = st.selectbox("Planlı / Plansız:", PLANNED_TYPES, index=0, key="sub_add_pl")
+            d_a1, d_a2 = st.columns(2)
+            with d_a1:
+                add_sd = st.date_input("Enerji Kesme Tarihi:*", value=now_dt.date(), format="DD.MM.YYYY", key="sub_add_sd")
+                add_st = st.time_input("Enerji Kesme Saati:*", value=now_dt.time().replace(second=0, microsecond=0), key="sub_add_st")
+            with d_a2:
+                add_ong = st.checkbox("🔴 Hâlâ Devam Ediyor (Aktif Kesinti)", value=False, key="sub_add_ong")
+                add_ed = st.date_input("Enerji Alma Tarihi:", value=now_dt.date(), format="DD.MM.YYYY", disabled=add_ong, key="sub_add_ed")
+                add_et = st.time_input("Enerji Alma Saati:", value=now_dt.time().replace(second=0, microsecond=0), disabled=add_ong, key="sub_add_et")
+            add_desc = st.text_area(
+                "Açıklama / Kök Neden:*",
+                value="",
+                placeholder="Örn: TEİAŞ TM çalışması — fider açması, koruma rölesi açma nedeni...",
+                height=80,
+                key="sub_add_desc",
+            )
+            if st.button("💾 Şalt Kaydını Kaydet", type="primary", width="stretch", key="sub_add_save"):
+                if not _s_ipa(sel_add_plant):
+                    st.error("Bu santral için kayıt yetkiniz yok.")
+                    st.stop()
+                _s_comb = datetime.datetime.combine(add_sd, add_st)
+                _e_comb = datetime.datetime.combine(add_ed, add_et)
+                if not add_ong and _e_comb < _s_comb:
+                    st.error("Enerji alma zamanı enerji kesme zamanından önce olamaz.")
+                elif not add_desc.strip():
+                    st.error("Açıklama / kök neden boş bırakılamaz.")
+                else:
+                    _u_add = st.session_state.get("username") or (st.session_state.get("user") or {}).get("username", "")
+                    _rid = upsert_substation_outage({
+                        "plant_id": sel_add_plant,
+                        "voltage_level": add_volt,
+                        "event_category": add_cat,
+                        "planned_type": add_pl,
+                        "start_ts": _s_comb.strftime("%Y-%m-%d %H:%M:%S"),
+                        "end_ts": None if add_ong else _e_comb.strftime("%Y-%m-%d %H:%M:%S"),
+                        "is_ongoing": bool(add_ong),
+                        "status": "Aktif" if add_ong else "Tamamlandı",
+                        "description": add_desc.strip(),
+                        "source": "Şalt Ekranı",
+                        "created_by": str(_u_add or ""),
+                    })
+                    st.session_state["_sub_add_ok_msg"] = f"Şalt kaydı #{_rid} kaydedildi ({sel_add_plant})."
+                    st.rerun()
+
+    elif _active_salt_tab == _salt_tab_labels[2]:
         st.info(
-            "📌 **Yeni Şalt Arıza / Bakım Girişleri:** Yeni kesinti ve bakım kayıtları tek merkezden **⚙️ Operasyon Süreçleri → 📝 İşlem Kaydı** "
-            "ekranından girilir (otomatik Teams bildirimi + bu tabloya senkronizasyon). Bu sekmeden mevcut kayıtları düzenleyebilir veya kapatabilirsiniz."
+            "📌 **Şalt kaydı düzenleme:** Bu sekmeden mevcut kayıtları düzenleyebilir veya kapatabilirsiniz. "
+            "Yeni kayıtlar bu sayfadaki **➕ Yeni Şalt Kaydı Ekle** sekmesinden ya da **⚙️ Operasyon Süreçleri → 📝 İşlem Kaydı** "
+            "ekranından girilir (İşlem Kaydı üzerinden girilenler otomatik Teams bildirimlidir)."
         )
         if df_raw.empty:
             st.caption("Düzenlenecek kayıt bulunmuyor.")

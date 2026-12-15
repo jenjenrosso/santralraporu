@@ -119,3 +119,66 @@ def test_dismiss_ve_restore(monkeypatch, tmp_path):
         authorized_plants=["9 - Test WPP"], db_path=db
     )
     assert len(pending3) == 1
+
+
+def test_salt_uc_sekme_sozlesmesi():
+    """11_Salt sayfası Majör ekranıyla paralel 3 sekme yapısındadır."""
+    import os as _os
+    _p = _os.path.join(_os.path.dirname(__file__), "..", "views_isletme", "11_Salt_Ariza_Bakim.py")
+    src = open(_p, encoding="utf-8").read()
+    assert '"📊 Şalt Analitik & Kesinti Listesi"' in src
+    assert '"➕ Yeni Şalt Kaydı Ekle"' in src
+    assert '"✏️ Şalt Kaydı Düzenle & Yönet"' in src
+    assert src.index('"📊 Şalt Analitik & Kesinti Listesi"') < src.index('"➕ Yeni Şalt Kaydı Ekle"') < src.index('"✏️ Şalt Kaydı Düzenle & Yönet"')
+
+
+def test_salt_yeni_kayit_kurallari():
+    """➕ sekmesi: Şalt Ekranı kaynağı, end<start engeli, zorunlu açıklama, yetki filtresi."""
+    import os as _os
+    _p = _os.path.join(_os.path.dirname(__file__), "..", "views_isletme", "11_Salt_Ariza_Bakim.py")
+    src = open(_p, encoding="utf-8").read()
+    assert '"source": "Şalt Ekranı"' in src
+    assert "sub_alert_prefill" in src  # uyarı bandındaki hızlı form korunur
+    _add = src.split('"➕ Yeni Şalt Kaydı Ekle"')[1]
+    assert "_e_comb < _s_comb" in _add
+    assert "not add_desc.strip()" in _add
+    assert "_s_ipa(sel_add_plant)" in _add
+    assert "filter_authorized_plants" in _add
+    assert "upsert_substation_outage({" in _add
+
+
+def test_salt_ekrani_kaydi_repo_akis(tmp_path):
+    """Şalt Ekranı kaynağıyla devam eden + tamamlanan kayıt turu (tmp DB)."""
+    import os as _os
+    db = str(tmp_path / "salt_ui.db")
+    rid = upsert_substation_outage({
+        "plant_id": "9 - Test WPP",
+        "voltage_level": "154 kV",
+        "event_category": "TEİAŞ / Şebeke Kesintisi",
+        "planned_type": "Plansız Arıza / Açma",
+        "start_ts": "2026-04-10 10:00:00",
+        "end_ts": None,
+        "is_ongoing": True,
+        "description": "Aktif kesinti",
+        "source": "Şalt Ekranı",
+        "created_by": "tester",
+    }, db_path=db)
+    from repositories.substation_outage_repo import get_substation_outage
+    rec = get_substation_outage(rid, db_path=db)
+    assert rec["source"] == "Şalt Ekranı"
+    assert int(rec["is_ongoing"]) == 1
+    rid2 = upsert_substation_outage({
+        "plant_id": "9 - Test WPP",
+        "voltage_level": "154 kV",
+        "event_category": "TEİAŞ / Şebeke Kesintisi",
+        "planned_type": "Plansız Arıza / Açma",
+        "start_ts": "2026-04-10 10:00:00",
+        "end_ts": "2026-04-10 12:30:00",
+        "is_ongoing": False,
+        "description": "Tamamlanan kesinti",
+        "source": "Şalt Ekranı",
+        "created_by": "tester",
+    }, db_path=db)
+    rec2 = get_substation_outage(rid2, db_path=db)
+    assert rec2["end_ts"] is not None
+    assert float(rec2["duration_hours"]) == 2.5
