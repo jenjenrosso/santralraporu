@@ -223,8 +223,14 @@ else:
 
     default_pc_dates = st.session_state.get('global_date_picker', (min_date, max_date))
 
-    if 'pc_page_date_picker_widget' not in st.session_state:
-        st.session_state['pc_page_date_picker_widget'] = default_pc_dates
+    # Santral değişiminde eski aralığın yeni [min_date, max_date] sınırlarını
+    # aşması st.date_input'ı StreamlitValueAboveMaxError ile çökertir; tohum
+    # her koşuda kırpılır, santral değiştiyse widget değeri sıfırlanır.
+    from utils.date_filter_store import clamp_page_dates as _clamp_date_range
+    from utils.date_filter_store import sync_page_date_widget as _sync_pc_widget
+    _sync_pc_widget(st.session_state, 'pc_page_date_picker_widget',
+                    '_pc_date_widget_plant', active_plant,
+                    default_pc_dates, min_date, max_date)
 
     def on_pc_date_change():
         _sd = st.session_state.get('pc_page_date_picker_widget')
@@ -250,7 +256,7 @@ else:
     if isinstance(selected_dates, (tuple, list)) and len(selected_dates) >= 1:
         pass
     else:
-        selected_dates = default_pc_dates
+        selected_dates = _clamp_date_range(default_pc_dates, min_date, max_date)
 
     # Filtrelenmiş Ana SCADA Verisi
     if isinstance(selected_dates, (tuple, list)) and len(selected_dates) == 2:
@@ -266,14 +272,18 @@ else:
     _raw_max = df_scada_raw[_tc].max().date() if (_tc in df_scada_raw.columns and not df_scada_raw.empty and pd.notna(df_scada_raw[_tc].max())) else None
     if _raw_min and _raw_max and (start_date < _raw_min or end_date > _raw_max):
         from services.plant_data_service import load_scada_for_plant
+        from config.scada_column_profiles import get_profile_for_page as _page_prof
+        _wanted_prof = _page_prof("views_analysis/1_Performans_ve_Guc_Egrisi.py")
         _fresh_scada, _fresh_rec = load_scada_for_plant(
             active_plant,
             start_date=start_date.isoformat(),
-            end_date=end_date.isoformat()
+            end_date=end_date.isoformat(),
+            column_profile=_wanted_prof,
         )
         if _fresh_scada is not None and not _fresh_scada.empty:
             df_scada_raw = _fresh_scada
             st.session_state['df_scada'] = _fresh_scada
+            st.session_state['_loaded_scada_profile'] = _wanted_prof
             if _fresh_rec is not None:
                 st.session_state['df_scada_recent'] = _fresh_rec
             st.session_state['_loaded_range_start'] = start_date.isoformat()

@@ -548,6 +548,11 @@ def profile_for_page(page_key, default=PROFILE_FULL):
     return hit if hit else default
 
 
+def get_profile_for_page(page_key, default=PROFILE_FULL):
+    """`profile_for_page` ile birebir aynıdır (görünüm katmanı takma adı)."""
+    return profile_for_page(page_key, default)
+
+
 # ---------------------------------------------------------------------------
 # Sidebar -> profil çözümü (M3). Sidebar SCADA'yı sayfa menüsü çizilmeden
 # ÖNCE yüklediği için o anki etiket bir önceki sayfaya ait olabilir; bu

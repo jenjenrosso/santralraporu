@@ -33,16 +33,76 @@ def _welch_t_stat(left: np.ndarray, right: np.ndarray) -> float:
     return float(abs(np.mean(right) - np.mean(left)) / se)
 
 
+# ---------------------------------------------------------------------------
+# Fiziksel Rejim Sınıflandırması (kural: Bölüm 4.1)
+# ---------------------------------------------------------------------------
+REGIME_IMPROVEMENT = "📈 İyileşme"
+REGIME_DEGRADATION = "📉 Bozulma"
+REGIME_ABNORMAL_SHIFT = "⚠️ Anormal Pozitif Kayma (Sensör / Anemometre Şüphesi)"
+REGIME_NORMALIZATION = "🔄 Normalizasyon (Sensör Geri Dönüşü)"
+REGIME_FLAT = "➖ Değişim Yok"
+
+# Mutlak mod tavanları: garanti eğrisinin üstünde kalıcı +%6 üzeri pozitif
+# sapma fiziksel üretim artışı değil, ölçüm kayması şüphesidir.
+_ABNORMAL_POSITIVE_CAP = 6.0
+_NORMAL_BAND = 2.0
+
+#: Sınıf -> grafik rengi (sekme bu haritayı kullanır).
+REGIME_CLASS_COLORS = {
+    REGIME_IMPROVEMENT: "#16a34a",
+    REGIME_DEGRADATION: "#dc2626",
+    REGIME_ABNORMAL_SHIFT: "#9333ea",
+    REGIME_NORMALIZATION: "#0284c7",
+}
+
+
+def classify_changepoint_regime(before_pct: Any, after_pct: Any,
+                                reference_mode: str = "absolute") -> str:
+    """Kırılma öncesi/sonrası rejim ortalamalarını fiziksel sınıfa çevirir (saf).
+
+    Mutlak modda garanti eğrisine göre zaten yüksekte gezen türbinin daha da
+    yukarı kayması "İyileşme" değil sensör/anemometre şüphesidir; yukarıdan
+    aşağı inmesi de "Bozulma" değil normale dönüştür. Bağıl modda ±%6 tavanı
+    uygulanmaz, işaret bazlı İyileşme/Bozulma ayrımı korunur.
+    """
+    try:
+        b = round(float(before_pct), 2)
+        a = round(float(after_pct), 2)
+    except (TypeError, ValueError):
+        return REGIME_FLAT
+    if not (np.isfinite(b) and np.isfinite(a)):
+        return REGIME_FLAT
+    delta = a - b
+    mode = str(reference_mode or "absolute").strip().lower()
+    if mode not in ("absolute", "peer_relative"):
+        mode = "absolute"
+    if delta > 0:
+        if mode == "peer_relative":
+            return REGIME_IMPROVEMENT
+        if b >= _NORMAL_BAND or a > _ABNORMAL_POSITIVE_CAP:
+            return REGIME_ABNORMAL_SHIFT
+        return REGIME_IMPROVEMENT
+    if delta < 0:
+        if mode == "peer_relative":
+            return REGIME_DEGRADATION
+        if b > _ABNORMAL_POSITIVE_CAP and a >= _NORMAL_BAND:
+            return REGIME_NORMALIZATION
+        return REGIME_DEGRADATION
+    return REGIME_FLAT
+
+
 def detect_regime_changepoints(
     daily_df: pd.DataFrame,
     min_segment_days: int = 25,
     min_delta_pct: float = 1.5,
     min_t_stat: float = 3.0,
     max_changepoints: int = 4,
+    reference_mode: str = "absolute",
 ) -> Dict[str, Any]:
     """
     Günlük `(Date, Net_Dev_Pct, Prod_MWh)` DataFrame'i üzerinde Binary Segmentation ile
     istatistiksel olarak anlamlı rejim kırılmalarını tespit eder.
+    `direction`, `classify_changepoint_regime` ile fiziksel sınıfa çevrilir.
     """
     if daily_df is None or daily_df.empty or len(daily_df) < (2 * int(min_segment_days)):
         empty_series = daily_df.copy() if daily_df is not None else pd.DataFrame()
@@ -170,7 +230,8 @@ def detect_regime_changepoints(
             {
                 "date": cp_dt.date(),
                 "date_str": cp_dt.strftime("%d.%m.%Y"),
-                "direction": "📉 Bozulma" if delta < 0 else "📈 İyileşme",
+                "direction": classify_changepoint_regime(
+                    round(l_m, 2), round(r_m, 2), reference_mode),
                 "before_pct": round(l_m, 2),
                 "after_pct": round(r_m, 2),
                 "delta_pct": round(delta, 2),
@@ -452,6 +513,7 @@ def _scan_plant_changepoints_cached(
             grp,
             min_segment_days=min_segment_days,
             min_delta_pct=min_delta_pct,
+            reference_mode=baseline_mode,
         )
         by_turbine[str(turb)] = res
         for cp in res["changepoints"]:

@@ -152,6 +152,12 @@ Tüm ekleme, düzenleme ve `+1 saat` kopyalama işlemleri tek merkezden (`valida
 * **Kırılma Tespiti:** Binary Segmentation + Welch t-testi (`min_segment_days`, `min_delta_pct`, `t ≥ 3,0`).
 * **Kod:** `services/pc_changepoint_service.py`
 
+### 4.1b Change-Point Fiziksel Kırılma Sınıflandırması *(Aktif — 14.12.2026)*
+* **Sorun:** Garanti eğrisinin `+%7` üstünde gezen türbin `+%10`/`+%12`'ye çıkınca "📈 İyileşme", `+%12`'den `+%7,6`'ya inince "📉 Bozulma" etiketi basılıyordu — ikisi de mühendislik açısından yanıltıcı.
+* **Kural (`classify_changepoint_regime(before_pct, after_pct, reference_mode)`):** Mutlak modda 4 dürüst sınıf — `Δ>0` ve `before<-2,0` ve `after<=6,0` → "📈 İyileşme" (gerçek toparlanma; Pelit WTG01 `-17,2→-12,0→-1,0`); `Δ>0` ve (`before>=2,0` veya `after>6,0`) → "⚠️ Anormal Pozitif Kayma (Sensör / Anemometre Şüphesi)" (Bandırma WTG01 `+7,3→+10,2`); `Δ>0` ve bant içi (`-2,0<=before<2,0`, `after<=6,0`) → "📈 İyileşme"; `Δ<0` ve `before>6,0` ve `after>=2,0` → "🔄 Normalizasyon (Sensör Geri Dönüşü)" (`+12,0→+7,6` sahte bozulma alarmı değil); diğer tüm `Δ<0` → "📉 Bozulma". Bağıl modda `±%6` tavanı uygulanmaz, işaret bazlı İyileşme/Bozulma korunur (yine aynı fonksiyondan döner).
+* **Renkler:** İyileşme yeşil `#16a34a`, Bozulma kırmızı `#dc2626`, Anormal mor `#9333ea`, Normalizasyon mavi `#0284c7` (`REGIME_CLASS_COLORS`). Toplu küme/filo uyarı motoru delta işaretine bakar, etikete değil — etkilenmez.
+* **Kod:** `services/pc_changepoint_service.py::classify_changepoint_regime`, `views/components/tab_changepoint_pc.py`
+
 ### 4.2 Müdahale Öncesi / Sonrası Power Curve Karşılaştırması *(Aktif — IEC 61400-12-1 Elma-Elma)*
 * **Referans:** Hem **Öncesi Sapma** hem **Sonrası Sapma**, türbinin **Garanti Güç Eğrisine** (`PC25` vb., IEC yoğunluk düzeltmeli) göre hesaplanır (`P > 0`, `run ≥ 599 sn`, `Is_Pure_Normal == True`, YAT hariç, `0,5 m/s` bin, bin başına `N ≥ 10`).
 * **Enerji-Ağırlıklı Sapma & Ortak Bin Kıyaslaması (`calculators/power_curve_comparison.py`):**

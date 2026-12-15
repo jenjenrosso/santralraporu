@@ -8,7 +8,17 @@ import pandas as pd
 import plotly.graph_objects as go
 import streamlit as st
 
-from services.pc_changepoint_service import analyze_plant_changepoints
+from services.pc_changepoint_service import (
+    REGIME_CLASS_COLORS,
+    analyze_plant_changepoints,
+)
+
+
+def _cp_direction_color(direction: str) -> str:
+    """Kırılma sınıfı -> grafik rengi (bilinmeyen etikette eski kurala düşer)."""
+    if direction in REGIME_CLASS_COLORS:
+        return REGIME_CLASS_COLORS[direction]
+    return "#dc2626" if "Bozulma" in str(direction) else "#16a34a"
 
 
 def _cp_scan_signature(plant_id, baseline_mode, min_delta_pct, min_seg_days):
@@ -45,7 +55,9 @@ def render_changepoint_pc_tab(
             <span style="font-size: 12.5px; color: #475569;">
                 Türbinin tüm geçmiş günlerini istatistiksel rejim ayrıştırmasıyla (Binary Segmentation + Welch t-testi) tarar;
                 kalıcı performans düşüşlerinin (📉 Bozulma) ve bakım/kalibrasyon sonrası toparlanmaların (📈 İyileşme)
-                başladığı kesin tarihleri tespit eder.
+                başladığı kesin tarihleri tespit eder. Mutlak modda garanti eğrisinin üstüne taşan pozitif kaymalar
+                ayrıca mor (⚠️ Anormal Pozitif Kayma — sensör/anemometre şüphesi), yukarıdan normale dönüşler ise
+                mavi (🔄 Normalizasyon) ile işaretlenir.
             </span>
         </div>
         """,
@@ -170,7 +182,7 @@ def render_changepoint_pc_tab(
         fig.add_hline(y=0.0, line_dash="dash", line_color="#64748b", opacity=0.5)
 
         for cp in cps:
-            line_col = "#dc2626" if "Bozulma" in cp["direction"] else "#16a34a"
+            line_col = _cp_direction_color(cp["direction"])
             x_dt = pd.Timestamp(cp["date"])
             fig.add_vline(x=x_dt, line_dash="dash", line_color=line_col, line_width=2)
             fig.add_annotation(

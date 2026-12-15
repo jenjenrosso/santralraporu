@@ -139,6 +139,104 @@ def apply_custom_range(
     return True
 
 
+def _to_page_date(val: Any) -> Optional[Any]:
+    """Tek değeri `datetime.date`'e indirger (datetime/str/Timestamp kabul edilir)."""
+    if val is None:
+        return None
+    if isinstance(val, _datetime.datetime):
+        return val.date()
+    if isinstance(val, _datetime.date):
+        return val
+    try:
+        return _datetime.date.fromisoformat(str(val).strip()[:10])
+    except Exception:
+        return None
+
+
+def clamp_page_dates(val: Any, min_d: Any, max_d: Any) -> Tuple[Any, Any]:
+    """Sayfa tarih seçicisini `[min_d, max_d]` aralığına güvenle kırpar (saf).
+
+    Tek tarih, 2'li tuple/list, ters sıra (`start > end`), `None` ve sınır
+    aşımı durumlarının tamamını kapsar; `min_d > max_d` ise sınırlar önce
+    normalize edilir. Dönüş her zaman `(start, end)` ikilisidir; sınırlar
+    bilinmiyorsa seçim aynen korunur.
+    """
+    lo, hi = _to_page_date(min_d), _to_page_date(max_d)
+    if lo is not None and hi is not None and lo > hi:
+        lo, hi = hi, lo
+
+    def _k(v: Any, fb: Any) -> Any:
+        d = _to_page_date(v)
+        if d is None:
+            return fb
+        if lo is not None and d < lo:
+            return lo
+        if hi is not None and d > hi:
+            return hi
+        return d
+
+    if isinstance(val, (tuple, list)):
+        items = list(val)
+        if len(items) >= 2:
+            s, e = _k(items[0], lo), _k(items[1], hi)
+            if s is None or e is None:
+                return (lo, hi)
+            return (e, s) if s > e else (s, e)
+        if len(items) == 1:
+            d = _k(items[0], lo)
+            if d is None:
+                return (lo, hi)
+            return (d, d)
+        return (lo, hi)
+    d = _to_page_date(val)
+    if d is None:
+        return (lo, hi)
+    dd = _k(d, lo)
+    if dd is None:
+        return (lo, hi)
+    return (dd, dd)
+
+
+def sync_page_date_widget(session: Dict[str, Any], widget_key: str,
+                          plant_tracker_key: str, active_plant: Any,
+                          seed: Any, min_d: Any, max_d: Any) -> Tuple[Any, Any]:
+    """Sayfa tarih widget'ını santral değişiminde sıfırlar, her koşuda kırpar.
+
+    Santral değiştiyse (`plant_tracker_key` farklı) tohum (`seed`, örn. güncel
+    `global_date_picker`) kırpılıp yazılır; aynı santralde mevcut widget değeri
+    korunup yalnızca sınırlara kırpılır. Dönüş kırpılmış `(start, end)` ikilisi.
+    """
+    try:
+        changed = session.get(plant_tracker_key) != active_plant
+    except Exception:
+        changed = True
+    if changed:
+        try:
+            session[widget_key] = clamp_page_dates(seed, min_d, max_d)
+        except Exception:
+            pass
+        try:
+            session[plant_tracker_key] = active_plant
+        except Exception:
+            pass
+    else:
+        try:
+            if widget_key in session:
+                session[widget_key] = clamp_page_dates(
+                    session.get(widget_key), min_d, max_d)
+            else:
+                session[widget_key] = clamp_page_dates(seed, min_d, max_d)
+        except Exception:
+            pass
+    try:
+        cur = session.get(widget_key)
+    except Exception:
+        cur = None
+    if isinstance(cur, (tuple, list)) and len(cur) >= 2:
+        return (cur[0], cur[1])
+    return clamp_page_dates(cur, min_d, max_d)
+
+
 def clamp_date_range(
     dates: Any,
     min_date: Any,

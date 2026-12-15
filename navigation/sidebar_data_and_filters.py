@@ -252,6 +252,11 @@ def render_plant_selector_and_load_data(key_suffix: str, load_data: bool = True,
                 st.session_state.pop('global_start_date', None)
                 st.session_state.pop('global_end_date', None)
                 st.session_state.pop('_date_filter_plant', None)
+                # Sayfa tarih widget'ı eski santralin aralığını taşıyıp
+                # st.date_input'ı patlatmasın: görünüm tohumdan kırpıp kurar.
+                st.session_state.pop('pc_page_date_picker_widget', None)
+                st.session_state.pop('pc_page_date_picker', None)
+                st.session_state.pop('_pc_date_widget_plant', None)
                 for _wk in [k for k in list(st.session_state.keys()) if str(k).startswith('global_date_picker_widget_')]:
                     st.session_state.pop(_wk, None)
             clear_all_caches()

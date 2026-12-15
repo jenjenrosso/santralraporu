@@ -129,10 +129,20 @@ def test_bandirma_wtg14_and_wtg29_real_data():
         and cp["delta_pct"] <= -3.0
         for cp in wtg14_cps
     )
+    # WTG29'un 2025/26 yukarı kırılmaları garanti eğrisinin çok üstünde
+    # gerçekleştiği için dürüst sınıfla "Anormal Pozitif Kayma"dır (eski
+    # "📈 İyileşme" etiketi mühendislik açısından yanıltıcıydı — Bölüm 4.1b);
+    # yukarıdan sert dönüşler ise "Normalizasyon"dur.
     assert any(
-        cp["direction"] == "📈 İyileşme"
+        cp["direction"] == "⚠️ Anormal Pozitif Kayma (Sensör / Anemometre Şüphesi)"
         and cp["date"].year in (2025, 2026)
         and cp["delta_pct"] >= 2.0
+        for cp in wtg29_cps
+    )
+    assert any(
+        cp["direction"] == "🔄 Normalizasyon (Sensör Geri Dönüşü)"
+        and cp["date"].year in (2025, 2026)
+        and cp["delta_pct"] < 0
         for cp in wtg29_cps
     )
 
