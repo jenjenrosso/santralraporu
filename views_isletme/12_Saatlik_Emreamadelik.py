@@ -37,8 +37,6 @@ logger = logging.getLogger(__name__)
 
 def _get_authorized_wind_plants() -> list[str]:
     """Fail-closed yetkili rüzgâr santralleri listesini döndürür."""
-    from config.plant_config import sort_plant_names
-
     raw_plants = list_plants() or []
     all_plants = []
     for p in raw_plants:
@@ -50,7 +48,12 @@ def _get_authorized_wind_plants() -> list[str]:
             ptype = getattr(p, "plant_type", "wind")
         if pid and ptype == "wind":
             all_plants.append(str(pid))
-    all_plants = sort_plant_names(all_plants)
+
+    def _plant_sort_key(name: str):
+        head = name.split("-", 1)[0].strip()
+        return (int(head) if head.isdigit() else 999, name)
+
+    all_plants = sorted(all_plants, key=_plant_sort_key)
     try:
         from utils.role_manager import filter_authorized_plants
 

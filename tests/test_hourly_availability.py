@@ -150,3 +150,13 @@ def test_list_plants_returns_dict_ids_handled_safely():
     ps = list_plants()
     assert len(ps) > 0
     assert all(isinstance(p, dict) and p.get("id") for p in ps)
+
+
+def test_saatlik_emreamadelik_page_renders_without_exception():
+    """Uçtan uca Streamlit AppTest: sayfa canlı veride 0 hata ile açılmalı."""
+    from streamlit.testing.v1 import AppTest
+
+    at = AppTest.from_file("views_isletme/12_Saatlik_Emreamadelik.py", default_timeout=30)
+    at.session_state["user"] = {"username": "admin", "role": "Sistem Yöneticisi", "plant": "Tümü"}
+    at.run()
+    assert not at.exception, f"Sayfa render hatası: {at.exception}"
