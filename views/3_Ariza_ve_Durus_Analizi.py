@@ -11,6 +11,24 @@ from navigation.sidebar import render_page_header_with_plant
 logger = logging.getLogger(__name__)
 
 
+def _build_raw_event_excel_bytes(df_event: pd.DataFrame, max_rows: int = 1_048_575) -> bytes:
+    """Ham Event Log tablosunu yalnızca kullanıcı isteğiyle Excel (.xlsx) baytlarına çevirir.
+
+    Sayısal süre/kayıp sütunları metne çevrilmeden korunur (Excel'de toplanabilir);
+    timezone içeren tarih sütunları openpyxl uyumluluğu için naive yapılır.
+    """
+    import io
+
+    export_df = df_event.iloc[:max_rows].copy() if len(df_event) > max_rows else df_event.copy()
+    for col in export_df.columns:
+        if isinstance(export_df[col].dtype, pd.DatetimeTZDtype):
+            export_df[col] = export_df[col].dt.tz_localize(None)
+    buf = io.BytesIO()
+    with pd.ExcelWriter(buf, engine="openpyxl") as writer:
+        export_df.to_excel(writer, index=False, sheet_name="Ham_Event_Log")
+    return buf.getvalue()
+
+
 def _format_minutes_tr(mins):
     """Dakikayi okunabilir sure metnine cevirir (or. 1338 -> '22 sa 18 dk').
 
@@ -1110,6 +1128,49 @@ def main():
             _df_ev_disp[dur_col] = [_format_minutes_tr(v) for v in _dur_min]
             _df_ev_disp = _df_ev_disp.rename(columns={dur_col: 'Süre'})
         st.dataframe(_df_ev_disp, width="stretch")
+
+        if not df_event.empty:
+            _ev_xlsx_sig = (
+                str(active_plant),
+                str(g_start),
+                str(g_end),
+                int(len(df_event)),
+                bool(include_external_grid),
+                tuple(str(c) for c in df_event.columns[:6]),
+            )
+            _ev_ready = st.session_state.get("_raw_event_xlsx_payload")
+            _safe_plant = "".join(
+                ch if (ch.isalnum() or ch in ("-", "_")) else "_"
+                for ch in str(active_plant or "Santral")
+            ).strip("_")
+            _ev_fname = f"Ham_Event_Log_{_safe_plant}_{g_start}_{g_end}.xlsx"
+            _c_xl1, _c_xl2 = st.columns([1.4, 2.6])
+            with _c_xl1:
+                if isinstance(_ev_ready, tuple) and len(_ev_ready) == 2 and _ev_ready[0] == _ev_xlsx_sig:
+                    st.download_button(
+                        label="📥 Ham Event Log İndir (.xlsx)",
+                        data=_ev_ready[1],
+                        file_name=_ev_fname,
+                        mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                        type="primary",
+                        width="stretch",
+                        key=f"btn_dl_raw_ev_xlsx_{_safe_plant}",
+                    )
+                else:
+                    if st.button(
+                        "📊 Ham Event Log Excel'ini Hazırla",
+                        width="stretch",
+                        key=f"btn_prep_raw_ev_xlsx_{_safe_plant}",
+                    ):
+                        with st.spinner("Excel dosyası hazırlanıyor..."):
+                            _xlsx_bytes = _build_raw_event_excel_bytes(df_event)
+                        st.session_state["_raw_event_xlsx_payload"] = (_ev_xlsx_sig, _xlsx_bytes)
+                        st.rerun()
+            with _c_xl2:
+                st.caption(
+                    f"ℹ️ Toplam **{len(df_event):,}** satır · Excel dosyası yalnızca butona tıklandığında oluşturulur "
+                    f"(sayfa hızını etkilemez; sayısal süre/kayıp sütunları korunur)."
+                )
 
     elif active_ariza_tab == tab_options[1]:
         render_top5_analysis(df_event, turb_col, dur_col, fault_col, has_loss)
