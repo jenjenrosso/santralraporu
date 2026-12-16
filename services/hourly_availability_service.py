@@ -20,7 +20,7 @@ from calculators.hourly_availability import (
     decompose_gop_forecast_error,
     merge_hourly_with_gop,
 )
-from config.data_paths import oku_event, oku_ortak
+from config.data_paths import oku_event, oku_ortak, oku_scada
 from infrastructure.cache import safe_cache_data
 from loaders.metadata_loader import load_turbine_metadata
 
@@ -175,6 +175,29 @@ def build_hourly_availability_excel_bytes(df_hourly: pd.DataFrame) -> bytes:
     return buf.getvalue()
 
 
+def build_forecast_error_excel_bytes(
+    df_monthly: Optional[pd.DataFrame],
+    df_daily: Optional[pd.DataFrame],
+    df_detail: pd.DataFrame,
+) -> bytes:
+    """Tahmin hatası ayrıştırma raporunu çok sekmeli (Aylık/Günlük/Saatlik) Excel baytlarına çevirir."""
+    def _clean(d: pd.DataFrame) -> pd.DataFrame:
+        out = d.copy()
+        for c in out.columns:
+            if isinstance(out[c].dtype, pd.DatetimeTZDtype):
+                out[c] = out[c].dt.tz_localize(None)
+        return out
+
+    buf = io.BytesIO()
+    with pd.ExcelWriter(buf, engine="openpyxl") as writer:
+        if df_monthly is not None and not df_monthly.empty:
+            _clean(df_monthly).to_excel(writer, index=False, sheet_name="Aylik_Ozet")
+        if df_daily is not None and not df_daily.empty:
+            _clean(df_daily).to_excel(writer, index=False, sheet_name="Gunluk_Ozet")
+        _clean(df_detail).to_excel(writer, index=False, sheet_name="Saatlik_Detay")
+    return buf.getvalue()
+
+
 def resolve_plant_rated_mw(plant_id: str) -> Optional[float]:
     """Santralin kurulu gücünü (MW) yalnızca benzersiz türbin kayıtlarından veya registry'den çözer."""
     try:
@@ -225,51 +248,132 @@ def _load_epias_hourly_for_plant_cached(
     epias_mtime_ns: int,
     epias_size: int,
 ) -> pd.DataFrame:
-    """Merkezi EPİAŞ parquet'inden yalnızca ilgili santralin saatlik üretimini okur."""
+    """Merkezi EPİAŞ parquet'inden yalnızca ilgili santralin saatlik toplam, rüzgâr ve güneş üretimini okur."""
     _ = (epias_mtime_ns, epias_size)
+    empty_cols = ["Timestamp", "Gerç. Üretim (MWh)", "Gerç. Rüzgâr (MWh)", "Gerç. Güneş (MWh)"]
     if not epias_path or not os.path.exists(epias_path):
-        return pd.DataFrame(columns=["Timestamp", "Gerç. Üretim (MWh)"])
+        return pd.DataFrame(columns=empty_cols)
     try:
-        df_ep = pd.read_parquet(
-            epias_path,
-            columns=["Timestamp", "Plant_Key", "Generation_MWh", "Wind_MWh"],
-            use_threads=False,
-        )
+        import pyarrow.parquet as pq
+
+        avail_schema = set(pq.ParquetFile(epias_path).schema.names)
+        read_cols = [c for c in ("Timestamp", "Plant_Key", "Generation_MWh", "Wind_MWh", "Solar_MWh") if c in avail_schema]
+        df_ep = pd.read_parquet(epias_path, columns=read_cols, use_threads=False)
     except Exception as exc:
         logger.debug("EPİAŞ central okuma hatası (%s): %s", plant_id, exc)
-        return pd.DataFrame(columns=["Timestamp", "Gerç. Üretim (MWh)"])
+        return pd.DataFrame(columns=empty_cols)
 
     if df_ep.empty or "Plant_Key" not in df_ep.columns:
-        return pd.DataFrame(columns=["Timestamp", "Gerç. Üretim (MWh)"])
+        return pd.DataFrame(columns=empty_cols)
 
     avail_keys = [str(k) for k in df_ep["Plant_Key"].dropna().unique().tolist()]
     matched_keys = _epias_plant_keys_for_id(plant_id, avail_keys)
     if not matched_keys:
-        return pd.DataFrame(columns=["Timestamp", "Gerç. Üretim (MWh)"])
+        return pd.DataFrame(columns=empty_cols)
 
     sub = df_ep[df_ep["Plant_Key"].astype(str).isin(matched_keys)].copy()
     sub["Timestamp"] = pd.to_datetime(sub["Timestamp"], errors="coerce")
     if isinstance(sub["Timestamp"].dtype, pd.DatetimeTZDtype):
         sub["Timestamp"] = sub["Timestamp"].dt.tz_localize(None)
-    gen = pd.to_numeric(sub["Wind_MWh"], errors="coerce")
-    fallback_g = pd.to_numeric(sub["Generation_MWh"], errors="coerce")
-    sub["Gerç. Üretim (MWh)"] = gen.where(gen.notna() & (gen > 0), fallback_g).fillna(0.0)
+
+    gen_tot = pd.to_numeric(sub["Generation_MWh"], errors="coerce") if "Generation_MWh" in sub.columns else pd.Series(dtype="float64")
+    gen_wind = pd.to_numeric(sub["Wind_MWh"], errors="coerce") if "Wind_MWh" in sub.columns else pd.Series(dtype="float64")
+    gen_sol = pd.to_numeric(sub["Solar_MWh"], errors="coerce") if "Solar_MWh" in sub.columns else pd.Series(0.0, index=sub.index)
+
+    # Tutarlı toplam üretim: hibrit santrallerde (örn. Saros RES+GES) her saatte Generation_MWh kullanılır;
+    # saf rüzgâr santrallerinde Generation_MWh == Wind_MWh'dir.
+    if not gen_tot.empty:
+        sub["Gerç. Üretim (MWh)"] = gen_tot.where(gen_tot.notna(), gen_wind).fillna(0.0)
+    else:
+        sub["Gerç. Üretim (MWh)"] = gen_wind.fillna(0.0)
+    sub["Gerç. Rüzgâr (MWh)"] = gen_wind.fillna(0.0) if not gen_wind.empty else sub["Gerç. Üretim (MWh)"]
+    sub["Gerç. Güneş (MWh)"] = gen_sol.fillna(0.0)
+
     return (
         sub.dropna(subset=["Timestamp"])
-        .groupby("Timestamp", as_index=False)["Gerç. Üretim (MWh)"]
+        .groupby("Timestamp", as_index=False)[["Gerç. Üretim (MWh)", "Gerç. Rüzgâr (MWh)", "Gerç. Güneş (MWh)"]]
         .sum()
         .sort_values("Timestamp")
         .reset_index(drop=True)
     )
 
 
+@safe_cache_data(max_entries=16, show_spinner=False)
+def _load_scada_hourly_wind_cached(
+    plant_id: str,
+    scada_path: str,
+    scada_mtime_ns: int,
+    scada_size: int,
+) -> pd.DataFrame:
+    """
+    Santralin `scada.parquet` dosyasından yalnızca zaman + rüzgâr hızı (+ varsa Gap_Filled)
+    sütunlarını dar okuyup saatlik saha ortalama hub rüzgâr hızını (m/s) döner (4 GB RAM dostu).
+    """
+    _ = (scada_mtime_ns, scada_size)
+    empty_df = pd.DataFrame(columns=["Timestamp", "SCADA Ort. Rüzgâr (m/s)"])
+    if not scada_path or not os.path.exists(scada_path):
+        return empty_df
+    try:
+        import pyarrow.parquet as pq
+        from loaders.column_resolver import resolve_scada_columns
+
+        schema_names = list(pq.ParquetFile(scada_path).schema.names)
+        resolved = resolve_scada_columns(schema_names, plant_id=plant_id)
+        time_col = getattr(resolved, "time_col", None) or next(
+            (c for c in ("PCTimeStamp", "Timestamp", "Time") if c in schema_names), None
+        )
+        wind_col = getattr(resolved, "wind_col", None) or next(
+            (c for c in ("WindSpeed_ms", "WindSpeed") if c in schema_names), None
+        )
+        if not time_col or not wind_col:
+            return empty_df
+        read_cols = [time_col, wind_col]
+        has_gap = "Gap_Filled" in schema_names
+        if has_gap:
+            read_cols.append("Gap_Filled")
+
+        df_w = pd.read_parquet(scada_path, columns=read_cols, use_threads=False)
+    except Exception as exc:
+        logger.debug("Dar SCADA rüzgâr okuması başarısız (%s): %s", plant_id, exc)
+        return empty_df
+
+    if df_w.empty:
+        return empty_df
+
+    if has_gap:
+        gap_m = df_w["Gap_Filled"].fillna(False).astype(bool)
+        df_w = df_w.loc[~gap_m]
+        if df_w.empty:
+            return empty_df
+
+    ts = pd.to_datetime(df_w[time_col], errors="coerce")
+    if isinstance(ts.dtype, pd.DatetimeTZDtype):
+        ts = ts.dt.tz_localize(None)
+    ws = pd.to_numeric(df_w[wind_col], errors="coerce")
+    valid = ts.notna() & ws.notna() & (ws >= 0.0) & (ws <= 50.0)
+    if not valid.any():
+        return empty_df
+
+    agg = pd.DataFrame({"Timestamp": ts.loc[valid].dt.floor("h"), "SCADA Ort. Rüzgâr (m/s)": ws.loc[valid]})
+    out = (
+        agg.groupby("Timestamp", as_index=False)["SCADA Ort. Rüzgâr (m/s)"]
+        .mean()
+        .sort_values("Timestamp")
+        .reset_index(drop=True)
+    )
+    out["SCADA Ort. Rüzgâr (m/s)"] = out["SCADA Ort. Rüzgâr (m/s)"].round(3)
+    return out
+
+
 def build_forecast_error_analysis(
     plant_id: str,
     df_hourly: pd.DataFrame,
+    pure_wind_hours_only: bool = False,
 ) -> Tuple[pd.DataFrame, pd.DataFrame, Dict[str, object], Optional[datetime.date]]:
     """
-    Saatlik EA DataFrame'i üzerine gerçek EPİAŞ üretimi + resmi YAT aralıklarını
-    ekleyip tahmin hatasını ayrıştırır.
+    Saatlik EA DataFrame'i üzerine gerçek EPİAŞ üretimi + resmi YAT aralıkları +
+    (dosyada `GÖP Rüzgâr (m/s)` varsa) dar SCADA saatlik hub rüzgârını ekleyip
+    tahmin hatasını ayrıştırır.
 
     Döner: (saatlik_detay_df, aylik_ozet_df, genel_ozet_dict, epias_max_date)
     """
@@ -286,6 +390,23 @@ def build_forecast_error_analysis(
     if not df_epias.empty:
         epias_max_date = pd.to_datetime(df_epias["Timestamp"]).max().date()
 
+    # Yalnızca yüklenen GÖP dosyasında rüzgâr hızı varsa dar SCADA rüzgârı oku (sıfır gereksiz yük)
+    df_scada_wind: Optional[pd.DataFrame] = None
+    if (
+        df_hourly is not None
+        and not df_hourly.empty
+        and "GÖP Rüzgâr (m/s)" in df_hourly.columns
+        and pd.to_numeric(df_hourly["GÖP Rüzgâr (m/s)"], errors="coerce").notna().any()
+    ):
+        sc_path = str(oku_scada(plant_id))
+        try:
+            st_sc = os.stat(sc_path) if os.path.exists(sc_path) else None
+            sc_m = int(st_sc.st_mtime_ns) if st_sc else 0
+            sc_s = int(st_sc.st_size) if st_sc else 0
+        except OSError:
+            sc_m, sc_s = 0, 0
+        df_scada_wind = _load_scada_hourly_wind_cached(plant_id, sc_path, sc_m, sc_s)
+
     try:
         from loaders.metadata_loader import load_curtailment_intervals
 
@@ -299,6 +420,8 @@ def build_forecast_error_analysis(
         df_epias=df_epias,
         curt_intervals=curt_intervals,
         rated_plant_mw=rated_mw,
+        df_scada_wind=df_scada_wind,
+        pure_wind_hours_only=pure_wind_hours_only,
     )
     summary["rated_mw"] = rated_mw
     return df_det, df_mon, summary, epias_max_date

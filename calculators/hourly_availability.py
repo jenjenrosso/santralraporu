@@ -349,9 +349,48 @@ def parse_gop_excel_dataframe(df_raw: pd.DataFrame) -> Tuple[pd.DataFrame, List[
             for k, orig in col_map.items()
             if ("tahmin" in k or "forecast" in k or "goptahmin" in k)
             and "turbin" not in k
+            and "wind" not in k
+            and "ruzgar" not in k
         ),
         None,
     )
+    gop_wind_col = next(
+        (
+            orig
+            for k, orig in col_map.items()
+            if (
+                "windspeed" in k
+                or "ruzgarhizi" in k
+                or ("wind" in k and "mwh" not in k and "turbin" not in k)
+                or ("ruzgar" in k and "mwh" not in k and "turbin" not in k)
+            )
+        ),
+        None,
+    )
+
+    if not date_col:
+        # Power BI dışa aktarımlarında A1 hücresi boş (Unnamed: 0) olabilir; değerlerden tarih desenini tanı
+        matched_cols = {
+            c for c in (hour_col, gop_turb_col, pbi_actual_col, gop_forecast_col, gop_wind_col) if c
+        }
+        cand_cols = [
+            orig
+            for k, orig in col_map.items()
+            if orig not in matched_cols and (k == "" or k.startswith("unnamed"))
+        ]
+        if not cand_cols and len(df_raw.columns) > 0 and df_raw.columns[0] not in matched_cols:
+            cand_cols = [df_raw.columns[0]]
+        for cand in cand_cols:
+            sample = [
+                v
+                for v in df_raw[cand].tolist()[:30]
+                if v is not None and str(v).strip() not in ("", "nan", "None")
+            ]
+            if sample:
+                ok_cnt = sum(1 for v in sample if _parse_single_date(v) is not None)
+                if (ok_cnt / len(sample)) >= 0.6:
+                    date_col = cand
+                    break
 
     missing = []
     if not date_col:
@@ -389,6 +428,14 @@ def parse_gop_excel_dataframe(df_raw: pd.DataFrame) -> Tuple[pd.DataFrame, List[
         if gop_forecast_col
         else None
     )
+    gop_wind_vals = (
+        pd.to_numeric(
+            df_raw[gop_wind_col].astype(str).str.replace(",", ".", regex=False),
+            errors="coerce",
+        )
+        if gop_wind_col
+        else None
+    )
 
     rows = []
     skipped = 0
@@ -403,6 +450,10 @@ def parse_gop_excel_dataframe(df_raw: pd.DataFrame) -> Tuple[pd.DataFrame, List[
         }
         if gop_fc_vals is not None and pd.notna(gop_fc_vals.iloc[idx]):
             rec["GÖP Tahmin (MWh)"] = round(float(gop_fc_vals.iloc[idx]), 4)
+        if gop_wind_vals is not None and pd.notna(gop_wind_vals.iloc[idx]):
+            w_v = float(gop_wind_vals.iloc[idx])
+            if 0.0 <= w_v <= 60.0:
+                rec["GÖP Rüzgâr (m/s)"] = round(w_v, 3)
         if pbi_vals is not None and pd.notna(pbi_vals.iloc[idx]):
             rec["Power BI Gerç. Türbin"] = round(float(pbi_vals.iloc[idx]), 2)
         rows.append(rec)
@@ -435,7 +486,13 @@ def merge_hourly_with_gop(
     if df_gop is not None and not df_gop.empty and "Timestamp" in df_gop.columns:
         cols_keep = [
             c
-            for c in ("Timestamp", "GÖP Türbin Sayısı", "GÖP Tahmin (MWh)", "Power BI Gerç. Türbin")
+            for c in (
+                "Timestamp",
+                "GÖP Türbin Sayısı",
+                "GÖP Tahmin (MWh)",
+                "GÖP Rüzgâr (m/s)",
+                "Power BI Gerç. Türbin",
+            )
             if c in df_gop.columns
         ]
         out = out.merge(df_gop[cols_keep], on="Timestamp", how="left")
@@ -498,14 +555,16 @@ def decompose_gop_forecast_error(
     df_epias: Optional[pd.DataFrame] = None,
     curt_intervals: Optional[Iterable[Tuple[object, object]]] = None,
     rated_plant_mw: Optional[float] = None,
+    df_scada_wind: Optional[pd.DataFrame] = None,
+    pure_wind_hours_only: bool = False,
 ) -> Tuple[pd.DataFrame, pd.DataFrame, Dict[str, object]]:
     """
     Saatlik GÖP Tahmini (`GÖP Tahmin (MWh)`), Gerçekleşen EPİAŞ/OSOS Üretimi,
-    Resmi YAT Aralıkları ve Hesaplanan Saatlik EA verilerini birleştirerek
-    tahmin hatasını:
-      1) Availability (EA) kaynaklı sapma (F_GÖP − F_EA-düzeltilmiş),
+    Resmi YAT Aralıkları, opsiyonel `GÖP Rüzgâr (m/s)` + SCADA Hub Rüzgârı ve
+    Hesaplanan Saatlik EA verilerini birleştirerek tahmin hatasını:
+      1) Availability (EA) kaynaklı sapma (hibrit santralde GES bileşeni korunarak),
       2) Resmi YAT/Kısıntı saatlerindeki sapma,
-      3) YAT dışı Saf Model / Meteoroloji hatası
+      3) YAT dışı Saf Model / Meteoroloji (rüzgâr hızı hatası vs. güç dönüşümü)
     olarak saatlik + aylık/günlük ayrıştırır.
 
     Döner: (saatlik_detay_df, aylik_ozet_df, genel_ozet_dict)
@@ -522,19 +581,56 @@ def decompose_gop_forecast_error(
         df["Timestamp"] = df["Timestamp"].dt.tz_localize(None)
 
     if df_epias is not None and not df_epias.empty and "Timestamp" in df_epias.columns:
-        gen_col = next((c for c in ("Gerç. Üretim (MWh)", "Wind_MWh", "Generation_MWh") if c in df_epias.columns), None)
+        gen_col = next(
+            (c for c in ("Gerç. Üretim (MWh)", "Generation_MWh", "Wind_MWh") if c in df_epias.columns),
+            None,
+        )
+        sol_col = next((c for c in ("Gerç. Güneş (MWh)", "Solar_MWh") if c in df_epias.columns), None)
+        wnd_col = next((c for c in ("Gerç. Rüzgâr (MWh)", "Wind_MWh") if c in df_epias.columns), None)
         if gen_col:
-            ep = df_epias[["Timestamp", gen_col]].copy()
+            use_cols = ["Timestamp", gen_col]
+            if sol_col and sol_col not in use_cols:
+                use_cols.append(sol_col)
+            if wnd_col and wnd_col not in use_cols:
+                use_cols.append(wnd_col)
+            ep = df_epias[use_cols].copy()
             ep["Timestamp"] = pd.to_datetime(ep["Timestamp"], errors="coerce")
             if isinstance(ep["Timestamp"].dtype, pd.DatetimeTZDtype):
                 ep["Timestamp"] = ep["Timestamp"].dt.tz_localize(None)
-            ep = ep.rename(columns={gen_col: "Gerç. Üretim (MWh)"})
-            ep = ep.groupby("Timestamp", as_index=False)["Gerç. Üretim (MWh)"].sum()
+            rename_map = {gen_col: "Gerç. Üretim (MWh)"}
+            if sol_col and sol_col != gen_col:
+                rename_map[sol_col] = "Gerç. Güneş (MWh)"
+            if wnd_col and wnd_col != gen_col:
+                rename_map[wnd_col] = "Gerç. Rüzgâr (MWh)"
+            ep = ep.rename(columns=rename_map)
+            agg_cols = [c for c in ("Gerç. Üretim (MWh)", "Gerç. Rüzgâr (MWh)", "Gerç. Güneş (MWh)") if c in ep.columns]
+            ep = ep.groupby("Timestamp", as_index=False)[agg_cols].sum()
             df = df.merge(ep, on="Timestamp", how="left")
+
     if "Gerç. Üretim (MWh)" not in df.columns:
         df["Gerç. Üretim (MWh)"] = np.nan
+    if "Gerç. Güneş (MWh)" not in df.columns:
+        df["Gerç. Güneş (MWh)"] = 0.0
+
+    # Opsiyonel SCADA saatlik hub-height rüzgâr birleştirmesi
+    if df_scada_wind is not None and not df_scada_wind.empty and "Timestamp" in df_scada_wind.columns:
+        sc_w_col = next(
+            (c for c in ("SCADA Ort. Rüzgâr (m/s)", "WindSpeed_ms") if c in df_scada_wind.columns),
+            None,
+        )
+        if sc_w_col:
+            sw = df_scada_wind[["Timestamp", sc_w_col]].copy()
+            sw["Timestamp"] = pd.to_datetime(sw["Timestamp"], errors="coerce")
+            if isinstance(sw["Timestamp"].dtype, pd.DatetimeTZDtype):
+                sw["Timestamp"] = sw["Timestamp"].dt.tz_localize(None)
+            sw = sw.rename(columns={sc_w_col: "SCADA Ort. Rüzgâr (m/s)"})
+            sw = sw.groupby("Timestamp", as_index=False)["SCADA Ort. Rüzgâr (m/s)"].mean()
+            df = df.merge(sw, on="Timestamp", how="left")
 
     df["YAT Saati"] = _yat_hour_flags(df["Timestamp"], curt_intervals)
+    solar_mwh = pd.to_numeric(df["Gerç. Güneş (MWh)"], errors="coerce").fillna(0.0).clip(lower=0.0)
+    df["GES Aktif Saat"] = solar_mwh > 0.1
+    is_hybrid_plant = bool(df["GES Aktif Saat"].any())
 
     gop_t = pd.to_numeric(df["GÖP Türbin Sayısı"], errors="coerce")
     act_t = pd.to_numeric(df["Gerç. Emreamade Türbin"], errors="coerce")
@@ -543,7 +639,11 @@ def decompose_gop_forecast_error(
 
     valid_ea = gop_t.notna() & (gop_t > 0) & act_t.notna() & gop_fc.notna()
     ea_ratio = np.where(valid_ea, act_t / gop_t, np.nan)
-    df["EA-Düzeltilmiş Tahmin (MWh)"] = np.round(np.where(valid_ea, gop_fc * ea_ratio, np.nan), 3)
+    # Hibrit santrallerde (GES > 0.1 MWh) rüzgâr türbini EA ölçeklemesi yalnızca rüzgâr bileşenine uygulanır; GES korunur.
+    solar_base = np.where(df["GES Aktif Saat"], np.minimum(gop_fc, solar_mwh), 0.0)
+    wind_part = np.maximum(0.0, gop_fc - solar_base)
+    ea_adj_fc = np.where(valid_ea, solar_base + wind_part * ea_ratio, np.nan)
+    df["EA-Düzeltilmiş Tahmin (MWh)"] = np.round(ea_adj_fc, 3)
 
     valid_cmp = valid_ea & act_gen.notna()
     raw_err = np.where(valid_cmp, gop_fc - act_gen, np.nan)
@@ -556,12 +656,31 @@ def decompose_gop_forecast_error(
     df["EA Etki Farkı (MWh)"] = np.round(np.where(valid_ea, gop_fc - df["EA-Düzeltilmiş Tahmin (MWh)"], np.nan), 3)
     df["EA Hata Kazancı (MWh)"] = np.round(np.abs(raw_err) - np.abs(adj_err), 3)
 
-    valid_df = df.loc[valid_cmp].copy()
+    # Opsiyonel hub-height rüzgâr hızı kıyaslaması
+    has_wind_cols = ("GÖP Rüzgâr (m/s)" in df.columns) and ("SCADA Ort. Rüzgâr (m/s)" in df.columns)
+    if has_wind_cols:
+        gop_ws = pd.to_numeric(df["GÖP Rüzgâr (m/s)"], errors="coerce")
+        sc_ws = pd.to_numeric(df["SCADA Ort. Rüzgâr (m/s)"], errors="coerce")
+        valid_ws = gop_ws.notna() & sc_ws.notna()
+        df["SCADA Ort. Rüzgâr (m/s)"] = np.round(sc_ws, 3)
+        df["Rüzgâr Hatası (GÖP − SCADA, m/s)"] = np.round(np.where(valid_ws, gop_ws - sc_ws, np.nan), 3)
+        df["|Rüzgâr Hatası| (m/s)"] = np.round(np.abs(df["Rüzgâr Hatası (GÖP − SCADA, m/s)"]), 3)
+
+    total_solar_active = int((valid_cmp & df["GES Aktif Saat"]).sum())
+    scope_mask = valid_cmp & (~df["GES Aktif Saat"]) if (pure_wind_hours_only and is_hybrid_plant) else valid_cmp
+    valid_df = df.loc[scope_mask].copy()
     if valid_df.empty:
-        return df, pd.DataFrame(), {"valid_hours": 0, "has_forecast": bool(gop_fc.notna().any())}
+        return df, pd.DataFrame(), {
+            "valid_hours": 0,
+            "has_forecast": bool(gop_fc.notna().any()),
+            "is_hybrid_plant": is_hybrid_plant,
+            "solar_active_hours": total_solar_active,
+            "pure_wind_hours_only": bool(pure_wind_hours_only and is_hybrid_plant),
+        }
 
     valid_df["Ay"] = valid_df["Timestamp"].dt.strftime("%Y-%m")
     valid_df["Gün"] = valid_df["Timestamp"].dt.strftime("%Y-%m-%d")
+    has_wind_data = has_wind_cols and bool(valid_df["|Rüzgâr Hatası| (m/s)"].notna().any())
 
     def _agg_period(sub: pd.DataFrame, group_col: str) -> pd.DataFrame:
         rows_out = []
@@ -587,26 +706,39 @@ def decompose_gop_forecast_error(
             tot_down = g["Duruşta Türbin Eşdeğeri"].sum()
             maj_share = (float(g["Majör Duruş Eşdeğeri"].sum()) / float(tot_down) * 100.0) if tot_down > 0 else 0.0
 
-            rows_out.append(
-                {
-                    group_col: key,
-                    "Saat": int(n_h),
-                    "YAT Saati": n_yat,
-                    "Ort. GÖP EA (%)": round(float(g["GÖP EA (%)"].mean()), 2),
-                    "Ort. Gerç. EA (%)": round(float(g["Gerç. EA (%)"].mean()), 2),
-                    "EA Farkı (puan)": round(float(g["Fark (EA Puan %)"].mean()), 2),
-                    "Majör Duruş Payı (%)": round(maj_share, 1),
-                    "Toplam GÖP (MWh)": round(float(g["GÖP Tahmin (MWh)"].sum()), 2),
-                    "Toplam OSOS (MWh)": round(float(g["Gerç. Üretim (MWh)"].sum()), 2),
-                    "Ham MAE (MWh)": round(raw_mae, 2),
-                    "EA-Düz. MAE (MWh)": round(adj_mae, 2),
-                    "Saf Model MAE (YAT Hariç, MWh)": round(mod_mae, 2) if pd.notna(mod_mae) else np.nan,
-                    "Ham NMAE (%)": round(raw_nmae, 2) if pd.notna(raw_nmae) else np.nan,
-                    "EA-Düz. NMAE (%)": round(adj_nmae, 2) if pd.notna(adj_nmae) else np.nan,
-                    "Saf Model NMAE (%)": round(mod_nmae, 2) if pd.notna(mod_nmae) else np.nan,
-                    "EA Hata Payı (YAT Hariç, %)": round(ea_share_pct, 1) if pd.notna(ea_share_pct) else np.nan,
-                }
-            )
+            rec_out = {
+                group_col: key,
+                "Saat": int(n_h),
+                "YAT Saati": n_yat,
+                "Ort. GÖP EA (%)": round(float(g["GÖP EA (%)"].mean()), 2),
+                "Ort. Gerç. EA (%)": round(float(g["Gerç. EA (%)"].mean()), 2),
+                "EA Farkı (puan)": round(float(g["Fark (EA Puan %)"].mean()), 2),
+                "Majör Duruş Payı (%)": round(maj_share, 1),
+                "Toplam GÖP (MWh)": round(float(g["GÖP Tahmin (MWh)"].sum()), 2),
+                "Toplam OSOS (MWh)": round(float(g["Gerç. Üretim (MWh)"].sum()), 2),
+                "Ham MAE (MWh)": round(raw_mae, 2),
+                "EA-Düz. MAE (MWh)": round(adj_mae, 2),
+                "Saf Model MAE (YAT Hariç, MWh)": round(mod_mae, 2) if pd.notna(mod_mae) else np.nan,
+                "Ham NMAE (%)": round(raw_nmae, 2) if pd.notna(raw_nmae) else np.nan,
+                "EA-Düz. NMAE (%)": round(adj_nmae, 2) if pd.notna(adj_nmae) else np.nan,
+                "Saf Model NMAE (%)": round(mod_nmae, 2) if pd.notna(mod_nmae) else np.nan,
+                "EA Hata Payı (YAT Hariç, %)": round(ea_share_pct, 1) if pd.notna(ea_share_pct) else np.nan,
+            }
+            if is_hybrid_plant and not pure_wind_hours_only:
+                rec_out["GES Aktif Saat"] = int(g["GES Aktif Saat"].sum())
+            if has_wind_data:
+                gw = g.loc[g["|Rüzgâr Hatası| (m/s)"].notna()]
+                if not gw.empty:
+                    rec_out["Ort. GÖP Rüzgâr (m/s)"] = round(float(gw["GÖP Rüzgâr (m/s)"].mean()), 2)
+                    rec_out["Ort. SCADA Rüzgâr (m/s)"] = round(float(gw["SCADA Ort. Rüzgâr (m/s)"].mean()), 2)
+                    rec_out["Rüzgâr MAE (m/s)"] = round(float(gw["|Rüzgâr Hatası| (m/s)"].mean()), 2)
+                    rec_out["Rüzgâr Bias (m/s)"] = round(float(gw["Rüzgâr Hatası (GÖP − SCADA, m/s)"].mean()), 2)
+                else:
+                    rec_out["Ort. GÖP Rüzgâr (m/s)"] = np.nan
+                    rec_out["Ort. SCADA Rüzgâr (m/s)"] = np.nan
+                    rec_out["Rüzgâr MAE (m/s)"] = np.nan
+                    rec_out["Rüzgâr Bias (m/s)"] = np.nan
+            rows_out.append(rec_out)
         return pd.DataFrame(rows_out)
 
     monthly_df = _agg_period(valid_df, "Ay")
@@ -623,9 +755,92 @@ def decompose_gop_forecast_error(
     tot_down_all = float(valid_df["Duruşta Türbin Eşdeğeri"].sum())
     maj_down_all = float(valid_df["Majör Duruş Eşdeğeri"].sum())
 
+    # Hibrit santralde saf rüzgâr (GES=0, YAT hariç) özet referansı
+    pw_sub = df.loc[valid_cmp & (~df["YAT Saati"]) & (~df["GES Aktif Saat"])]
+    pw_raw_mae = round(float(pw_sub["|Ham Hata| (MWh)"].mean()), 2) if not pw_sub.empty else np.nan
+    pw_adj_mae = round(float(pw_sub["|EA-Düz. Hata| (MWh)"].mean()), 2) if not pw_sub.empty else np.nan
+    pw_red = (
+        round(((pw_raw_mae - pw_adj_mae) / pw_raw_mae) * 100.0, 1)
+        if (pd.notna(pw_raw_mae) and pw_raw_mae > 1e-6 and pd.notna(pw_adj_mae))
+        else np.nan
+    )
+
+    # Rüzgâr hızı (hub-height) doğrulama & meteoroloji korelasyonu
+    wind_summary: Dict[str, object] = {
+        "has_wind_comparison": False,
+        "wind_valid_hours": 0,
+    }
+    if has_wind_data:
+        w_all = valid_df.loc[valid_df["|Rüzgâr Hatası| (m/s)"].notna()]
+        # R² ve rejim ayrımını YAT & GES hariç saf rüzgâr saatlerinde kur (güneş bulutluluk hatasını karıştırma)
+        w_pure = w_all.loc[(~w_all["YAT Saati"]) & (~w_all["GES Aktif Saat"])]
+        if len(w_pure) >= 10:
+            w_scope = w_pure
+            w_scope_label = "YAT & GES Hariç Saf Rüzgâr"
+        else:
+            w_scope = w_all.loc[~w_all["YAT Saati"]] if not w_all.loc[~w_all["YAT Saati"]].empty else w_all
+            w_scope_label = "YAT Hariç"
+
+        w_err = w_all["Rüzgâr Hatası (GÖP − SCADA, m/s)"].to_numpy(dtype=np.float64)
+        wind_mae = float(np.mean(np.abs(w_err)))
+        wind_rmse = float(np.sqrt(np.mean(w_err ** 2)))
+        wind_bias = float(np.mean(w_err))
+
+        r_val = np.nan
+        r2_pct = np.nan
+        slope = np.nan
+        intercept = np.nan
+        if len(w_scope) >= 10:
+            x_w = w_scope["Rüzgâr Hatası (GÖP − SCADA, m/s)"].to_numpy(dtype=np.float64)
+            y_p = w_scope["EA-Düz. Hata (MWh)"].to_numpy(dtype=np.float64)
+            sx = float(np.std(x_w))
+            sy = float(np.std(y_p))
+            if sx > 1e-9 and sy > 1e-9:
+                r_val = float(np.corrcoef(x_w, y_p)[0, 1])
+                r2_pct = round((r_val ** 2) * 100.0, 1)
+                slope, intercept = np.polyfit(x_w, y_p, 1)
+                slope = round(float(slope), 2)
+                intercept = round(float(intercept), 2)
+
+        acc_m = w_scope["|Rüzgâr Hatası| (m/s)"] <= 1.0
+        w_acc = w_scope.loc[acc_m]
+        w_miss = w_scope.loc[~acc_m]
+        tot_scope_err = float(w_scope["|EA-Düz. Hata| (MWh)"].sum())
+        miss_err_share = (
+            round((float(w_miss["|EA-Düz. Hata| (MWh)"].sum()) / tot_scope_err) * 100.0, 1)
+            if tot_scope_err > 1e-6
+            else 0.0
+        )
+
+        wind_summary = {
+            "has_wind_comparison": True,
+            "wind_valid_hours": int(len(w_all)),
+            "wind_scope_hours": int(len(w_scope)),
+            "wind_r2_scope": w_scope_label,
+            "wind_mae_ms": round(wind_mae, 2),
+            "wind_rmse_ms": round(wind_rmse, 2),
+            "wind_bias_ms": round(wind_bias, 2),
+            "wind_err_corr": round(r_val, 3) if pd.notna(r_val) else np.nan,
+            "wind_err_r2_pct": r2_pct,
+            "wind_slope_mwh_per_ms": slope,
+            "wind_intercept_mwh": intercept,
+            "wind_acc_hours": int(len(w_acc)),
+            "wind_acc_adj_mae_mwh": round(float(w_acc["|EA-Düz. Hata| (MWh)"].mean()), 2) if not w_acc.empty else np.nan,
+            "wind_miss_hours": int(len(w_miss)),
+            "wind_miss_adj_mae_mwh": round(float(w_miss["|EA-Düz. Hata| (MWh)"].mean()), 2) if not w_miss.empty else np.nan,
+            "wind_miss_error_share_pct": miss_err_share,
+        }
+
     summary = {
         "valid_hours": int(len(valid_df)),
         "yat_hours": int(valid_df["YAT Saati"].sum()),
+        "is_hybrid_plant": is_hybrid_plant,
+        "solar_active_hours": total_solar_active,
+        "pure_wind_hours_only": bool(pure_wind_hours_only and is_hybrid_plant),
+        "pure_wind_hours": int(len(pw_sub)),
+        "pure_wind_raw_mae_mwh": pw_raw_mae,
+        "pure_wind_adj_mae_mwh": pw_adj_mae,
+        "pure_wind_ea_reduction_pct": pw_red,
         "avg_gop_ea_pct": round(float(valid_df["GÖP EA (%)"].mean()), 2),
         "avg_act_ea_pct": round(float(valid_df["Gerç. EA (%)"].mean()), 2),
         "ea_gap_pp": round(float(valid_df["Fark (EA Puan %)"].mean()), 2),
@@ -642,5 +857,6 @@ def decompose_gop_forecast_error(
         "yat_error_mwh": round(float(valid_df.loc[valid_df["YAT Saati"], "|EA-Düz. Hata| (MWh)"].sum()), 1),
         "total_abs_error_mwh": round(float(valid_df["|Ham Hata| (MWh)"].sum()), 1),
         "daily_df": daily_df,
+        **wind_summary,
     }
     return df, monthly_df, summary

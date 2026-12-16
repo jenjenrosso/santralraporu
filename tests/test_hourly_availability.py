@@ -329,3 +329,147 @@ def test_error_decomposition_tab_contract_and_renders_cleanly():
     assert len(tab2_btns) == 1
     tab2_btns[0].click().run()
     assert not at.exception, f"Sekme 2 render hatası: {at.exception}"
+
+
+def test_parse_gop_excel_unnamed_a1_and_windspeed():
+    """Power BI çıktısında A1 hücresi boş (Unnamed: 0) olsa da tarih + GÖP WindSpeed okunmalı."""
+    import pandas as pd
+    from calculators.hourly_availability import parse_gop_excel_dataframe
+
+    df_raw = pd.DataFrame(
+        {
+            "Unnamed: 0": ["1 Ocak 2026 Perşembe", "1 Ocak 2026 Perşembe", "2 Ocak 2026 Cuma"],
+            "PowerHour": ["00:00:00", "01:00:00", "00:00:00"],
+            "GÖP Türbin Sayısı": [25, 25, 25],
+            "GÖP Tahmin (MWh)": ["9,637", "14,984", "7,533"],
+            "GÖP WindSpeed": ["5,17", "5,43", "3,53"],
+        }
+    )
+    parsed, warns = parse_gop_excel_dataframe(df_raw)
+    assert not warns
+    assert len(parsed) == 3
+    assert parsed["GÖP Tahmin (MWh)"].tolist() == [9.637, 14.984, 7.533]
+    assert parsed["GÖP Rüzgâr (m/s)"].tolist() == [5.17, 5.43, 3.53]
+    assert parsed["Timestamp"].iloc[0] == pd.Timestamp("2026-01-01 00:00:00")
+    assert parsed["Timestamp"].iloc[2] == pd.Timestamp("2026-01-02 00:00:00")
+
+
+def test_decompose_hybrid_saros_protects_solar_and_supports_pure_wind_filter():
+    """Hibrit santralde (Solar > 0.1) türbin EA ölçeklemesi GES üretimini düşürmemeli; saf rüzgâr filtresi çalışmalı."""
+    import pandas as pd
+    from calculators.hourly_availability import decompose_gop_forecast_error
+
+    ts_list = [pd.Timestamp("2026-01-01 04:00:00"), pd.Timestamp("2026-01-01 15:00:00")]
+    df_h = pd.DataFrame(
+        {
+            "Timestamp": ts_list,
+            "GÖP Türbin Sayısı": [25.0, 25.0],
+            "Gerç. Emreamade Türbin": [20.0, 20.0],  # 0.80 EA oranı
+            "GÖP EA (%)": [92.59, 92.59],
+            "Gerç. EA (%)": [74.07, 74.07],
+            "Fark (EA Puan %)": [-18.52, -18.52],
+            "Duruşta Türbin Eşdeğeri": [7.0, 7.0],
+            "Majör Duruş Eşdeğeri": [2.0, 2.0],
+            "GÖP Tahmin (MWh)": [100.0, 55.0],
+        }
+    )
+    df_ep = pd.DataFrame(
+        {
+            "Timestamp": ts_list,
+            "Gerç. Üretim (MWh)": [80.0, 48.5],
+            "Gerç. Rüzgâr (MWh)": [80.0, 0.0],
+            "Gerç. Güneş (MWh)": [0.0, 48.5],
+        }
+    )
+
+    df_det, _, summ = decompose_gop_forecast_error(df_h, df_epias=df_ep, rated_plant_mw=148.5)
+    assert summ["is_hybrid_plant"] is True
+    assert summ["solar_active_hours"] == 1
+    # 04:00 (GES=0): 100 * 0.8 = 80.0
+    assert df_det.loc[0, "EA-Düzeltilmiş Tahmin (MWh)"] == 80.0
+    # 15:00 (GES=48.5): 48.5 + (55.0 - 48.5) * 0.8 = 48.5 + 5.2 = 53.7 (GES 48.5 korunur!)
+    assert df_det.loc[1, "EA-Düzeltilmiş Tahmin (MWh)"] == 53.7
+
+    # Yalnızca saf rüzgâr saatleri filtresi (GES = 0) -> sadece 04:00 saati kalır
+    _, _, summ_pw = decompose_gop_forecast_error(
+        df_h, df_epias=df_ep, rated_plant_mw=148.5, pure_wind_hours_only=True
+    )
+    assert summ_pw["valid_hours"] == 1
+    assert summ_pw["pure_wind_hours_only"] is True
+    assert summ_pw["adj_mae_mwh"] == 0.0
+
+
+def test_decompose_wind_forensics_r2_and_threshold_split():
+    """Hub-height rüzgâr hatası (GÖP - SCADA) ile EA-düzeltilmiş üretim hatası R² ve ±1 m/s ayrımı."""
+    import numpy as np
+    import pandas as pd
+    from calculators.hourly_availability import decompose_gop_forecast_error
+
+    n = 12
+    ts_list = pd.date_range("2026-01-01 00:00:00", periods=n, freq="1h")
+    # İlk 6 saat |ΔV| <= 0.5 m/s (isabetli), son 6 saat |ΔV| = 2.0..3.0 m/s (sapmalı)
+    sc_ws = np.array([6.0, 6.5, 7.0, 7.5, 8.0, 8.5, 9.0, 9.5, 10.0, 8.5, 7.5, 6.5])
+    dv = np.array([0.2, -0.3, 0.4, -0.2, 0.5, -0.4, -2.0, -2.5, -3.0, 2.0, 2.5, 3.0])
+    gop_ws = sc_ws + dv
+    # EA-düzeltilmiş hata doğrudan rüzgâr hatasıyla orantılı (10 MWh / (m/s))
+    act_gen = np.full(n, 60.0)
+    gop_fc = act_gen + dv * 10.0
+
+    df_h = pd.DataFrame(
+        {
+            "Timestamp": ts_list,
+            "GÖP Türbin Sayısı": np.full(n, 25.0),
+            "Gerç. Emreamade Türbin": np.full(n, 25.0),
+            "GÖP EA (%)": np.full(n, 100.0),
+            "Gerç. EA (%)": np.full(n, 100.0),
+            "Fark (EA Puan %)": np.zeros(n),
+            "Duruşta Türbin Eşdeğeri": np.zeros(n),
+            "Majör Duruş Eşdeğeri": np.zeros(n),
+            "GÖP Tahmin (MWh)": gop_fc,
+            "GÖP Rüzgâr (m/s)": gop_ws,
+        }
+    )
+    df_ep = pd.DataFrame({"Timestamp": ts_list, "Generation_MWh": act_gen})
+    df_sw = pd.DataFrame({"Timestamp": ts_list, "SCADA Ort. Rüzgâr (m/s)": sc_ws})
+
+    df_det, df_mon, summ = decompose_gop_forecast_error(
+        df_h, df_epias=df_ep, rated_plant_mw=148.5, df_scada_wind=df_sw
+    )
+    assert summ["has_wind_comparison"] is True
+    assert summ["wind_valid_hours"] == 12
+    assert summ["wind_err_r2_pct"] == 100.0
+    assert summ["wind_slope_mwh_per_ms"] == 10.0
+    assert summ["wind_acc_hours"] == 6
+    assert summ["wind_miss_hours"] == 6
+    assert summ["wind_acc_adj_mae_mwh"] < summ["wind_miss_adj_mae_mwh"]
+    assert summ["wind_miss_error_share_pct"] > 85.0
+    assert "Rüzgâr MAE (m/s)" in df_mon.columns
+    assert "Rüzgâr Hatası (GÖP − SCADA, m/s)" in df_det.columns
+
+
+def test_load_scada_hourly_wind_cached_excludes_gap_filled_and_resolves_schema(tmp_path):
+    """Dar SCADA rüzgâr okuyucu ScadaSchema üzerinden WindSpeed_ms okumalı ve Gap_Filled=True satırlarını dışlamalı."""
+    import os
+    import pandas as pd
+    from services.hourly_availability_service import _load_scada_hourly_wind_cached
+
+    pq_file = tmp_path / "scada_test.parquet"
+    df_sc = pd.DataFrame(
+        {
+            "PCTimeStamp": [
+                "2026-01-01 00:00:00",
+                "2026-01-01 00:10:00",
+                "2026-01-01 00:20:00",
+                "2026-01-01 01:00:00",
+            ],
+            "WindSpeed_ms": [6.0, 8.0, 25.0, 10.0],
+            "Gap_Filled": [False, False, True, False],
+        }
+    )
+    df_sc.to_parquet(pq_file, index=False)
+    st_info = os.stat(pq_file)
+    out = _load_scada_hourly_wind_cached("9 - Saros WPP", str(pq_file), int(st_info.st_mtime_ns), int(st_info.st_size))
+    assert len(out) == 2
+    # 00:00 -> (6.0 + 8.0)/2 = 7.0 (Gap_Filled=True 25.0 hariç!)
+    assert out.loc[0, "SCADA Ort. Rüzgâr (m/s)"] == 7.0
+    assert out.loc[1, "SCADA Ort. Rüzgâr (m/s)"] == 10.0

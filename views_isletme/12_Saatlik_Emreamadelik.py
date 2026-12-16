@@ -26,6 +26,7 @@ from calculators.hourly_availability import parse_gop_excel_dataframe
 from config.plant_registry import list_plants
 from services.hourly_availability_service import (
     build_forecast_error_analysis,
+    build_forecast_error_excel_bytes,
     build_hourly_availability_excel_bytes,
     build_hourly_availability_report,
     get_plant_event_date_bounds,
@@ -142,10 +143,13 @@ def main() -> None:
 
     with c_top3:
         gop_file = st.file_uploader(
-            "📤 GÖP Excel / CSV Yükle (`PowerDate | PowerHour | GÖP Türbin Sayısı | [GÖP Tahmin (MWh)]`)",
+            "📤 GÖP Excel / CSV Yükle (`[PowerDate] | PowerHour | GÖP Türbin Sayısı | [GÖP Tahmin] | [GÖP WindSpeed]`)",
             type=["xlsx", "xls", "csv"],
             key=f"hea_gop_up_{sel_plant}",
-            help="Power BI çıktısı birebir desteklenir (örn. '16 Aralık 2026 Çarşamba' | '00:00:00' | 23 | 120,69).",
+            help=(
+                "Power BI çıktısı birebir desteklenir (A1 hücresi boş olsa da tarih tanınır). "
+                "Örn: '1 Ocak 2026 Perşembe' | '00:00:00' | 25 | 9,637 | 5,17."
+            ),
         )
 
     df_gop, gop_warns = _parse_uploaded_gop(gop_file)
@@ -157,10 +161,16 @@ def main() -> None:
     if df_gop is not None and not df_gop.empty:
         def_start = df_gop["Timestamp"].min().date()
         def_end = df_gop["Timestamp"].max().date()
+        _extra_tags = []
+        if "GÖP Tahmin (MWh)" in df_gop.columns and df_gop["GÖP Tahmin (MWh)"].notna().any():
+            _extra_tags.append("GÖP Tahmin (MWh)")
+        if "GÖP Rüzgâr (m/s)" in df_gop.columns and df_gop["GÖP Rüzgâr (m/s)"].notna().any():
+            _extra_tags.append("GÖP WindSpeed (Hub m/s)")
+        _extra_txt = f" · Algılanan ek sütunlar: **{', '.join(_extra_tags)}**" if _extra_tags else ""
         st.success(
             f"✅ GÖP dosyası yüklendi: **{len(df_gop):,} saatlik satır** "
             f"(`{def_start.strftime('%d.%m.%Y')}` → `{def_end.strftime('%d.%m.%Y')}` · "
-            f"ort. GÖP: **{df_gop['GÖP Türbin Sayısı'].mean():.2f}** türbin)."
+            f"ort. GÖP: **{df_gop['GÖP Türbin Sayısı'].mean():.2f}** türbin){_extra_txt}."
         )
     elif ev_max is not None:
         def_end = ev_max
@@ -434,21 +444,50 @@ def _render_error_decomposition_tab(
     end_d: datetime.date,
     ev_max: Optional[datetime.date],
 ) -> None:
-    """GÖP Tahmin Hatası Ayrıştırma (EA vs. Model/Meteoroloji & YAT) sekmesini render eder."""
-    render_section_header("🔍 GÖP Tahmin Hatası Ayrıştırma (EA vs. Model / Meteoroloji)")
+    """GÖP Tahmin Hatası Ayrıştırma (EA vs. Meteoroloji/Rüzgâr vs. Güç Dönüşümü & YAT) sekmesini render eder."""
+    render_section_header("🔍 GÖP Tahmin Hatası Ayrıştırma (EA vs. Meteoroloji / Model & YAT)")
     if "GÖP Tahmin (MWh)" not in df_hourly.columns or not df_hourly["GÖP Tahmin (MWh)"].notna().any():
         st.info(
-            "📤 Bu analizi çalıştırmak için yukarıdan içinde **`GÖP Tahmin (MWh)`** sütunu da bulunan "
-            "Excel/CSV dosyasını yükleyin (`PowerDate | PowerHour | GÖP Türbin Sayısı | GÖP Tahmin (MWh)`)."
+            "📤 Bu analizi çalıştırmak için yukarıdan içinde **`GÖP Tahmin (MWh)`** (ve isteğe bağlı **`GÖP WindSpeed`**) "
+            "sütunları bulunan Excel/CSV dosyasını yükleyin (`[PowerDate] | PowerHour | GÖP Türbin Sayısı | GÖP Tahmin (MWh) | [GÖP WindSpeed]`)."
         )
         return
 
-    df_det, df_mon, summary, epias_max = build_forecast_error_analysis(sel_plant, df_hourly)
+    _safe_p2 = "".join(ch if (ch.isalnum() or ch in ("-", "_")) else "_" for ch in sel_plant).strip("_")
+    df_det, df_mon, summary, epias_max = build_forecast_error_analysis(
+        sel_plant,
+        df_hourly,
+        pure_wind_hours_only=False,
+    )
+
     if epias_max is not None and end_d > epias_max:
         st.warning(
             f"⚠️ `{sel_plant}` için EPİAŞ gerçekleşen üretim verisi **{epias_max.strftime('%d.%m.%Y')}** tarihinde bitiyor; "
             f"sonraki saatler kıyaslamaya katılmaz (yalnızca ortak eşleşen saatler değerlendirilir)."
         )
+
+    is_hybrid = bool(summary.get("is_hybrid_plant"))
+    solar_hrs = int(summary.get("solar_active_hours") or 0)
+    rated_mw = summary.get("rated_mw")
+    pure_wind_only = False
+    if is_hybrid:
+        _cap_note = f" (NMAE kayıtlı rüzgâr kurulu gücü **{rated_mw:.1f} MW** üzerinden normalize edilir)" if rated_mw else ""
+        st.info(
+            f"☀️ **Hibrit Santral (RES + GES) Algılandı:** Seçili aralıkta **{solar_hrs:,} saat** güneş üretimi aktif (`Solar > 0,1 MWh`). "
+            f"GÖP tahmini hibrit toplam olduğu için EPİAŞ **toplam üretimi (RES+GES)** baz alındı; gündüz saatlerinde rüzgâr türbini "
+            f"EA ölçeklemesi yalnızca rüzgâr bileşenine uygulanır (GES üretimi korunur){_cap_note}."
+        )
+        pure_wind_only = st.checkbox(
+            "🌬️ Yalnızca Saf Rüzgâr Saatlerini Göster (GES = 0 · Güneş bulutluluk hatasını dışla)",
+            value=False,
+            key=f"herr_pw_{_safe_p2}",
+        )
+        if pure_wind_only:
+            df_det, df_mon, summary, epias_max = build_forecast_error_analysis(
+                sel_plant,
+                df_hourly,
+                pure_wind_hours_only=True,
+            )
 
     valid_hrs = int(summary.get("valid_hours") or 0)
     if valid_hrs == 0:
@@ -458,7 +497,7 @@ def _render_error_decomposition_tab(
         )
         return
 
-    # ── ÖZET KPI KARTLARI ──
+    # ── 1. SATIR ÖZET KPI KARTLARI (EA & ÜRETİM HATASI) ──
     raw_nmae = summary.get("raw_nmae_pct")
     adj_nmae = summary.get("adj_nmae_pct")
     mod_nmae = summary.get("model_only_nmae_pct")
@@ -507,26 +546,111 @@ def _render_error_decomposition_tab(
             "orange" if ea_gap < -1.0 else "green",
         )
 
+    # ── 2. SATIR KPI KARTLARI (HUB-HEIGHT RÜZGÂR FORENSİKS — GÖP WindSpeed VARSA) ──
+    has_wind = bool(summary.get("has_wind_comparison"))
+    if has_wind:
+        w_mae = float(summary.get("wind_mae_ms") or 0.0)
+        w_rmse = float(summary.get("wind_rmse_ms") or 0.0)
+        w_bias = float(summary.get("wind_bias_ms") or 0.0)
+        w_hrs = int(summary.get("wind_valid_hours") or 0)
+        w_r2 = summary.get("wind_err_r2_pct")
+        w_corr = summary.get("wind_err_corr")
+        w_scope = str(summary.get("wind_r2_scope") or "YAT Hariç")
+        w_acc_mae = summary.get("wind_acc_adj_mae_mwh")
+        w_miss_mae = summary.get("wind_miss_adj_mae_mwh")
+        w_miss_share = float(summary.get("wind_miss_error_share_pct") or 0.0)
+        w_acc_hrs = int(summary.get("wind_acc_hours") or 0)
+        w_miss_hrs = int(summary.get("wind_miss_hours") or 0)
+
+        w1, w2, w3, w4 = st.columns(4)
+        with w1:
+            render_metric_card(
+                "Hub Rüzgâr MAE (m/s)",
+                f"{w_mae:.2f} m/s",
+                f"RMSE: {w_rmse:.2f} m/s ({w_hrs:,} sa)",
+                "orange" if w_mae >= 1.5 else ("blue" if w_mae >= 1.0 else "green"),
+            )
+        with w2:
+            _bias_lbl = "GÖP yüksek tahmin" if w_bias > 0.15 else ("GÖP düşük tahmin" if w_bias < -0.15 else "Dengeli (nötr)")
+            render_metric_card(
+                "Rüzgâr Bias (GÖP − SCADA)",
+                f"{w_bias:+.2f} m/s",
+                _bias_lbl,
+                "orange" if abs(w_bias) >= 0.5 else "green",
+            )
+        with w3:
+            _r2_val = f"%{w_r2:.1f}" if pd.notna(w_r2) else "—"
+            _r_sub = f"r = {w_corr:+.2f} · {w_scope}" if pd.notna(w_corr) else f"Yetersiz örnek ({w_scope})"
+            render_metric_card(
+                "Meteoroloji Açıklama Gücü (R²)",
+                _r2_val,
+                _r_sub,
+                "purple",
+            )
+        with w4:
+            _acc_s = f"{w_acc_mae:.1f}" if pd.notna(w_acc_mae) else "—"
+            _miss_s = f"{w_miss_mae:.1f}" if pd.notna(w_miss_mae) else "—"
+            render_metric_card(
+                "|ΔV|≤1 vs >1 m/s Kalan MAE",
+                f"{_acc_s} vs {_miss_s} MWh",
+                f"|ΔV|>1 m/s ({w_miss_hrs:,} sa) kalan hatanın %{w_miss_share:.0f}'i",
+                "red" if w_miss_share >= 65.0 else "blue",
+            )
+
     # ── OBJEKTİF MÜHENDİSLİK HÜKMÜ ──
+    _wind_verdict_part = ""
+    if has_wind:
+        _r2_txt = f"**%{summary['wind_err_r2_pct']:.1f}** ($R^2$)" if pd.notna(summary.get("wind_err_r2_pct")) else "hesaplanamadı"
+        _acc_txt = f"`{summary['wind_acc_adj_mae_mwh']:.2f} MWh`" if pd.notna(summary.get("wind_acc_adj_mae_mwh")) else "—"
+        _miss_txt = f"`{summary['wind_miss_adj_mae_mwh']:.2f} MWh`" if pd.notna(summary.get("wind_miss_adj_mae_mwh")) else "—"
+        _wind_verdict_part = (
+            f" **Hub-Height Rüzgâr Kanıtı ({summary.get('wind_r2_scope')}):** Rüzgâr tahmin hatası "
+            f"`MAE {summary['wind_mae_ms']:.2f} m/s` (`Bias {summary['wind_bias_ms']:+.2f} m/s`) olup, EA-düzeltilmiş kalan üretim "
+            f"hatasındaki varyansın {_r2_txt} kısmını açıklamaktadır. Rüzgârın isabetli olduğu saatlerde (`|ΔV| ≤ 1 m/s`, {summary['wind_acc_hours']:,} sa) "
+            f"kalan güç dönüşüm hatası {_acc_txt} iken, rüzgârın sapmalı olduğu saatlerde (`|ΔV| > 1 m/s`, {summary['wind_miss_hours']:,} sa) "
+            f"hata {_miss_txt} düzeyindedir (kalan hatanın **%{summary['wind_miss_error_share_pct']:.0f}**'i)."
+        )
+    _hybrid_pw_note = ""
+    if is_hybrid and not pure_wind_only and pd.notna(summary.get("pure_wind_ea_reduction_pct")):
+        _hybrid_pw_note = (
+            f" *(Yalnızca GES=0 saf rüzgâr saatlerinde `{int(summary.get('pure_wind_hours') or 0):,} sa`: "
+            f"EA düzeltmesi `{summary['pure_wind_raw_mae_mwh']:.2f} → {summary['pure_wind_adj_mae_mwh']:.2f} MWh`, "
+            f"**%{summary['pure_wind_ea_reduction_pct']:+.1f}**.)*"
+        )
+
     if red_pct >= 35.0:
         st.success(
-            f"✅ **İddia Büyük Ölçüde Doğrulandı:** YAT dışı saatlerde gerçek Emre Amadelik düzeltmesi toplam hatayı "
-            f"**%{red_pct:.1f}** azaltıyor (`{raw_mae:.2f} → {mod_mae:.2f} MWh/sa`). Bu açığın **%{maj_pct:.0f}** kadarı uzun süreli **Majör Duruşlar**dan kaynaklı."
+            f"✅ **EA Etkisi Güçlü:** YAT dışı saatlerde gerçek Emre Amadelik düzeltmesi toplam hatayı "
+            f"**%{red_pct:.1f}** azaltıyor (`{raw_mae:.2f} → {mod_mae:.2f} MWh/sa`). Duruş açığının **%{maj_pct:.0f}**'i "
+            f"**Majör Duruşlar** kaynaklı.{_wind_verdict_part}{_hybrid_pw_note}"
         )
     elif red_pct >= 10.0:
         st.info(
-            f"ℹ️ **Kısmen Doğru (Karma Etki):** Gerçek EA düzeltmesi hatanın **%{red_pct:.1f}**'ini açıklıyor "
-            f"(`{raw_mae:.2f} → {mod_mae:.2f} MWh/sa`), ancak hatanın **%{100.0 - red_pct:.1f}** kısmı YAT dışı model/meteorolojide kalıyor."
+            f"ℹ️ **Karma Etki (EA + Meteoroloji/Model):** Gerçek EA düzeltmesi hatanın **%{red_pct:.1f}**'ini azaltıyor "
+            f"(`{raw_mae:.2f} → {mod_mae:.2f} MWh/sa`), ancak hatanın **%{100.0 - red_pct:.1f}**'i YAT dışı model/meteorolojide kalıyor."
+            f"{_wind_verdict_part}{_hybrid_pw_note}"
         )
     else:
         st.warning(
             f"⚠️ **Ana Sürücü EA Değil:** Gerçek EA düzeltmesi toplam hatayı yalnızca **%{red_pct:.1f}** değiştiriyor "
-            f"(`{raw_mae:.2f} → {mod_mae:.2f} MWh/sa`). Sapmanın baskın kısmı meteoroloji/güç eğrisi modelinden veya YAT ({yat_hrs} saat) kaynaklı."
+            f"(`{raw_mae:.2f} → {mod_mae:.2f} MWh/sa`). Sapmanın baskın kısmı meteoroloji/güç modeli veya YAT ({yat_hrs} sa) kaynaklı."
+            f"{_wind_verdict_part}{_hybrid_pw_note}"
         )
 
-    # ── GRAFİK: DÖNEM BAZLI EA & HATA KARŞILAŞTIRMASI ──
+    # ── GRAFİK 1: DÖNEM BAZLI EA & HATA KARŞILAŞTIRMASI ──
     daily_df = summary.get("daily_df")
-    use_monthly = df_mon is not None and len(df_mon) >= 2
+    has_multi_month = df_mon is not None and len(df_mon) >= 2
+    if has_multi_month:
+        gran = st.radio(
+            "📅 Grafik & Özet Tablo Çözünürlüğü:",
+            ["Aylık", "Günlük"],
+            index=0,
+            horizontal=True,
+            key=f"herr_gran_{_safe_p2}",
+        )
+        use_monthly = gran == "Aylık"
+    else:
+        use_monthly = False
     plot_df = df_mon if use_monthly else daily_df
     x_col = "Ay" if use_monthly else "Gün"
 
@@ -608,7 +732,7 @@ def _render_error_decomposition_tab(
         )
 
         fig_e.update_layout(
-            height=600,
+            height=580,
             hovermode="x unified",
             legend=dict(orientation="h", yanchor="bottom", y=1.03, xanchor="center", x=0.5),
             margin=dict(l=40, r=20, t=55, b=35),
@@ -616,6 +740,116 @@ def _render_error_decomposition_tab(
         fig_e.update_yaxes(title_text="EA (%)", row=1, col=1)
         fig_e.update_yaxes(title_text=f"NMAE ({metric_suffix})" if use_nmae else "MAE (MWh)", row=2, col=1)
         st.plotly_chart(fig_e, width="stretch")
+
+        # ── GRAFİK 2: HUB-HEIGHT RÜZGÂR FORENSİKS (ZAMAN SERİSİ + R² SCATTER) ──
+        if has_wind and "Ort. GÖP Rüzgâr (m/s)" in plot_df.columns:
+            render_section_header("🌬️ Hub-Height Rüzgâr Tahmini vs. SCADA & Kök Neden Korelasyonu")
+            cw1, cw2 = st.columns([1.15, 1.0])
+            with cw1:
+                fig_w = make_subplots(specs=[[{"secondary_y": True}]])
+                fig_w.add_trace(
+                    go.Bar(
+                        x=plot_df[x_col],
+                        y=plot_df["Rüzgâr MAE (m/s)"],
+                        name="Rüzgâr MAE (m/s)",
+                        marker_color="rgba(249, 115, 22, 0.35)",
+                    ),
+                    secondary_y=True,
+                )
+                fig_w.add_trace(
+                    go.Scatter(
+                        x=plot_df[x_col],
+                        y=plot_df["Ort. GÖP Rüzgâr (m/s)"],
+                        mode="lines+markers",
+                        line=dict(color="#0284c7", width=2.2, dash="dash"),
+                        name="GÖP Hub Rüzgâr (m/s)",
+                    ),
+                    secondary_y=False,
+                )
+                fig_w.add_trace(
+                    go.Scatter(
+                        x=plot_df[x_col],
+                        y=plot_df["Ort. SCADA Rüzgâr (m/s)"],
+                        mode="lines+markers",
+                        line=dict(color="#0f172a", width=2.5),
+                        name="SCADA Ort. Rüzgâr (m/s)",
+                    ),
+                    secondary_y=False,
+                )
+                fig_w.update_layout(
+                    title=f"{'Aylık' if use_monthly else 'Günlük'} Hub Rüzgâr Hızı & MAE",
+                    height=410,
+                    hovermode="x unified",
+                    legend=dict(orientation="h", yanchor="bottom", y=1.02, xanchor="center", x=0.5),
+                    margin=dict(l=40, r=40, t=55, b=35),
+                )
+                fig_w.update_yaxes(title_text="Rüzgâr Hızı (m/s)", secondary_y=False)
+                fig_w.update_yaxes(title_text="Rüzgâr MAE (m/s)", secondary_y=True)
+                st.plotly_chart(fig_w, width="stretch")
+
+            with cw2:
+                # YAT & GES hariç saf rüzgâr saatlerinde scatter (maks. 1.500 nokta stride sampling — RAM koruması)
+                sc_mask = (
+                    df_det["Rüzgâr Hatası (GÖP − SCADA, m/s)"].notna()
+                    & df_det["EA-Düz. Hata (MWh)"].notna()
+                    & (~df_det["YAT Saati"])
+                )
+                if is_hybrid and int((sc_mask & (~df_det["GES Aktif Saat"])).sum()) >= 10:
+                    sc_mask &= ~df_det["GES Aktif Saat"]
+                sc_df = df_det.loc[sc_mask, ["Timestamp", "Rüzgâr Hatası (GÖP − SCADA, m/s)", "EA-Düz. Hata (MWh)"]]
+                n_raw_pts = len(sc_df)
+                if n_raw_pts > 1500:
+                    step = max(1, n_raw_pts // 1500)
+                    sc_plot = sc_df.iloc[::step]
+                else:
+                    sc_plot = sc_df
+
+                fig_sc = go.Figure()
+                fig_sc.add_vrect(
+                    x0=-1.0,
+                    x1=1.0,
+                    fillcolor="rgba(22, 163, 74, 0.08)",
+                    line_width=0,
+                    annotation_text="±1 m/s isabet bandı",
+                    annotation_position="top left",
+                )
+                fig_sc.add_trace(
+                    go.Scattergl(
+                        x=sc_plot["Rüzgâr Hatası (GÖP − SCADA, m/s)"],
+                        y=sc_plot["EA-Düz. Hata (MWh)"],
+                        mode="markers",
+                        marker=dict(size=5, color="rgba(2, 132, 199, 0.45)"),
+                        name=f"Saatlik Nokta ({len(sc_plot):,}/{n_raw_pts:,})",
+                    )
+                )
+                slope = summary.get("wind_slope_mwh_per_ms")
+                intercept = summary.get("wind_intercept_mwh")
+                if pd.notna(slope) and pd.notna(intercept) and not sc_df.empty:
+                    x_min = float(sc_df["Rüzgâr Hatası (GÖP − SCADA, m/s)"].quantile(0.01))
+                    x_max = float(sc_df["Rüzgâr Hatası (GÖP − SCADA, m/s)"].quantile(0.99))
+                    if x_max > x_min:
+                        x_line = np.array([x_min, x_max])
+                        y_line = float(slope) * x_line + float(intercept)
+                        fig_sc.add_trace(
+                            go.Scatter(
+                                x=x_line,
+                                y=y_line,
+                                mode="lines",
+                                line=dict(color="#dc2626", width=2.5),
+                                name=f"Eğim: {slope:+.1f} MWh/(m/s) · R²=%{summary.get('wind_err_r2_pct', 0):.1f}",
+                            )
+                        )
+                fig_sc.add_hline(y=0, line_dash="dot", line_color="#94a3b8", line_width=1)
+                fig_sc.add_vline(x=0, line_dash="dot", line_color="#94a3b8", line_width=1)
+                fig_sc.update_layout(
+                    title=f"ΔRüzgâr vs. EA-Düz. Üretim Hatası ({summary.get('wind_r2_scope')})",
+                    xaxis_title="Rüzgâr Hatası: GÖP − SCADA (m/s)",
+                    yaxis_title="EA-Düzeltilmiş Üretim Hatası (MWh)",
+                    height=410,
+                    legend=dict(orientation="h", yanchor="bottom", y=1.02, xanchor="center", x=0.5),
+                    margin=dict(l=45, r=20, t=55, b=40),
+                )
+                st.plotly_chart(fig_sc, width="stretch")
 
         render_section_header(f"📊 {'Aylık' if use_monthly else 'Günlük'} Hata Ayrıştırma Tablosu")
         st.dataframe(plot_df, width="stretch", hide_index=True)
@@ -629,18 +863,34 @@ def _render_error_decomposition_tab(
             "GÖP Tahmin (MWh)",
             "EA-Düzeltilmiş Tahmin (MWh)",
             "Gerç. Üretim (MWh)",
+            "Gerç. Rüzgâr (MWh)",
+            "Gerç. Güneş (MWh)",
+            "GES Aktif Saat",
             "YAT Saati",
             "Ham Hata (GÖP − OSOS, MWh)",
             "EA-Düz. Hata (MWh)",
             "EA Etki Farkı (MWh)",
             "EA Hata Kazancı (MWh)",
+            "GÖP Rüzgâr (m/s)",
+            "SCADA Ort. Rüzgâr (m/s)",
+            "Rüzgâr Hatası (GÖP − SCADA, m/s)",
         ]
+        if not is_hybrid:
+            det_cols = [c for c in det_cols if c not in ("Gerç. Rüzgâr (MWh)", "Gerç. Güneş (MWh)", "GES Aktif Saat")]
         det_cols = [c for c in det_cols if c in df_det.columns]
         st.dataframe(df_det[det_cols], width="stretch", hide_index=True)
 
-        _dxl_sig = (sel_plant, str(start_d), str(end_d), valid_hrs, round(raw_mae, 4), round(adj_mae, 4))
+        _dxl_sig = (
+            sel_plant,
+            str(start_d),
+            str(end_d),
+            valid_hrs,
+            bool(pure_wind_only),
+            round(raw_mae, 4),
+            round(adj_mae, 4),
+            bool(has_wind),
+        )
         _dxl_ready = st.session_state.get("_hourly_err_xlsx_payload")
-        _safe_p2 = "".join(ch if (ch.isalnum() or ch in ("-", "_")) else "_" for ch in sel_plant).strip("_")
         _dxl_fname = f"Tahmin_Hatasi_Ayristirma_{_safe_p2}_{start_d}_{end_d}.xlsx"
         if isinstance(_dxl_ready, tuple) and len(_dxl_ready) == 2 and _dxl_ready[0] == _dxl_sig:
             st.download_button(
@@ -653,8 +903,8 @@ def _render_error_decomposition_tab(
             )
         else:
             if st.button("📊 Hata Ayrıştırma Excel'ini Hazırla", key=f"herr_prep_{_safe_p2}"):
-                with st.spinner("Excel hazırlanıyor..."):
-                    _raw_dxl = build_hourly_availability_excel_bytes(df_det[det_cols])
+                with st.spinner("Çok sekmeli Excel hazırlanıyor..."):
+                    _raw_dxl = build_forecast_error_excel_bytes(df_mon, daily_df, df_det[det_cols])
                 st.session_state["_hourly_err_xlsx_payload"] = (_dxl_sig, _raw_dxl)
                 st.rerun()
 
