@@ -37,6 +37,7 @@ ALL_MODULES = {
             '🎓 Yetkinlik ve Eğitimler [Test Aşamasında]',
             '⚡ EPİAŞ Gerçekleşen Üretim [Demo]',
             '🔬 DGA Yağ Analizi [Demo]',
+            '⏱️ Saatlik Emre Amadelik [Demo]',
             '🌡️ Trafo Termal İzleme',
             '🛡️ Değişiklik & Denetim Logları'
         ]

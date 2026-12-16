@@ -276,6 +276,7 @@ def render_sidebar_operations() -> str:
             "🎓 Yetkinlik ve Eğitimler [Test Aşamasında]",
             "⚡ EPİAŞ Gerçekleşen Üretim [Demo]",
             "🔬 DGA Yağ Analizi [Demo]",
+            "⏱️ Saatlik Emre Amadelik [Demo]",
             "🌡️ Trafo Termal İzleme"
         ]
         user_role = st.session_state.user.get('role', '')
@@ -302,6 +303,7 @@ def render_sidebar_operations() -> str:
             ("📁 Demo Çalışmalar", [
                 "⚡ EPİAŞ Gerçekleşen Üretim [Demo]",
                 "🔬 DGA Yağ Analizi [Demo]",
+                "⏱️ Saatlik Emre Amadelik [Demo]",
                 "🌡️ Trafo Termal İzleme"
             ])
         ]
