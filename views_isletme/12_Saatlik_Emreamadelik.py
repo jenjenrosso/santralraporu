@@ -37,7 +37,20 @@ logger = logging.getLogger(__name__)
 
 def _get_authorized_wind_plants() -> list[str]:
     """Fail-closed yetkili rüzgâr santralleri listesini döndürür."""
-    all_plants = [p.id for p in list_plants() if getattr(p, "plant_type", "wind") == "wind"]
+    from config.plant_config import sort_plant_names
+
+    raw_plants = list_plants() or []
+    all_plants = []
+    for p in raw_plants:
+        if isinstance(p, dict):
+            pid = p.get("id")
+            ptype = p.get("plant_type", "wind")
+        else:
+            pid = getattr(p, "id", None)
+            ptype = getattr(p, "plant_type", "wind")
+        if pid and ptype == "wind":
+            all_plants.append(str(pid))
+    all_plants = sort_plant_names(all_plants)
     try:
         from utils.role_manager import filter_authorized_plants
 

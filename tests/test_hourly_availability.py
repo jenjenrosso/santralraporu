@@ -141,3 +141,12 @@ def test_demo_page_wired_into_routes_roles_and_lazy_excel():
     src = Path("views_isletme/12_Saatlik_Emreamadelik.py").read_text(encoding="utf-8")
     assert "_hourly_ea_xlsx_payload" in src
     assert "hea_prep_" in src and "hea_dl_" in src
+    assert "p.get(\"id\")" in src
+
+
+def test_list_plants_returns_dict_ids_handled_safely():
+    from config.plant_registry import list_plants
+
+    ps = list_plants()
+    assert len(ps) > 0
+    assert all(isinstance(p, dict) and p.get("id") for p in ps)
