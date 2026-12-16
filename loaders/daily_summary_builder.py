@@ -536,8 +536,14 @@ def build_daily_summary(
             return v if v > 0 else np.inf
         except (TypeError, ValueError):
             return np.inf
-    _rated_map = {t: _rated_for(t) for t in pd.unique(df_s['Turbine'].values)}
-    rated_arr = df_s['Turbine'].map(_rated_map).to_numpy(dtype=float)
+    _t_codes, _u_turbs = pd.factorize(df_s['Turbine'], sort=False)
+    if len(_u_turbs) == 1 and bool((_t_codes == 0).all()):
+        rated_arr = np.full(len(df_s), _rated_for(_u_turbs[0]), dtype=float)
+    elif len(_u_turbs) > 0:
+        _u_rated = np.array([_rated_for(t) for t in _u_turbs], dtype=float)
+        rated_arr = np.where(_t_codes >= 0, _u_rated[np.maximum(_t_codes, 0)], np.inf)
+    else:
+        rated_arr = np.empty(len(df_s), dtype=float)
     # Fiziksel spike koruması: sensör sıçraması 1.15×anma gücünü aşamaz.
     # Aynı tavan hem Overperf hem Prod_Clip için kullanılır (enerji dengesi kapanır).
     _cap_arr = np.where(np.isfinite(rated_arr), rated_arr * 1.15, np.inf)
@@ -679,8 +685,12 @@ def build_daily_summary(
         oem_val = str(entry.get('oem') or entry.get('manufacturer') or '').strip().lower()
         return oem_val == 'vestas'
 
-    vestas_map = {t: _is_vestas_turbine(t) for t in pd.unique(df_s['Turbine'].values)}
-    allow_micro = df_s['Turbine'].map(vestas_map).fillna(False).to_numpy(dtype=bool)
+    vestas_turbs = [t for t in pd.unique(df_s['Turbine'].values) if _is_vestas_turbine(t)]
+    allow_micro = (
+        df_s['Turbine'].isin(vestas_turbs).to_numpy(dtype=bool)
+        if vestas_turbs
+        else np.zeros(len(df_s), dtype=bool)
+    )
     # Vestas harici türbinlerde Event Log ile >=60 sn kesişen dilimler kısmi duruş olsa bile
     # Is_Pure_Normal=False yapılır.
     non_vestas_ev = (~allow_micro) & event_covered
