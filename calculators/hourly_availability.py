@@ -343,6 +343,15 @@ def parse_gop_excel_dataframe(df_raw: pd.DataFrame) -> Tuple[pd.DataFrame, List[
         (orig for k, orig in col_map.items() if ("gerc" in k and "turbin" in k)),
         None,
     )
+    gop_forecast_col = next(
+        (
+            orig
+            for k, orig in col_map.items()
+            if ("tahmin" in k or "forecast" in k or "goptahmin" in k)
+            and "turbin" not in k
+        ),
+        None,
+    )
 
     missing = []
     if not date_col:
@@ -372,6 +381,14 @@ def parse_gop_excel_dataframe(df_raw: pd.DataFrame) -> Tuple[pd.DataFrame, List[
         if pbi_actual_col
         else None
     )
+    gop_fc_vals = (
+        pd.to_numeric(
+            df_raw[gop_forecast_col].astype(str).str.replace(",", ".", regex=False),
+            errors="coerce",
+        )
+        if gop_forecast_col
+        else None
+    )
 
     rows = []
     skipped = 0
@@ -384,6 +401,8 @@ def parse_gop_excel_dataframe(df_raw: pd.DataFrame) -> Tuple[pd.DataFrame, List[
             "Timestamp": ts,
             "GÖP Türbin Sayısı": round(float(g_val), 2),
         }
+        if gop_fc_vals is not None and pd.notna(gop_fc_vals.iloc[idx]):
+            rec["GÖP Tahmin (MWh)"] = round(float(gop_fc_vals.iloc[idx]), 4)
         if pbi_vals is not None and pd.notna(pbi_vals.iloc[idx]):
             rec["Power BI Gerç. Türbin"] = round(float(pbi_vals.iloc[idx]), 2)
         rows.append(rec)
@@ -414,7 +433,11 @@ def merge_hourly_with_gop(
         return out
 
     if df_gop is not None and not df_gop.empty and "Timestamp" in df_gop.columns:
-        cols_keep = [c for c in ("Timestamp", "GÖP Türbin Sayısı", "Power BI Gerç. Türbin") if c in df_gop.columns]
+        cols_keep = [
+            c
+            for c in ("Timestamp", "GÖP Türbin Sayısı", "GÖP Tahmin (MWh)", "Power BI Gerç. Türbin")
+            if c in df_gop.columns
+        ]
         out = out.merge(df_gop[cols_keep], on="Timestamp", how="left")
         if fallback_gop_turbines is not None:
             out["GÖP Türbin Sayısı"] = out["GÖP Türbin Sayısı"].fillna(float(fallback_gop_turbines))
@@ -428,3 +451,196 @@ def merge_hourly_with_gop(
     out["Fark (Gerç. − GÖP Türbin)"] = np.round(out["Gerç. Emreamade Türbin"] - gop_t, 2)
     out["Fark (EA Puan %)"] = np.round(out["Gerç. EA (%)"] - out["GÖP EA (%)"], 2)
     return out
+
+
+def _yat_hour_flags(
+    timestamps: pd.Series,
+    curt_intervals: Optional[Iterable[Tuple[object, object]]],
+) -> np.ndarray:
+    """Her saatlik [ts, ts + 1h) penceresinin resmi YAT/kısıntı aralığıyla kesişip kesişmediğini döner."""
+    n = len(timestamps)
+    flags = np.zeros(n, dtype=bool)
+    if n == 0 or not curt_intervals:
+        return flags
+
+    h_s = pd.to_datetime(timestamps).to_numpy(dtype="datetime64[ns]").astype("int64")
+    h_e = h_s + 3_600_000_000_000
+    s_list = []
+    e_list = []
+    for iv_s, iv_e in curt_intervals:
+        try:
+            ts_s = pd.Timestamp(iv_s)
+            ts_e = pd.Timestamp(iv_e)
+            if ts_s.tzinfo is not None:
+                ts_s = ts_s.tz_localize(None)
+            if ts_e.tzinfo is not None:
+                ts_e = ts_e.tz_localize(None)
+            s_i = int(ts_s.value)
+            e_i = int(ts_e.value)
+            if e_i > s_i:
+                s_list.append(s_i)
+                e_list.append(e_i)
+        except Exception:
+            continue
+    if not s_list:
+        return flags
+
+    arr_s = np.asarray(s_list, dtype=np.int64)
+    arr_e = np.asarray(e_list, dtype=np.int64)
+    for i in range(n):
+        if bool(((arr_s < h_e[i]) & (arr_e > h_s[i])).any()):
+            flags[i] = True
+    return flags
+
+
+def decompose_gop_forecast_error(
+    df_hourly: pd.DataFrame,
+    df_epias: Optional[pd.DataFrame] = None,
+    curt_intervals: Optional[Iterable[Tuple[object, object]]] = None,
+    rated_plant_mw: Optional[float] = None,
+) -> Tuple[pd.DataFrame, pd.DataFrame, Dict[str, object]]:
+    """
+    Saatlik GÖP Tahmini (`GÖP Tahmin (MWh)`), Gerçekleşen EPİAŞ/OSOS Üretimi,
+    Resmi YAT Aralıkları ve Hesaplanan Saatlik EA verilerini birleştirerek
+    tahmin hatasını:
+      1) Availability (EA) kaynaklı sapma (F_GÖP − F_EA-düzeltilmiş),
+      2) Resmi YAT/Kısıntı saatlerindeki sapma,
+      3) YAT dışı Saf Model / Meteoroloji hatası
+    olarak saatlik + aylık/günlük ayrıştırır.
+
+    Döner: (saatlik_detay_df, aylik_ozet_df, genel_ozet_dict)
+    """
+    if df_hourly is None or df_hourly.empty:
+        return pd.DataFrame(), pd.DataFrame(), {"valid_hours": 0}
+
+    df = df_hourly.copy()
+    if "GÖP Tahmin (MWh)" not in df.columns:
+        return df, pd.DataFrame(), {"valid_hours": 0}
+
+    df["Timestamp"] = pd.to_datetime(df["Timestamp"], errors="coerce")
+    if isinstance(df["Timestamp"].dtype, pd.DatetimeTZDtype):
+        df["Timestamp"] = df["Timestamp"].dt.tz_localize(None)
+
+    if df_epias is not None and not df_epias.empty and "Timestamp" in df_epias.columns:
+        gen_col = next((c for c in ("Gerç. Üretim (MWh)", "Wind_MWh", "Generation_MWh") if c in df_epias.columns), None)
+        if gen_col:
+            ep = df_epias[["Timestamp", gen_col]].copy()
+            ep["Timestamp"] = pd.to_datetime(ep["Timestamp"], errors="coerce")
+            if isinstance(ep["Timestamp"].dtype, pd.DatetimeTZDtype):
+                ep["Timestamp"] = ep["Timestamp"].dt.tz_localize(None)
+            ep = ep.rename(columns={gen_col: "Gerç. Üretim (MWh)"})
+            ep = ep.groupby("Timestamp", as_index=False)["Gerç. Üretim (MWh)"].sum()
+            df = df.merge(ep, on="Timestamp", how="left")
+    if "Gerç. Üretim (MWh)" not in df.columns:
+        df["Gerç. Üretim (MWh)"] = np.nan
+
+    df["YAT Saati"] = _yat_hour_flags(df["Timestamp"], curt_intervals)
+
+    gop_t = pd.to_numeric(df["GÖP Türbin Sayısı"], errors="coerce")
+    act_t = pd.to_numeric(df["Gerç. Emreamade Türbin"], errors="coerce")
+    gop_fc = pd.to_numeric(df["GÖP Tahmin (MWh)"], errors="coerce")
+    act_gen = pd.to_numeric(df["Gerç. Üretim (MWh)"], errors="coerce")
+
+    valid_ea = gop_t.notna() & (gop_t > 0) & act_t.notna() & gop_fc.notna()
+    ea_ratio = np.where(valid_ea, act_t / gop_t, np.nan)
+    df["EA-Düzeltilmiş Tahmin (MWh)"] = np.round(np.where(valid_ea, gop_fc * ea_ratio, np.nan), 3)
+
+    valid_cmp = valid_ea & act_gen.notna()
+    raw_err = np.where(valid_cmp, gop_fc - act_gen, np.nan)
+    adj_err = np.where(valid_cmp, df["EA-Düzeltilmiş Tahmin (MWh)"] - act_gen, np.nan)
+
+    df["Ham Hata (GÖP − OSOS, MWh)"] = np.round(raw_err, 3)
+    df["|Ham Hata| (MWh)"] = np.round(np.abs(raw_err), 3)
+    df["EA-Düz. Hata (MWh)"] = np.round(adj_err, 3)
+    df["|EA-Düz. Hata| (MWh)"] = np.round(np.abs(adj_err), 3)
+    df["EA Etki Farkı (MWh)"] = np.round(np.where(valid_ea, gop_fc - df["EA-Düzeltilmiş Tahmin (MWh)"], np.nan), 3)
+    df["EA Hata Kazancı (MWh)"] = np.round(np.abs(raw_err) - np.abs(adj_err), 3)
+
+    valid_df = df.loc[valid_cmp].copy()
+    if valid_df.empty:
+        return df, pd.DataFrame(), {"valid_hours": 0, "has_forecast": bool(gop_fc.notna().any())}
+
+    valid_df["Ay"] = valid_df["Timestamp"].dt.strftime("%Y-%m")
+    valid_df["Gün"] = valid_df["Timestamp"].dt.strftime("%Y-%m-%d")
+
+    def _agg_period(sub: pd.DataFrame, group_col: str) -> pd.DataFrame:
+        rows_out = []
+        cap_mw = float(rated_plant_mw) if (rated_plant_mw and rated_plant_mw > 0) else None
+        for key, g in sub.groupby(group_col, sort=True):
+            n_h = len(g)
+            g_noyat = g.loc[~g["YAT Saati"]]
+            n_yat = int(g["YAT Saati"].sum())
+            raw_mae = float(g["|Ham Hata| (MWh)"].mean())
+            adj_mae = float(g["|EA-Düz. Hata| (MWh)"].mean())
+            mod_mae = float(g_noyat["|EA-Düz. Hata| (MWh)"].mean()) if not g_noyat.empty else np.nan
+            raw_noyat_mae = float(g_noyat["|Ham Hata| (MWh)"].mean()) if not g_noyat.empty else np.nan
+
+            raw_nmae = (raw_mae / cap_mw) * 100.0 if cap_mw else np.nan
+            adj_nmae = (adj_mae / cap_mw) * 100.0 if cap_mw else np.nan
+            mod_nmae = (mod_mae / cap_mw) * 100.0 if (cap_mw and pd.notna(mod_mae)) else np.nan
+
+            ea_share_pct = (
+                ((raw_noyat_mae - mod_mae) / raw_noyat_mae) * 100.0
+                if (pd.notna(raw_noyat_mae) and raw_noyat_mae > 1e-6 and pd.notna(mod_mae))
+                else np.nan
+            )
+            tot_down = g["Duruşta Türbin Eşdeğeri"].sum()
+            maj_share = (float(g["Majör Duruş Eşdeğeri"].sum()) / float(tot_down) * 100.0) if tot_down > 0 else 0.0
+
+            rows_out.append(
+                {
+                    group_col: key,
+                    "Saat": int(n_h),
+                    "YAT Saati": n_yat,
+                    "Ort. GÖP EA (%)": round(float(g["GÖP EA (%)"].mean()), 2),
+                    "Ort. Gerç. EA (%)": round(float(g["Gerç. EA (%)"].mean()), 2),
+                    "EA Farkı (puan)": round(float(g["Fark (EA Puan %)"].mean()), 2),
+                    "Majör Duruş Payı (%)": round(maj_share, 1),
+                    "Toplam GÖP (MWh)": round(float(g["GÖP Tahmin (MWh)"].sum()), 2),
+                    "Toplam OSOS (MWh)": round(float(g["Gerç. Üretim (MWh)"].sum()), 2),
+                    "Ham MAE (MWh)": round(raw_mae, 2),
+                    "EA-Düz. MAE (MWh)": round(adj_mae, 2),
+                    "Saf Model MAE (YAT Hariç, MWh)": round(mod_mae, 2) if pd.notna(mod_mae) else np.nan,
+                    "Ham NMAE (%)": round(raw_nmae, 2) if pd.notna(raw_nmae) else np.nan,
+                    "EA-Düz. NMAE (%)": round(adj_nmae, 2) if pd.notna(adj_nmae) else np.nan,
+                    "Saf Model NMAE (%)": round(mod_nmae, 2) if pd.notna(mod_nmae) else np.nan,
+                    "EA Hata Payı (YAT Hariç, %)": round(ea_share_pct, 1) if pd.notna(ea_share_pct) else np.nan,
+                }
+            )
+        return pd.DataFrame(rows_out)
+
+    monthly_df = _agg_period(valid_df, "Ay")
+    daily_df = _agg_period(valid_df, "Gün")
+
+    # Genel özet (tüm eşleşen pencere)
+    v_noyat = valid_df.loc[~valid_df["YAT Saati"]]
+    raw_mae_all = float(valid_df["|Ham Hata| (MWh)"].mean())
+    adj_mae_all = float(valid_df["|EA-Düz. Hata| (MWh)"].mean())
+    raw_mae_ny = float(v_noyat["|Ham Hata| (MWh)"].mean()) if not v_noyat.empty else raw_mae_all
+    adj_mae_ny = float(v_noyat["|EA-Düz. Hata| (MWh)"].mean()) if not v_noyat.empty else adj_mae_all
+
+    cap_mw = float(rated_plant_mw) if (rated_plant_mw and rated_plant_mw > 0) else None
+    tot_down_all = float(valid_df["Duruşta Türbin Eşdeğeri"].sum())
+    maj_down_all = float(valid_df["Majör Duruş Eşdeğeri"].sum())
+
+    summary = {
+        "valid_hours": int(len(valid_df)),
+        "yat_hours": int(valid_df["YAT Saati"].sum()),
+        "avg_gop_ea_pct": round(float(valid_df["GÖP EA (%)"].mean()), 2),
+        "avg_act_ea_pct": round(float(valid_df["Gerç. EA (%)"].mean()), 2),
+        "ea_gap_pp": round(float(valid_df["Fark (EA Puan %)"].mean()), 2),
+        "major_downtime_share_pct": round((maj_down_all / tot_down_all) * 100.0, 1) if tot_down_all > 0 else 0.0,
+        "raw_mae_mwh": round(raw_mae_all, 2),
+        "adj_mae_mwh": round(adj_mae_all, 2),
+        "model_only_mae_mwh": round(adj_mae_ny, 2),
+        "raw_nmae_pct": round((raw_mae_all / cap_mw) * 100.0, 2) if cap_mw else np.nan,
+        "adj_nmae_pct": round((adj_mae_all / cap_mw) * 100.0, 2) if cap_mw else np.nan,
+        "model_only_nmae_pct": round((adj_mae_ny / cap_mw) * 100.0, 2) if cap_mw else np.nan,
+        "ea_error_reduction_pct": (
+            round(((raw_mae_ny - adj_mae_ny) / raw_mae_ny) * 100.0, 1) if raw_mae_ny > 1e-6 else 0.0
+        ),
+        "yat_error_mwh": round(float(valid_df.loc[valid_df["YAT Saati"], "|EA-Düz. Hata| (MWh)"].sum()), 1),
+        "total_abs_error_mwh": round(float(valid_df["|Ham Hata| (MWh)"].sum()), 1),
+        "daily_df": daily_df,
+    }
+    return df, monthly_df, summary

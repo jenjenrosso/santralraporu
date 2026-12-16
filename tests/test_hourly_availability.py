@@ -160,3 +160,172 @@ def test_saatlik_emreamadelik_page_renders_without_exception():
     at.session_state["user"] = {"username": "admin", "role": "Sistem Yöneticisi", "plant": "Tümü"}
     at.run()
     assert not at.exception, f"Sayfa render hatası: {at.exception}"
+
+
+def test_parse_gop_excel_dataframe_parses_optional_forecast_comma_and_dot():
+    """GÖP Excel/CSV yükleyici Türkçe virgüllü ve noktalı GÖP Tahmin (MWh) sütununu doğru okumalı."""
+    import pandas as pd
+    from calculators.hourly_availability import parse_gop_excel_dataframe
+
+    df_raw = pd.DataFrame(
+        {
+            "PowerDate": ["16 Aralık 2026 Çarşamba", "16 Aralık 2026 Çarşamba"],
+            "PowerHour": ["00:00:00", "01:00:00"],
+            "GÖP Türbin Sayısı": [23, 22],
+            "GÖP Tahmin (MWh)": ["120,69", "85.5"],
+        }
+    )
+    parsed, warnings_out = parse_gop_excel_dataframe(df_raw)
+    assert not warnings_out
+    assert "GÖP Tahmin (MWh)" in parsed.columns
+    assert parsed["GÖP Tahmin (MWh)"].tolist() == [120.69, 85.5]
+    assert parsed["GÖP Türbin Sayısı"].tolist() == [23.0, 22.0]
+
+
+def test_decompose_gop_forecast_error_math_ea_yat_and_pure_model():
+    """EA ölçeklemesi, YAT saat izolasyonu, Ay/Gün NMAE ve majör duruş payı matematiği."""
+    import datetime
+    import pandas as pd
+    from calculators.hourly_availability import (
+        compute_hourly_availability,
+        decompose_gop_forecast_error,
+        merge_hourly_with_gop,
+    )
+
+    df_events = pd.DataFrame(
+        [
+            *[
+                {
+                    "Turbine": f"WTG0{i}",
+                    "Category": "Fault",
+                    "Event": "E1",
+                    "Time from": "2026-09-10 10:00:00",
+                    "Time to": "2026-09-10 11:00:00",
+                }
+                for i in range(1, 5)
+            ],
+            {
+                "Turbine": "WTG05",
+                "Category": "Majör Komponent Hasarı",
+                "Event": "MAJÖR-1",
+                "Time from": "2026-09-10 10:00:00",
+                "Time to": "2026-09-10 11:00:00",
+            },
+        ]
+    )
+    df_act = compute_hourly_availability(
+        df_events,
+        total_turbines=20,
+        start_date=datetime.date(2026, 9, 10),
+        end_date=datetime.date(2026, 10, 5),
+    )
+    # Analizi yalnızca 3 test saatine daralt
+    ts_sel = [
+        pd.Timestamp("2026-09-10 10:00:00"),
+        pd.Timestamp("2026-09-10 11:00:00"),
+        pd.Timestamp("2026-10-05 12:00:00"),
+    ]
+    df_act = df_act[df_act["Timestamp"].isin(ts_sel)].reset_index(drop=True)
+    df_gop = pd.DataFrame(
+        {
+            "Timestamp": ts_sel,
+            "GÖP Türbin Sayısı": [20.0, 20.0, 20.0],
+            "GÖP Tahmin (MWh)": [80.0, 70.0, 90.0],
+        }
+    )
+    df_hourly = merge_hourly_with_gop(df_act, df_gop, total_turbines=20)
+    df_epias = pd.DataFrame(
+        {
+            "Timestamp": ts_sel,
+            "Generation_MWh": [60.0, 50.0, 30.0],
+        }
+    )
+    curt_intervals = [
+        (pd.Timestamp("2026-10-05 12:00:00"), pd.Timestamp("2026-10-05 13:00:00"))
+    ]
+
+    df_det, df_mon, summary = decompose_gop_forecast_error(
+        df_hourly,
+        df_epias=df_epias,
+        curt_intervals=curt_intervals,
+        rated_plant_mw=100.0,
+    )
+
+    assert summary["valid_hours"] == 3
+    assert summary["yat_hours"] == 1
+    assert summary["avg_gop_ea_pct"] == 100.0
+    assert summary["avg_act_ea_pct"] == 91.67
+    assert summary["ea_gap_pp"] == -8.33
+    assert summary["major_downtime_share_pct"] == 20.0
+    assert summary["raw_mae_mwh"] == 33.33
+    assert summary["adj_mae_mwh"] == 26.67
+    assert summary["model_only_mae_mwh"] == 10.0
+    assert summary["model_only_nmae_pct"] == 10.0
+    assert summary["ea_error_reduction_pct"] == 50.0
+    assert summary["yat_error_mwh"] == 60.0
+
+    # İlk saatte F_EA-adj = 80 * (15/20) = 60.0 -> EA-Düz. Hata = 0.0
+    assert df_det.loc[0, "EA-Düzeltilmiş Tahmin (MWh)"] == 60.0
+    assert df_det.loc[0, "|EA-Düz. Hata| (MWh)"] == 0.0
+    assert df_det.loc[0, "EA Hata Kazancı (MWh)"] == 20.0
+    assert bool(df_det.loc[2, "YAT Saati"]) is True
+    assert df_mon["Ay"].tolist() == ["2026-09", "2026-10"]
+    assert summary["daily_df"]["Gün"].tolist() == ["2026-09-10", "2026-10-05"]
+
+
+def test_epias_plant_keys_for_id_sums_both_kiyikoy_halves():
+    """Kıyıköy için EPİAŞ birleştirmesinde Kirklareli ve Tekirdag anahtarlarının ikisi de dahil edilmeli."""
+    import pandas as pd
+    from calculators.hourly_availability import decompose_gop_forecast_error
+    from services.hourly_availability_service import _epias_plant_keys_for_id
+
+    avail = ["6 - Kiyikoy WPP (Kirklareli)", "6 - Kiyikoy WPP (Tekirdag)", "9 - Saros WPP"]
+    assert _epias_plant_keys_for_id("6 - Kiyikoy WPP", avail) == [
+        "6 - Kiyikoy WPP (Kirklareli)",
+        "6 - Kiyikoy WPP (Tekirdag)",
+    ]
+    assert _epias_plant_keys_for_id("9 - Saros WPP", avail) == ["9 - Saros WPP"]
+
+    ts = pd.Timestamp("2026-09-10 10:00:00")
+    df_h = pd.DataFrame(
+        {
+            "Timestamp": [ts],
+            "GÖP Türbin Sayısı": [20.0],
+            "Gerç. Emreamade Türbin": [20.0],
+            "GÖP EA (%)": [100.0],
+            "Gerç. EA (%)": [100.0],
+            "Fark (EA Puan %)": [0.0],
+            "Duruşta Türbin Eşdeğeri": [0.0],
+            "Majör Duruş Eşdeğeri": [0.0],
+            "GÖP Tahmin (MWh)": [50.0],
+        }
+    )
+    df_ep = pd.DataFrame(
+        {
+            "Timestamp": [ts, ts],
+            "Generation_MWh": [30.0, 20.0],
+        }
+    )
+    df_det, _, _ = decompose_gop_forecast_error(df_h, df_epias=df_ep, rated_plant_mw=100.0)
+    assert df_det.loc[0, "Gerç. Üretim (MWh)"] == 50.0
+    assert df_det.loc[0, "|Ham Hata| (MWh)"] == 0.0
+
+
+def test_error_decomposition_tab_contract_and_renders_cleanly():
+    """Tab 2 sözleşmesi ve Streamlit AppTest üzerinden Sekme 2'ye geçiş hatasız çalışmalı."""
+    from pathlib import Path
+    from streamlit.testing.v1 import AppTest
+
+    src = Path("views_isletme/12_Saatlik_Emreamadelik.py").read_text(encoding="utf-8")
+    assert "_render_error_decomposition_tab" in src
+    assert "_hourly_err_xlsx_payload" in src
+    assert "herr_prep_" in src and "herr_dl_" in src
+
+    at = AppTest.from_file("views_isletme/12_Saatlik_Emreamadelik.py", default_timeout=30)
+    at.session_state["user"] = {"username": "admin", "role": "Sistem Yöneticisi", "plant": "Tümü"}
+    at.run()
+    assert not at.exception
+    tab2_btns = [b for b in at.button if "Tahmin Hatası" in b.label]
+    assert len(tab2_btns) == 1
+    tab2_btns[0].click().run()
+    assert not at.exception, f"Sekme 2 render hatası: {at.exception}"

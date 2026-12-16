@@ -25,12 +25,18 @@ import streamlit as st
 from calculators.hourly_availability import parse_gop_excel_dataframe
 from config.plant_registry import list_plants
 from services.hourly_availability_service import (
+    build_forecast_error_analysis,
     build_hourly_availability_excel_bytes,
     build_hourly_availability_report,
     get_plant_event_date_bounds,
     resolve_plant_turbine_count,
 )
-from theme import inject_corporate_css, render_metric_card, render_section_header
+from theme import (
+    inject_corporate_css,
+    render_horizontal_tabs,
+    render_metric_card,
+    render_section_header,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -136,10 +142,10 @@ def main() -> None:
 
     with c_top3:
         gop_file = st.file_uploader(
-            "📤 GÖP Excel / CSV Yükle (`PowerDate | PowerHour | GÖP Türbin Sayısı`)",
+            "📤 GÖP Excel / CSV Yükle (`PowerDate | PowerHour | GÖP Türbin Sayısı | [GÖP Tahmin (MWh)]`)",
             type=["xlsx", "xls", "csv"],
             key=f"hea_gop_up_{sel_plant}",
-            help="Power BI çıktısı birebir desteklenir (örn. '16 Aralık 2026 Çarşamba' | '00:00:00' | 23).",
+            help="Power BI çıktısı birebir desteklenir (örn. '16 Aralık 2026 Çarşamba' | '00:00:00' | 23 | 120,69).",
         )
 
     df_gop, gop_warns = _parse_uploaded_gop(gop_file)
@@ -255,151 +261,402 @@ def main() -> None:
 
     st.markdown("<div style='margin-bottom: 10px;'></div>", unsafe_allow_html=True)
 
-    # ── 5. SAATLİK GRAFİK (GÖP vs GERÇEKLEŞEN + DURUŞ KIRILIMI) ──
-    render_section_header("📈 Saatlik GÖP vs. Gerçekleşen Emreamade Türbin Sayısı")
-    fig = make_subplots(
-        rows=2,
-        cols=1,
-        shared_xaxes=True,
-        vertical_spacing=0.07,
-        row_heights=[0.66, 0.34],
-        subplot_titles=(
-            f"{sel_plant} — Saatlik Emreamade Türbin Sayısı (Toplam: {n_tot})",
-            "Saatlik Duruşta Türbin Eşdeğeri (Majör vs. Arıza/Bakım)",
-        ),
-    )
-
-    if has_gop:
-        fig.add_trace(
-            go.Scatter(
-                x=df_hourly["Timestamp"],
-                y=df_hourly["GÖP Türbin Sayısı"],
-                mode="lines",
-                line=dict(color="#0284c7", width=2.5, dash="dash", shape="hv"),
-                name="GÖP Türbin Sayısı",
-                hovertemplate="<b>GÖP:</b> %{y:.2f} türbin<extra></extra>",
-            ),
-            row=1,
-            col=1,
-        )
-
-    fig.add_trace(
-        go.Scatter(
-            x=df_hourly["Timestamp"],
-            y=df_hourly["Gerç. Emreamade Türbin"],
-            mode="lines",
-            line=dict(color="#F47B20", width=2.8, shape="hv"),
-            name="Gerç. Emreamade Türbin (Event+Majör)",
-            hovertemplate="<b>Gerç.:</b> %{y:.2f} türbin<extra></extra>",
-        ),
-        row=1,
-        col=1,
-    )
-
-    if "Power BI Gerç. Türbin" in df_hourly.columns and df_hourly["Power BI Gerç. Türbin"].notna().any():
-        fig.add_trace(
-            go.Scatter(
-                x=df_hourly["Timestamp"],
-                y=df_hourly["Power BI Gerç. Türbin"],
-                mode="lines",
-                line=dict(color="#16a34a", width=2.0, dash="dot", shape="hv"),
-                name="Power BI Gerç. (Excel)",
-                hovertemplate="<b>Power BI Gerç.:</b> %{y:.2f} türbin<extra></extra>",
-            ),
-            row=1,
-            col=1,
-        )
-
-    fig.add_trace(
-        go.Bar(
-            x=df_hourly["Timestamp"],
-            y=df_hourly["Majör Duruş Eşdeğeri"],
-            name="Majör Duruş",
-            marker_color="#991b1b",
-            hovertemplate="<b>Majör:</b> %{y:.2f} türbin-saat<extra></extra>",
-        ),
-        row=2,
-        col=1,
-    )
-    fig.add_trace(
-        go.Bar(
-            x=df_hourly["Timestamp"],
-            y=df_hourly["Diğer Arıza/Bakım Eşdeğeri"],
-            name="Arıza / Bakım / Diğer",
-            marker_color="#f59e0b",
-            hovertemplate="<b>Arıza/Bakım:</b> %{y:.2f} türbin-saat<extra></extra>",
-        ),
-        row=2,
-        col=1,
-    )
-
-    fig.update_layout(
-        height=580,
-        barmode="stack",
-        hovermode="x unified",
-        legend=dict(orientation="h", yanchor="bottom", y=1.03, xanchor="center", x=0.5),
-        margin=dict(l=40, r=20, t=55, b=35),
-    )
-    fig.update_yaxes(title_text="Türbin Sayısı", range=[0, n_tot * 1.08], row=1, col=1)
-    fig.update_yaxes(title_text="Duruş (Türbin)", row=2, col=1)
-    st.plotly_chart(fig, width="stretch")
-
-    # ── 6. SAATLİK TABLO & LAZY EXCEL İNDİRME ──
-    render_section_header("📋 Saatlik Emre Amadelik Tablosu")
-    disp_cols = [
-        "PowerDate",
-        "PowerHour",
-        "Toplam Türbin",
-        "GÖP Türbin Sayısı",
-        "GÖP EA (%)",
-        "Gerç. Emreamade Türbin",
-        "Gerç. EA (%)",
-        "Fark (Gerç. − GÖP Türbin)",
-        "Fark (EA Puan %)",
-        "Majör Duruş Eşdeğeri",
-        "Diğer Arıza/Bakım Eşdeğeri",
+    _hea_tabs = [
+        "⏱️ Saatlik Emre Amadelik (GÖP vs. Gerç.)",
+        "🔍 Tahmin Hatası Ayrıştırma (EA vs. Model)",
     ]
-    if "Power BI Gerç. Türbin" in df_hourly.columns:
-        disp_cols.append("Power BI Gerç. Türbin")
-    disp_cols = [c for c in disp_cols if c in df_hourly.columns]
-    st.dataframe(df_hourly[disp_cols], width="stretch", hide_index=True)
+    _active_hea_tab = render_horizontal_tabs(_hea_tabs, key="hea_active_tab")
+    st.markdown("<div style='margin-bottom: 10px;'></div>", unsafe_allow_html=True)
 
-    _xl_sig = (
-        sel_plant,
-        str(start_d),
-        str(end_d),
-        bool(include_yat),
-        len(df_hourly),
-        round(avg_act_t, 4),
-        round(avg_gop_t, 4) if pd.notna(avg_gop_t) else None,
-    )
-    _xl_ready = st.session_state.get("_hourly_ea_xlsx_payload")
-    _safe_p = "".join(ch if (ch.isalnum() or ch in ("-", "_")) else "_" for ch in sel_plant).strip("_")
-    _xl_fname = f"Saatlik_EA_GOP_vs_Gerc_{_safe_p}_{start_d}_{end_d}.xlsx"
+    if _active_hea_tab == _hea_tabs[0]:
+        # ── 5. SAATLİK GRAFİK (GÖP vs GERÇEKLEŞEN + DURUŞ KIRILIMI) ──
+        render_section_header("📈 Saatlik GÖP vs. Gerçekleşen Emreamade Türbin Sayısı")
+        fig = make_subplots(
+            rows=2,
+            cols=1,
+            shared_xaxes=True,
+            vertical_spacing=0.07,
+            row_heights=[0.66, 0.34],
+            subplot_titles=(
+                f"{sel_plant} — Saatlik Emreamade Türbin Sayısı (Toplam: {n_tot})",
+                "Saatlik Duruşta Türbin Eşdeğeri (Majör vs. Arıza/Bakım)",
+            ),
+        )
 
-    c_ex1, c_ex2 = st.columns([1.4, 2.6])
-    with c_ex1:
-        if isinstance(_xl_ready, tuple) and len(_xl_ready) == 2 and _xl_ready[0] == _xl_sig:
+        if has_gop:
+            fig.add_trace(
+                go.Scatter(
+                    x=df_hourly["Timestamp"],
+                    y=df_hourly["GÖP Türbin Sayısı"],
+                    mode="lines",
+                    line=dict(color="#0284c7", width=2.5, dash="dash", shape="hv"),
+                    name="GÖP Türbin Sayısı",
+                    hovertemplate="<b>GÖP:</b> %{y:.2f} türbin<extra></extra>",
+                ),
+                row=1,
+                col=1,
+            )
+
+        fig.add_trace(
+            go.Scatter(
+                x=df_hourly["Timestamp"],
+                y=df_hourly["Gerç. Emreamade Türbin"],
+                mode="lines",
+                line=dict(color="#F47B20", width=2.8, shape="hv"),
+                name="Gerç. Emreamade Türbin (Event+Majör)",
+                hovertemplate="<b>Gerç.:</b> %{y:.2f} türbin<extra></extra>",
+            ),
+            row=1,
+            col=1,
+        )
+
+        if "Power BI Gerç. Türbin" in df_hourly.columns and df_hourly["Power BI Gerç. Türbin"].notna().any():
+            fig.add_trace(
+                go.Scatter(
+                    x=df_hourly["Timestamp"],
+                    y=df_hourly["Power BI Gerç. Türbin"],
+                    mode="lines",
+                    line=dict(color="#16a34a", width=2.0, dash="dot", shape="hv"),
+                    name="Power BI Gerç. (Excel)",
+                    hovertemplate="<b>Power BI Gerç.:</b> %{y:.2f} türbin<extra></extra>",
+                ),
+                row=1,
+                col=1,
+            )
+
+        fig.add_trace(
+            go.Bar(
+                x=df_hourly["Timestamp"],
+                y=df_hourly["Majör Duruş Eşdeğeri"],
+                name="Majör Duruş",
+                marker_color="#991b1b",
+                hovertemplate="<b>Majör:</b> %{y:.2f} türbin-saat<extra></extra>",
+            ),
+            row=2,
+            col=1,
+        )
+        fig.add_trace(
+            go.Bar(
+                x=df_hourly["Timestamp"],
+                y=df_hourly["Diğer Arıza/Bakım Eşdeğeri"],
+                name="Arıza / Bakım / Diğer",
+                marker_color="#f59e0b",
+                hovertemplate="<b>Arıza/Bakım:</b> %{y:.2f} türbin-saat<extra></extra>",
+            ),
+            row=2,
+            col=1,
+        )
+
+        fig.update_layout(
+            height=580,
+            barmode="stack",
+            hovermode="x unified",
+            legend=dict(orientation="h", yanchor="bottom", y=1.03, xanchor="center", x=0.5),
+            margin=dict(l=40, r=20, t=55, b=35),
+        )
+        fig.update_yaxes(title_text="Türbin Sayısı", range=[0, n_tot * 1.08], row=1, col=1)
+        fig.update_yaxes(title_text="Duruş (Türbin)", row=2, col=1)
+        st.plotly_chart(fig, width="stretch")
+
+        # ── 6. SAATLİK TABLO & LAZY EXCEL İNDİRME ──
+        render_section_header("📋 Saatlik Emre Amadelik Tablosu")
+        disp_cols = [
+            "PowerDate",
+            "PowerHour",
+            "Toplam Türbin",
+            "GÖP Türbin Sayısı",
+            "GÖP EA (%)",
+            "Gerç. Emreamade Türbin",
+            "Gerç. EA (%)",
+            "Fark (Gerç. − GÖP Türbin)",
+            "Fark (EA Puan %)",
+            "Majör Duruş Eşdeğeri",
+            "Diğer Arıza/Bakım Eşdeğeri",
+        ]
+        if "GÖP Tahmin (MWh)" in df_hourly.columns:
+            disp_cols.insert(5, "GÖP Tahmin (MWh)")
+        if "Power BI Gerç. Türbin" in df_hourly.columns:
+            disp_cols.append("Power BI Gerç. Türbin")
+        disp_cols = [c for c in disp_cols if c in df_hourly.columns]
+        st.dataframe(df_hourly[disp_cols], width="stretch", hide_index=True)
+
+        _xl_sig = (
+            sel_plant,
+            str(start_d),
+            str(end_d),
+            bool(include_yat),
+            len(df_hourly),
+            round(avg_act_t, 4),
+            round(avg_gop_t, 4) if pd.notna(avg_gop_t) else None,
+        )
+        _xl_ready = st.session_state.get("_hourly_ea_xlsx_payload")
+        _safe_p = "".join(ch if (ch.isalnum() or ch in ("-", "_")) else "_" for ch in sel_plant).strip("_")
+        _xl_fname = f"Saatlik_EA_GOP_vs_Gerc_{_safe_p}_{start_d}_{end_d}.xlsx"
+
+        c_ex1, c_ex2 = st.columns([1.4, 2.6])
+        with c_ex1:
+            if isinstance(_xl_ready, tuple) and len(_xl_ready) == 2 and _xl_ready[0] == _xl_sig:
+                st.download_button(
+                    label="📥 Saatlik EA Excel İndir (.xlsx)",
+                    data=_xl_ready[1],
+                    file_name=_xl_fname,
+                    mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                    type="primary",
+                    width="stretch",
+                    key=f"hea_dl_{_safe_p}",
+                )
+            else:
+                if st.button("📊 Saatlik EA Excel'ini Hazırla", width="stretch", key=f"hea_prep_{_safe_p}"):
+                    with st.spinner("Excel hazırlanıyor..."):
+                        _raw_xl = build_hourly_availability_excel_bytes(df_hourly[disp_cols])
+                    st.session_state["_hourly_ea_xlsx_payload"] = (_xl_sig, _raw_xl)
+                    st.rerun()
+        with c_ex2:
+            st.caption(
+                f"ℹ️ **{len(df_hourly):,} saat** · Excel yalnızca tıklayınca üretilir. "
+                f"Aynı türbinde çakışan olaylar tekilleştirilir (türbin başı maks. 1,00 saat duruş)."
+            )
+
+    else:
+        _render_error_decomposition_tab(
+            sel_plant=sel_plant,
+            df_hourly=df_hourly,
+            start_d=start_d,
+            end_d=end_d,
+            ev_max=ev_max,
+        )
+
+
+def _render_error_decomposition_tab(
+    sel_plant: str,
+    df_hourly: pd.DataFrame,
+    start_d: datetime.date,
+    end_d: datetime.date,
+    ev_max: Optional[datetime.date],
+) -> None:
+    """GÖP Tahmin Hatası Ayrıştırma (EA vs. Model/Meteoroloji & YAT) sekmesini render eder."""
+    render_section_header("🔍 GÖP Tahmin Hatası Ayrıştırma (EA vs. Model / Meteoroloji)")
+    if "GÖP Tahmin (MWh)" not in df_hourly.columns or not df_hourly["GÖP Tahmin (MWh)"].notna().any():
+        st.info(
+            "📤 Bu analizi çalıştırmak için yukarıdan içinde **`GÖP Tahmin (MWh)`** sütunu da bulunan "
+            "Excel/CSV dosyasını yükleyin (`PowerDate | PowerHour | GÖP Türbin Sayısı | GÖP Tahmin (MWh)`)."
+        )
+        return
+
+    df_det, df_mon, summary, epias_max = build_forecast_error_analysis(sel_plant, df_hourly)
+    if epias_max is not None and end_d > epias_max:
+        st.warning(
+            f"⚠️ `{sel_plant}` için EPİAŞ gerçekleşen üretim verisi **{epias_max.strftime('%d.%m.%Y')}** tarihinde bitiyor; "
+            f"sonraki saatler kıyaslamaya katılmaz (yalnızca ortak eşleşen saatler değerlendirilir)."
+        )
+
+    valid_hrs = int(summary.get("valid_hours") or 0)
+    if valid_hrs == 0:
+        st.warning(
+            "⚠️ Yüklenen GÖP saatleriyle eşleşen EPİAŞ gerçekleşen üretim verisi bulunamadı. "
+            "Tarih aralığının EPİAŞ verisinin mevcut olduğu tarihlerle kesiştiğinden emin olun."
+        )
+        return
+
+    # ── ÖZET KPI KARTLARI ──
+    raw_nmae = summary.get("raw_nmae_pct")
+    adj_nmae = summary.get("adj_nmae_pct")
+    mod_nmae = summary.get("model_only_nmae_pct")
+    raw_mae = float(summary.get("raw_mae_mwh") or 0.0)
+    adj_mae = float(summary.get("adj_mae_mwh") or 0.0)
+    mod_mae = float(summary.get("model_only_mae_mwh") or 0.0)
+    red_pct = float(summary.get("ea_error_reduction_pct") or 0.0)
+    ea_gap = float(summary.get("ea_gap_pp") or 0.0)
+    maj_pct = float(summary.get("major_downtime_share_pct") or 0.0)
+    yat_hrs = int(summary.get("yat_hours") or 0)
+
+    e1, e2, e3, e4, e5 = st.columns(5)
+    with e1:
+        render_metric_card(
+            "Ham GÖP Hatası (NMAE)",
+            f"%{raw_nmae:.2f}" if pd.notna(raw_nmae) else f"{raw_mae:.2f} MWh",
+            f"MAE: {raw_mae:.2f} MWh ({valid_hrs:,} sa)",
+            "red",
+        )
+    with e2:
+        render_metric_card(
+            "EA-Düzeltilmiş Hata",
+            f"%{adj_nmae:.2f}" if pd.notna(adj_nmae) else f"{adj_mae:.2f} MWh",
+            f"MAE: {adj_mae:.2f} MWh (Gerç. EA ile)",
+            "blue",
+        )
+    with e3:
+        render_metric_card(
+            "Saf Model (YAT Hariç)",
+            f"%{mod_nmae:.2f}" if pd.notna(mod_nmae) else f"{mod_mae:.2f} MWh",
+            f"MAE: {mod_mae:.2f} MWh · {yat_hrs} YAT sa hariç",
+            "purple",
+        )
+    with e4:
+        render_metric_card(
+            "EA Kaynaklı Hata Payı",
+            f"%{red_pct:+.1f}",
+            "YAT dışı hata azalımı" if red_pct >= 0 else "EA düzeltmesi hatayı büyüttü",
+            "green" if red_pct >= 20 else ("orange" if red_pct > 0 else "red"),
+        )
+    with e5:
+        render_metric_card(
+            "EA Farkı (Gerç. − GÖP)",
+            f"{ea_gap:+.2f} puan",
+            f"Duruşun %{maj_pct:.0f}'i Majör",
+            "orange" if ea_gap < -1.0 else "green",
+        )
+
+    # ── OBJEKTİF MÜHENDİSLİK HÜKMÜ ──
+    if red_pct >= 35.0:
+        st.success(
+            f"✅ **İddia Büyük Ölçüde Doğrulandı:** YAT dışı saatlerde gerçek Emre Amadelik düzeltmesi toplam hatayı "
+            f"**%{red_pct:.1f}** azaltıyor (`{raw_mae:.2f} → {mod_mae:.2f} MWh/sa`). Bu açığın **%{maj_pct:.0f}** kadarı uzun süreli **Majör Duruşlar**dan kaynaklı."
+        )
+    elif red_pct >= 10.0:
+        st.info(
+            f"ℹ️ **Kısmen Doğru (Karma Etki):** Gerçek EA düzeltmesi hatanın **%{red_pct:.1f}**'ini açıklıyor "
+            f"(`{raw_mae:.2f} → {mod_mae:.2f} MWh/sa`), ancak hatanın **%{100.0 - red_pct:.1f}** kısmı YAT dışı model/meteorolojide kalıyor."
+        )
+    else:
+        st.warning(
+            f"⚠️ **Ana Sürücü EA Değil:** Gerçek EA düzeltmesi toplam hatayı yalnızca **%{red_pct:.1f}** değiştiriyor "
+            f"(`{raw_mae:.2f} → {mod_mae:.2f} MWh/sa`). Sapmanın baskın kısmı meteoroloji/güç eğrisi modelinden veya YAT ({yat_hrs} saat) kaynaklı."
+        )
+
+    # ── GRAFİK: DÖNEM BAZLI EA & HATA KARŞILAŞTIRMASI ──
+    daily_df = summary.get("daily_df")
+    use_monthly = df_mon is not None and len(df_mon) >= 2
+    plot_df = df_mon if use_monthly else daily_df
+    x_col = "Ay" if use_monthly else "Gün"
+
+    if plot_df is not None and not plot_df.empty:
+        fig_e = make_subplots(
+            rows=2,
+            cols=1,
+            shared_xaxes=True,
+            vertical_spacing=0.09,
+            row_heights=[0.48, 0.52],
+            subplot_titles=(
+                f"{sel_plant} — GÖP Planlanan EA (%) vs. Gerçekleşen EA (%)",
+                "Ham GÖP Hatası vs. EA-Düzeltilmiş Hata vs. Saf Model Hatası (YAT Hariç)",
+            ),
+        )
+        fig_e.add_trace(
+            go.Scatter(
+                x=plot_df[x_col],
+                y=plot_df["Ort. GÖP EA (%)"],
+                mode="lines+markers",
+                line=dict(color="#64748b", width=2, dash="dash"),
+                name="GÖP EA (%)",
+            ),
+            row=1,
+            col=1,
+        )
+        fig_e.add_trace(
+            go.Scatter(
+                x=plot_df[x_col],
+                y=plot_df["Ort. Gerç. EA (%)"],
+                mode="lines+markers",
+                line=dict(color="#dc2626", width=2.5),
+                fill="tonexty",
+                fillcolor="rgba(249, 115, 22, 0.14)",
+                name="Gerç. EA (%)",
+            ),
+            row=1,
+            col=1,
+        )
+
+        use_nmae = "Ham NMAE (%)" in plot_df.columns and plot_df["Ham NMAE (%)"].notna().all()
+        metric_suffix = "%" if use_nmae else "MWh"
+        c_raw = "Ham NMAE (%)" if use_nmae else "Ham MAE (MWh)"
+        c_adj = "EA-Düz. NMAE (%)" if use_nmae else "EA-Düz. MAE (MWh)"
+        c_mod = "Saf Model NMAE (%)" if use_nmae else "Saf Model MAE (YAT Hariç, MWh)"
+
+        fig_e.add_trace(
+            go.Scatter(
+                x=plot_df[x_col],
+                y=plot_df[c_raw],
+                mode="lines+markers",
+                line=dict(color="#ef4444", width=2.4, dash="dash"),
+                name=f"Ham GÖP ({metric_suffix})",
+            ),
+            row=2,
+            col=1,
+        )
+        fig_e.add_trace(
+            go.Scatter(
+                x=plot_df[x_col],
+                y=plot_df[c_adj],
+                mode="lines+markers",
+                line=dict(color="#0284c7", width=2.4),
+                name=f"EA-Düzeltilmiş ({metric_suffix})",
+            ),
+            row=2,
+            col=1,
+        )
+        fig_e.add_trace(
+            go.Scatter(
+                x=plot_df[x_col],
+                y=plot_df[c_mod],
+                mode="lines+markers",
+                line=dict(color="#16a34a", width=2.8),
+                name=f"Saf Model YAT Hariç ({metric_suffix})",
+            ),
+            row=2,
+            col=1,
+        )
+
+        fig_e.update_layout(
+            height=600,
+            hovermode="x unified",
+            legend=dict(orientation="h", yanchor="bottom", y=1.03, xanchor="center", x=0.5),
+            margin=dict(l=40, r=20, t=55, b=35),
+        )
+        fig_e.update_yaxes(title_text="EA (%)", row=1, col=1)
+        fig_e.update_yaxes(title_text=f"NMAE ({metric_suffix})" if use_nmae else "MAE (MWh)", row=2, col=1)
+        st.plotly_chart(fig_e, width="stretch")
+
+        render_section_header(f"📊 {'Aylık' if use_monthly else 'Günlük'} Hata Ayrıştırma Tablosu")
+        st.dataframe(plot_df, width="stretch", hide_index=True)
+
+    with st.expander("📋 Saatlik Hata Ayrıştırma Detayı & Lazy Excel", expanded=False):
+        det_cols = [
+            "PowerDate",
+            "PowerHour",
+            "GÖP Türbin Sayısı",
+            "Gerç. Emreamade Türbin",
+            "GÖP Tahmin (MWh)",
+            "EA-Düzeltilmiş Tahmin (MWh)",
+            "Gerç. Üretim (MWh)",
+            "YAT Saati",
+            "Ham Hata (GÖP − OSOS, MWh)",
+            "EA-Düz. Hata (MWh)",
+            "EA Etki Farkı (MWh)",
+            "EA Hata Kazancı (MWh)",
+        ]
+        det_cols = [c for c in det_cols if c in df_det.columns]
+        st.dataframe(df_det[det_cols], width="stretch", hide_index=True)
+
+        _dxl_sig = (sel_plant, str(start_d), str(end_d), valid_hrs, round(raw_mae, 4), round(adj_mae, 4))
+        _dxl_ready = st.session_state.get("_hourly_err_xlsx_payload")
+        _safe_p2 = "".join(ch if (ch.isalnum() or ch in ("-", "_")) else "_" for ch in sel_plant).strip("_")
+        _dxl_fname = f"Tahmin_Hatasi_Ayristirma_{_safe_p2}_{start_d}_{end_d}.xlsx"
+        if isinstance(_dxl_ready, tuple) and len(_dxl_ready) == 2 and _dxl_ready[0] == _dxl_sig:
             st.download_button(
-                label="📥 Saatlik EA Excel İndir (.xlsx)",
-                data=_xl_ready[1],
-                file_name=_xl_fname,
+                label="📥 Hata Ayrıştırma Excel İndir (.xlsx)",
+                data=_dxl_ready[1],
+                file_name=_dxl_fname,
                 mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
                 type="primary",
-                width="stretch",
-                key=f"hea_dl_{_safe_p}",
+                key=f"herr_dl_{_safe_p2}",
             )
         else:
-            if st.button("📊 Saatlik EA Excel'ini Hazırla", width="stretch", key=f"hea_prep_{_safe_p}"):
+            if st.button("📊 Hata Ayrıştırma Excel'ini Hazırla", key=f"herr_prep_{_safe_p2}"):
                 with st.spinner("Excel hazırlanıyor..."):
-                    _raw_xl = build_hourly_availability_excel_bytes(df_hourly[disp_cols])
-                st.session_state["_hourly_ea_xlsx_payload"] = (_xl_sig, _raw_xl)
+                    _raw_dxl = build_hourly_availability_excel_bytes(df_det[det_cols])
+                st.session_state["_hourly_err_xlsx_payload"] = (_dxl_sig, _raw_dxl)
                 st.rerun()
-    with c_ex2:
-        st.caption(
-            f"ℹ️ **{len(df_hourly):,} saat** · Excel yalnızca tıklayınca üretilir. "
-            f"Aynı türbinde çakışan olaylar tekilleştirilir (türbin başı maks. 1,00 saat duruş)."
-        )
 
 
 if __name__ == "__main__" or True:
