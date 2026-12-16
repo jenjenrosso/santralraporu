@@ -25,6 +25,7 @@ from services.curtailment_service import load_reconciled_curtailment_dataframe, 
 from services.curtailment_major_reconciler import preview_single_interval_major_overlap
 from utils.role_manager import filter_authorized_plants, is_plant_authorized
 from views_isletme.components.talimat_edit_panel import render_talimat_edit_panel
+from views_isletme.components.talimat_alert_banner import render_curtailment_alert_banner
 
 logger = logging.getLogger(__name__)
 
@@ -189,11 +190,20 @@ if not df_scope.empty:
 # ==============================================================================
 # YATAY SEKME YAPISI (yalnızca aktif sekme çalışır — gizli sekme yükü sıfır).
 # ==============================================================================
-from theme import render_horizontal_tabs as _talimat_htabs
 _talimat_tab_labels = [
     "➕ Yeni Talimat Ekle",
     "📋 Kayıtlı Talimatlar & Düzenle",
 ]
+_auth_short_for_alerts = [assigned_plant] if is_technician else list(_yetkili_santraller)
+render_curtailment_alert_banner(
+    authorized_short_names=_auth_short_for_alerts,
+    official_df=df_all,
+    normalize_plant_fn=normalize_plant_name,
+    is_technician=bool(is_technician),
+    tab_new_label=_talimat_tab_labels[0],
+)
+
+from theme import render_horizontal_tabs as _talimat_htabs
 _active_talimat_tab = _talimat_htabs(_talimat_tab_labels, key="talimat_active_tab")
 st.markdown("<div style='margin-bottom: 10px;'></div>", unsafe_allow_html=True)
 
