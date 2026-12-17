@@ -705,6 +705,14 @@ def decompose_gop_forecast_error(
             )
             tot_down = g["Duruşta Türbin Eşdeğeri"].sum()
             maj_share = (float(g["Majör Duruş Eşdeğeri"].sum()) / float(tot_down) * 100.0) if tot_down > 0 else 0.0
+            gerc_down_mean = float(pd.to_numeric(g["Duruşta Türbin Eşdeğeri"], errors="coerce").mean())
+            if "Toplam Türbin" in g.columns and "GÖP Türbin Sayısı" in g.columns:
+                gop_down_s = pd.to_numeric(g["Toplam Türbin"], errors="coerce") - pd.to_numeric(
+                    g["GÖP Türbin Sayısı"], errors="coerce"
+                )
+                gop_down_mean = float(gop_down_s.mean()) if gop_down_s.notna().any() else np.nan
+            else:
+                gop_down_mean = np.nan
 
             rec_out = {
                 group_col: key,
@@ -713,6 +721,8 @@ def decompose_gop_forecast_error(
                 "Ort. GÖP EA (%)": round(float(g["GÖP EA (%)"].mean()), 2),
                 "Ort. Gerç. EA (%)": round(float(g["Gerç. EA (%)"].mean()), 2),
                 "EA Farkı (puan)": round(float(g["Fark (EA Puan %)"].mean()), 2),
+                "Ort. GÖP Duran Türbin": round(gop_down_mean, 2) if pd.notna(gop_down_mean) else np.nan,
+                "Ort. Gerç. Duran Türbin": round(gerc_down_mean, 2) if pd.notna(gerc_down_mean) else np.nan,
                 "Majör Duruş Payı (%)": round(maj_share, 1),
                 "Toplam GÖP (MWh)": round(float(g["GÖP Tahmin (MWh)"].sum()), 2),
                 "Toplam OSOS (MWh)": round(float(g["Gerç. Üretim (MWh)"].sum()), 2),

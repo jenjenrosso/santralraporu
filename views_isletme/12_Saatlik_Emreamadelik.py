@@ -640,21 +640,44 @@ def _render_error_decomposition_tab(
     # ── GRAFİK 1: DÖNEM BAZLI EA & HATA KARŞILAŞTIRMASI ──
     daily_df = summary.get("daily_df")
     has_multi_month = df_mon is not None and len(df_mon) >= 2
-    if has_multi_month:
-        gran = st.radio(
-            "📅 Grafik & Özet Tablo Çözünürlüğü:",
-            ["Aylık", "Günlük"],
-            index=0,
-            horizontal=True,
-            key=f"herr_gran_{_safe_p2}",
-        )
-        use_monthly = gran == "Aylık"
-    else:
-        use_monthly = False
+    c_gran, c_ea_unit = st.columns([1.1, 1.4])
+    with c_gran:
+        if has_multi_month:
+            gran = st.radio(
+                "📅 Grafik & Özet Tablo Çözünürlüğü:",
+                ["Aylık", "Günlük"],
+                index=0,
+                horizontal=True,
+                key=f"herr_gran_{_safe_p2}",
+            )
+            use_monthly = gran == "Aylık"
+        else:
+            use_monthly = False
     plot_df = df_mon if use_monthly else daily_df
     x_col = "Ay" if use_monthly else "Gün"
 
+    has_down_cols = (
+        plot_df is not None
+        and not plot_df.empty
+        and "Ort. GÖP Duran Türbin" in plot_df.columns
+        and "Ort. Gerç. Duran Türbin" in plot_df.columns
+    )
+    with c_ea_unit:
+        show_down_turbines = st.toggle(
+            "🔧 Duran Türbin Sayısı (Adet) Bazında Göster",
+            value=False,
+            disabled=not has_down_cols,
+            help="Kapalıyken EA (%) oranını gösterir; açıldığında üst grafikte duran türbin sayısını (adet) gösterir.",
+            key=f"herr_ea_cnt_{_safe_p2}",
+        )
+    use_down_count = bool(show_down_turbines and has_down_cols)
+
     if plot_df is not None and not plot_df.empty:
+        top_title = (
+            f"{sel_plant} — GÖP Planlanan Duran Türbin vs. Gerçekleşen Duran Türbin (Adet)"
+            if use_down_count
+            else f"{sel_plant} — GÖP Planlanan EA (%) vs. Gerçekleşen EA (%)"
+        )
         fig_e = make_subplots(
             rows=2,
             cols=1,
@@ -662,17 +685,22 @@ def _render_error_decomposition_tab(
             vertical_spacing=0.09,
             row_heights=[0.48, 0.52],
             subplot_titles=(
-                f"{sel_plant} — GÖP Planlanan EA (%) vs. Gerçekleşen EA (%)",
+                top_title,
                 "Ham GÖP Hatası vs. EA-Düzeltilmiş Hata vs. Saf Model Hatası (YAT Hariç)",
             ),
         )
+        y_gop_col = "Ort. GÖP Duran Türbin" if use_down_count else "Ort. GÖP EA (%)"
+        y_gerc_col = "Ort. Gerç. Duran Türbin" if use_down_count else "Ort. Gerç. EA (%)"
+        gop_trace_name = "GÖP Duran Türbin (Adet)" if use_down_count else "GÖP EA (%)"
+        gerc_trace_name = "Gerç. Duran Türbin (Adet)" if use_down_count else "Gerç. EA (%)"
+
         fig_e.add_trace(
             go.Scatter(
                 x=plot_df[x_col],
-                y=plot_df["Ort. GÖP EA (%)"],
+                y=plot_df[y_gop_col],
                 mode="lines+markers",
                 line=dict(color="#64748b", width=2, dash="dash"),
-                name="GÖP EA (%)",
+                name=gop_trace_name,
             ),
             row=1,
             col=1,
@@ -680,12 +708,12 @@ def _render_error_decomposition_tab(
         fig_e.add_trace(
             go.Scatter(
                 x=plot_df[x_col],
-                y=plot_df["Ort. Gerç. EA (%)"],
+                y=plot_df[y_gerc_col],
                 mode="lines+markers",
                 line=dict(color="#dc2626", width=2.5),
                 fill="tonexty",
                 fillcolor="rgba(249, 115, 22, 0.14)",
-                name="Gerç. EA (%)",
+                name=gerc_trace_name,
             ),
             row=1,
             col=1,
@@ -737,7 +765,11 @@ def _render_error_decomposition_tab(
             legend=dict(orientation="h", yanchor="bottom", y=1.03, xanchor="center", x=0.5),
             margin=dict(l=40, r=20, t=55, b=35),
         )
-        fig_e.update_yaxes(title_text="EA (%)", row=1, col=1)
+        fig_e.update_yaxes(
+            title_text="Duran Türbin (Adet)" if use_down_count else "EA (%)",
+            row=1,
+            col=1,
+        )
         fig_e.update_yaxes(title_text=f"NMAE ({metric_suffix})" if use_nmae else "MAE (MWh)", row=2, col=1)
         st.plotly_chart(fig_e, width="stretch")
 
