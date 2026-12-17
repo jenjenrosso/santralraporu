@@ -14,7 +14,9 @@ import streamlit as st
 
 from services.curtailment_service import (
     VALID_TALIMAT_TURLERI,
-    calculate_curtailment_loss_exact,
+    calculate_curtailment_loss_detailed,
+    normalize_curtailment_duration_hours,
+    requires_mandatory_note,
     update_curtailment_entry,
 )
 
@@ -191,15 +193,9 @@ def render_talimat_edit_panel(df_table, df_scope, secili_santral, current_user,
                 "Açıklama", value=_acik_raw,
                 key=f"edit_yat_acik_{orig_idx}",
             )
-            oto_hesap = st.checkbox(
-                "Saatlik Kaybı Formülle Otomatik Yeniden Hesapla",
-                value=True, key=f"edit_yat_oto_{orig_idx}",
-                help="Kapalıysa aşağıdaki manuel değer yazılır.",
-            )
-            e_kayip = st.number_input(
-                "Saatlik Kayıp (MWh) *", min_value=0.0,
-                value=_f(row.get("saatlik_kayip_mwh")), step=0.5, format="%.2f",
-                key=f"edit_yat_kayip_{orig_idx}",
+            st.caption(
+                "🔒 **Kilitli Kayıp Hesabı:** Saatlik kayıp, kaydedildiğinde resmi formül üzerinden otomatik hesaplanır (elle değiştirilemez). "
+                "`HH:00 → HH:59` girişleri doğrudan 1 saat (60 dk) sayılır."
             )
             btn_kaydet = st.form_submit_button("💾 Değişiklikleri Kaydet", type="primary")
 
@@ -208,18 +204,22 @@ def render_talimat_edit_panel(df_table, df_scope, secili_santral, current_user,
             e_dt = datetime.datetime.combine(e_tarih, e_e_saat)
             if e_dt <= s_dt:
                 e_dt += datetime.timedelta(days=1)
-            sure_saat = max(0.0, (e_dt - s_dt).total_seconds() / 3600.0)
-            if oto_hesap:
-                kayip_yaz, _lbl = calculate_curtailment_loss_exact(
-                    talimat_turu=e_tur, possible_mwh=e_pos, kgup_mwh=e_kgup,
-                    talimat_mw=e_tal, osos_mwh=e_osos, sure_saat=sure_saat,
-                )
-            else:
-                kayip_yaz = float(e_kayip)
+            sure_saat = normalize_curtailment_duration_hours(s_dt, e_dt)
+            det = calculate_curtailment_loss_detailed(
+                talimat_turu=e_tur, possible_mwh=e_pos, kgup_mwh=e_kgup,
+                talimat_mw=e_tal, osos_mwh=e_osos, sure_saat=sure_saat,
+            )
+            kayip_yaz = float(det["talimat_kayip_mwh"])
             _pre_errs, _pre_warns = _validate_guncelleme(
                 df_scope, secili_santral, s_dt, e_dt,
                 kayip_yaz, e_pos, e_osos, orig_idx,
             )
+            if requires_mandatory_note(e_tur) and not str(e_acik or "").strip():
+                _pre_errs.append(f"'{e_tur}' için Açıklama / Telefon Kayıt Notu zorunludur.")
+            if det.get("limit_asildi"):
+                _pre_warns.append(
+                    f"Talimat Limiti Aşıldı (+{det['limit_asim_mwh']:.2f} MWh) — Fiili Kayıp (OSOS): {det['fiili_kayip_mwh']:.2f} MWh"
+                )
             if _pre_errs:
                 for _ge in _pre_errs:
                     st.error(f"❌ {str(_ge)}")
@@ -240,6 +240,7 @@ def render_talimat_edit_panel(df_table, df_scope, secili_santral, current_user,
                     osos_uretim_mwh=e_osos,
                     aciklama=e_acik,
                     duzenleyen_kullanici=current_user or "Saha Operatörü",
+                    enforce_formula_lock=True,
                 )
                 if ok:
                     _form_temizle(orig_idx)

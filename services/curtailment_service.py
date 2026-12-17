@@ -29,15 +29,57 @@ PARQUET_FILE = "curtailment_intervals.parquet"
 VALID_TALIMAT_TURLERI = [
     "YAT TALİMATI",
     "Enerji Ticaret Curtailment",
+    "Sistem Kullanım Anlaşması (SKA) Kısıntısı",
+    "Bölge YTM Sözlü Talimat",
     "YAL TALİMATI",
-    "Sistem Kullanım Anlaşması Kapsamında Kısıntı",
+    "Trafo / Şebeke Kısıtı",
     "Frekans Kısıntısı",
-    "Dahili Sıcaklık Derate",
     "Gürültü Kısıntısı (NRO)",
     "Kuş / Çevre Kısıntısı",
-    "Trafo / Şebeke Kısıtı",
-    "Diğer Operasyonel Kısıntı"
+    "Dahili Sıcaklık Derate",
+    "Diğer Operasyonel Kısıntı",
 ]
+
+# Lisans gücünden farklı SKA sözleşme tavanı bulunan santraller (Lisans − AK = SKA)
+# Diğer santrallerde SKA kısıntısı seçilirse varsayılan olarak lisans gücü gelir; formda değiştirilebilir.
+SKA_LIMITS_MW: Dict[str, float] = {
+    "saros": 138.0,
+    "pelit": 74.3,
+    "harmanlik": 50.0,
+    "koru": 50.0,
+}
+
+HYBRID_SOLAR_PLANTS = {"saros"}
+
+
+def get_default_ska_limit_mw(santral_adi: str) -> float:
+    """Santral için varsayılan SKA tavan gücünü (MW) döner; özel SKA yoksa lisans/kurulu gücü döner."""
+    key = _norm_sheet_key(santral_adi)
+    for k, val in SKA_LIMITS_MW.items():
+        if k in key or key in k:
+            return float(val)
+    cap, _is_hes = _cap_and_hydro(santral_adi)
+    return float(cap) if (cap is not None and cap > 0) else 0.0
+
+
+def is_hybrid_curtailment_plant(santral_adi: str) -> bool:
+    """Santralin RES+GES hibrit olup olmadığını döner (örn. Saros)."""
+    key = _norm_sheet_key(santral_adi)
+    return any(h in key for h in HYBRID_SOLAR_PLANTS)
+
+
+def normalize_curtailment_duration_hours(start_dt: datetime.datetime, end_dt: datetime.datetime) -> float:
+    """
+    Talimat süresini saat cinsinden hesaplar.
+    İş kuralı: Tam saatlik giriş `HH:00 -> HH:59` (59 dakika) yapılmışsa uyarı vermeden
+    doğrudan `1.00 saat` (60 dk) olarak kabul edilir.
+    """
+    s_dt = pd.to_datetime(start_dt)
+    e_dt = pd.to_datetime(end_dt)
+    secs = max(0.0, float((e_dt - s_dt).total_seconds()))
+    if s_dt.minute == 0 and s_dt.second == 0 and e_dt.minute == 59 and abs(secs - 3540.0) <= 60.0:
+        return 1.0
+    return secs / 3600.0
 
 
 def get_parquet_path() -> str:
@@ -400,48 +442,268 @@ def _norm_talimat_turu(talimat_turu: str) -> str:
     return str(talimat_turu or "").translate(tr_map).lower().strip()
 
 
+def is_set_limit_talimat(talimat_turu: str) -> bool:
+    """Verilen talimat türünün 'Max Set Değeri (MW)' tabanlı kısıntı olup olmadığını döner."""
+    tur_n = _norm_talimat_turu(talimat_turu)
+    if "yat" in tur_n or "yal" in tur_n:
+        return False
+    return any(
+        k in tur_n
+        for k in (
+            "enerji ticaret",
+            "curtailment",
+            "ska",
+            "sistem kullanim",
+            "bolge ytm",
+            "sozlu",
+            "derate",
+            "kisinti",
+            "kisit",
+            "kgup",
+        )
+    )
+
+
+def requires_mandatory_note(talimat_turu: str) -> bool:
+    """Sözlü/telefonla verilen talimatlarda denetim izi için açıklama zorunludur."""
+    tur_n = _norm_talimat_turu(talimat_turu)
+    return ("bolge ytm" in tur_n) or ("sozlu" in tur_n)
+
+
+def calculate_curtailment_loss_detailed(
+    talimat_turu: str,
+    possible_mwh: float,
+    kgup_mwh: float,
+    talimat_mw: float,
+    osos_mwh: float,
+    sure_saat: float = 1.0,
+    ges_possible_mw: float = 0.0,
+) -> Dict[str, Any]:
+    """
+    Kilitli resmi Talimat Kaybı Motoru (Çift Çıktı + Birim Koruması + Limit Aşım Denetimi).
+
+    Birimler:
+      - `possible_mwh` (+ opsiyonel `ges_possible_mw`): Etkin/Emre Amade Potansiyel Güç `P_eff` (MW)
+      - `kgup_mwh`, `talimat_mw`: Güç / saatlik hedef (MW)
+      - `osos_mwh`: Fiili sayaç üretimi (MWh); ortalama güç `OSOS_ort = OSOS / Süre` (MW) ile kıyaslanır.
+      - `sure_saat`: Talimat süresi (`0 < Süre ≤ 1.0`, `HH:00–HH:59` = `1.00 sa`)
+
+    Döner:
+      - `talimat_kayip_mwh`: Ana kilitli sütun = `max(0, P_eff − L_hedef) × Süre`
+      - `fiili_kayip_mwh`: Denetim sütunu = `max(0, P_eff − max(L_hedef, OSOS_ort)) × Süre`
+      - `hedef_mw`: Hesaplanan tavan güç `L_hedef` (MW) veya None
+      - `osos_ort_mw`: Süreye normalize fiili ortalama güç (MW)
+      - `limit_asildi`: Tam saatlik kayıtlarda (`Süre >= 0.98`) `OSOS > L_hedef × 1.02` ise True
+      - `limit_asim_mwh`: Aşım miktarı (MWh)
+      - `label`: Okunabilir sonuç etiketi
+    """
+    tur_n = _norm_talimat_turu(talimat_turu)
+    sure = max(0.0, min(1.0, float(sure_saat or 0.0)))
+    p_eff = max(0.0, float(possible_mwh or 0.0)) + max(0.0, float(ges_possible_mw or 0.0))
+    kgup = max(0.0, float(kgup_mwh or 0.0))
+    tmw = max(0.0, float(talimat_mw or 0.0))
+    osos = max(0.0, float(osos_mwh or 0.0))
+    osos_ort_mw = (osos / sure) if sure > 1e-6 else osos
+
+    hedef_mw: Optional[float] = None
+    if "yat" in tur_n:
+        hedef_mw = max(0.0, kgup - tmw)
+    elif "yal" in tur_n:
+        return {
+            "talimat_kayip_mwh": 0.0,
+            "fiili_kayip_mwh": 0.0,
+            "hedef_mw": None,
+            "osos_ort_mw": round(osos_ort_mw, 2),
+            "limit_asildi": False,
+            "limit_asim_mwh": 0.0,
+            "label": "YAL Talimatı Uygulanmıştır",
+        }
+    elif "kgup" in tur_n and ("uy" in tur_n or "talimat" in tur_n) and tmw <= 0.0:
+        hedef_mw = kgup
+    elif is_set_limit_talimat(talimat_turu):
+        hedef_mw = tmw
+    else:
+        return {
+            "talimat_kayip_mwh": 0.0,
+            "fiili_kayip_mwh": 0.0,
+            "hedef_mw": None,
+            "osos_ort_mw": round(osos_ort_mw, 2),
+            "limit_asildi": False,
+            "limit_asim_mwh": 0.0,
+            "label": "Üretim Kaybı Yoktur",
+        }
+
+    # Talimat Hedefi Kaybı (Ana kilitli formül)
+    if p_eff <= hedef_mw or sure <= 0.0:
+        talimat_kayip = 0.0
+    else:
+        talimat_kayip = round(max(0.0, (p_eff - hedef_mw) * sure), 2)
+
+    # Fiili Kayıp (OSOS gerçekleşmesi hedefi aştıysa gerçekten kaybedilen enerji)
+    l_fiili = max(hedef_mw, osos_ort_mw) if osos > 0.0 else hedef_mw
+    if p_eff <= l_fiili or sure <= 0.0:
+        fiili_kayip = 0.0
+    else:
+        fiili_kayip = round(max(0.0, (p_eff - l_fiili) * sure), 2)
+
+    # Limit aşım denetimi: yalnızca tam saatlik (~1 sa) kayıtlarda 60 dk OSOS ile anlamlı kıyas yapılır
+    is_full_hour = sure >= 0.98
+    limit_asildi = False
+    limit_asim_mwh = 0.0
+    if is_full_hour and osos > 0.0 and hedef_mw is not None:
+        tol = max(hedef_mw * 0.02, 0.5)
+        if osos > (hedef_mw + tol):
+            limit_asildi = True
+            limit_asim_mwh = round(osos - hedef_mw, 2)
+
+    label = f"{talimat_kayip:.2f}" if talimat_kayip > 0.0 else "Üretim Kaybı Yoktur"
+    return {
+        "talimat_kayip_mwh": talimat_kayip,
+        "fiili_kayip_mwh": fiili_kayip,
+        "hedef_mw": round(hedef_mw, 2),
+        "osos_ort_mw": round(osos_ort_mw, 2),
+        "limit_asildi": limit_asildi,
+        "limit_asim_mwh": limit_asim_mwh,
+        "label": label,
+    }
+
+
 def calculate_curtailment_loss_exact(
     talimat_turu: str,
     possible_mwh: float,
     kgup_mwh: float,
     talimat_mw: float,
     osos_mwh: float,
-    sure_saat: float = 1.0
+    sure_saat: float = 1.0,
+    ges_possible_mw: float = 0.0,
 ) -> Tuple[float, str]:
     """
-    Excel K3 formülünün kuralına göre resmi Talimat Kaybını (MWh) hesaplar.
+    Kilitli resmi Talimat Kaybını (MWh) hesaplar (geriye uyumlu 2'li dönüş sarmalayıcısı).
     D - I (Possible - OSOS) talimatsız serbest sapmadır; TALİMAT KAYBI OLARAK SAYILMAZ (0.0 MWh).
     """
-    tur_n = _norm_talimat_turu(talimat_turu)
+    det = calculate_curtailment_loss_detailed(
+        talimat_turu=talimat_turu,
+        possible_mwh=possible_mwh,
+        kgup_mwh=kgup_mwh,
+        talimat_mw=talimat_mw,
+        osos_mwh=osos_mwh,
+        sure_saat=sure_saat,
+        ges_possible_mw=ges_possible_mw,
+    )
+    return float(det["talimat_kayip_mwh"]), str(det["label"])
 
-    # 1. YAT TALİMATI Durumu:
-    if "yat" in tur_n:
-        # F = talimat_mw (Yük Atma miktarı MW)
-        # Hedef = KGÜP - YAT = (E - F)
-        hedef = max(0.0, kgup_mwh - talimat_mw)
-        if possible_mwh < hedef:
-            return 0.0, "Üretim Kaybı Yoktur"
-        else:
-            kayip = (possible_mwh - hedef) * sure_saat
-            return max(0.0, round(kayip, 2)), f"{kayip:.2f}"
 
-    # 2. Enerji Ticareti / TEİAŞ Derate / Kısıntı / Trafo-Şebeke Kısıtı Durumu:
-    elif any(k in tur_n for k in ("enerji ticaret", "curtailment", "derate", "kisinti", "kisit")):
-        # G = talimat_mw (İzin verilen güç sınırı MW)
-        g_sinir = talimat_mw
-        if possible_mwh < g_sinir or (osos_mwh > 0 and possible_mwh < osos_mwh):
-            return 0.0, "Üretim Kaybı Yoktur"
-        else:
-            kayip = (possible_mwh - g_sinir) * sure_saat
-            return max(0.0, round(kayip, 2)), f"{kayip:.2f}"
+def fetch_auto_fill_for_curtailment_window(
+    santral_adi: str,
+    start_dt: datetime.datetime,
+    end_dt: datetime.datetime,
+) -> Dict[str, Any]:
+    """
+    Seçili santral ve 1 saatlik pencere için:
+      1) EPİAŞ Şeffaflık / yerel parquet'ten gerçek `OSOS (MWh)` değerini,
+      2) Santralin `scada.parquet` dosyasında o saat varsa dar okumayla `Emre Amade Possible (MW)`
+         değerini hesaplayıp döner.
+    SCADA verisi o tarih için henüz yüklenmemişse uydurma tahmin üretmez, şeffaf not döner.
+    """
+    out: Dict[str, Any] = {
+        "osos_mwh": None,
+        "osos_source": None,
+        "scada_possible_mw": None,
+        "scada_available": False,
+        "ges_possible_mw": None,
+        "note": "",
+    }
+    ep = fetch_epias_generation_for_window(santral_adi, start_dt, end_dt)
+    if ep.get("found"):
+        out["osos_mwh"] = round(float(ep.get("total_mwh") or 0.0), 2)
+        out["osos_source"] = ep.get("source")
 
-    # 3. YAL TALİMATI Durumu:
-    elif "yal" in tur_n:
-        return 0.0, "YAL Talimatı Uygulanmıştır"
+    # SCADA'da o pencere var mı (hafif dar okuma: yalnızca zaman + rüzgar + sıcaklık + ActivePower + türbin)
+    try:
+        from services.curtailment_major_reconciler import resolve_plant_identity
+        from config.data_paths import oku_scada
+        import pyarrow.parquet as pq
+        import numpy as _np
 
-    # 4. Talimat Yok / Diğer Serbest Sapmalar (D - I talimat kaybı DEĞİLDİR!):
+        pid, _cap = resolve_plant_identity(santral_adi)
+        sc_path = str(oku_scada(pid)) if pid else ""
+        if sc_path and os.path.exists(sc_path):
+            schema_names = list(pq.ParquetFile(sc_path).schema.names)
+            t_col = next((c for c in ("PCTimeStamp", "Timestamp", "Time") if c in schema_names), None)
+            w_col = next((c for c in ("WindSpeed_ms", "WindSpeed") if c in schema_names), None)
+            p_col = next((c for c in ("ActivePower_kW", "Power_kW") if c in schema_names), None)
+            tb_col = next((c for c in ("Turbine", "Turbine_ID") if c in schema_names), None)
+            if t_col and w_col and tb_col:
+                read_cols = [c for c in (t_col, tb_col, w_col, p_col, "Gap_Filled") if c and c in schema_names]
+                s_ts = pd.Timestamp(start_dt)
+                e_ts = pd.Timestamp(end_dt)
+                # PyArrow predicate pushdown ile yalnızca o 1 saatlik dilimi oku (RAM dostu)
+                try:
+                    df_sc = pd.read_parquet(
+                        sc_path,
+                        columns=read_cols,
+                        filters=[(t_col, ">=", s_ts - pd.Timedelta(minutes=10)), (t_col, "<", e_ts + pd.Timedelta(minutes=10))],
+                        use_threads=False,
+                    )
+                except Exception:
+                    df_sc = pd.read_parquet(sc_path, columns=read_cols, use_threads=False)
+                if not df_sc.empty:
+                    ts = pd.to_datetime(df_sc[t_col], errors="coerce")
+                    if isinstance(ts.dtype, pd.DatetimeTZDtype):
+                        ts = ts.dt.tz_localize(None)
+                    m_win = (ts >= s_ts) & (ts < e_ts)
+                    if "Gap_Filled" in df_sc.columns:
+                        m_win &= ~df_sc["Gap_Filled"].fillna(False).astype(bool)
+                    sub = df_sc.loc[m_win]
+                    if not sub.empty:
+                        from loaders.metadata_loader import load_power_curves, load_turbine_metadata
+
+                        curves = load_power_curves() or {}
+                        tmeta = (load_turbine_metadata() or {}).get(pid, {}) or {}
+                        # Her türbin için güç eğrisinden teorik kW, aktif üretim/rüzgar ortalaması
+                        sub_ts = pd.to_datetime(sub[t_col], errors="coerce")
+                        tot_kw_per_slice = []
+                        for _, grp in sub.groupby(sub_ts):
+                            sl_kw = 0.0
+                            for _, r in grp.iterrows():
+                                ws_v = float(pd.to_numeric(r.get(w_col), errors="coerce") or 0.0)
+                                tb_id = str(r.get(tb_col, "")).strip()
+                                pc_key = (tmeta.get(tb_id) or {}).get("power_curve")
+                                curve = curves.get(pc_key) if pc_key else None
+                                if curve is None and curves:
+                                    curve = next(iter(curves.values()))
+                                if isinstance(curve, dict) and curve.get("ws") and curve.get("kw"):
+                                    sl_kw += float(_np.interp(ws_v, curve["ws"], curve["kw"], left=0.0, right=0.0))
+                            tot_kw_per_slice.append(sl_kw)
+                        if tot_kw_per_slice:
+                            out["scada_possible_mw"] = round(float(_np.mean(tot_kw_per_slice)) / 1000.0, 2)
+                            out["scada_available"] = True
+    except Exception as exc:
+        logger.debug("Otomatik SCADA possible okuması atlandı (%s): %s", santral_adi, exc)
+
+    notes = []
+    if out["osos_mwh"] is not None:
+        notes.append(f"OSOS: {out['osos_mwh']:.2f} MWh ({out['osos_source']})")
     else:
-        return 0.0, "Üretim Kaybı Yoktur"
+        notes.append("EPİAŞ OSOS bulunamadı")
+    if out["scada_available"]:
+        notes.append(f"SCADA Brüt Possible: {out['scada_possible_mw']:.2f} MW (majör/arıza düşümü altta canlı hesaplanır)")
+    else:
+        notes.append("Bu saat için SCADA arşivi henüz yüklenmemiş — Possible Power değerini SCADA ekranınızdan giriniz")
+
+    if is_hybrid_curtailment_plant(santral_adi):
+        try:
+            from services.solar_forecast_service import estimate_saros_ges_potential_for_hour
+
+            ges_est = estimate_saros_ges_potential_for_hour(start_dt)
+            if ges_est.get("found") and ges_est.get("ges_pot_mw") is not None:
+                out["ges_possible_mw"] = float(ges_est["ges_pot_mw"])
+                notes.append(str(ges_est.get("note") or ""))
+        except Exception as exc:
+            logger.debug("Saros GES otomatik öneri atlandı: %s", exc)
+
+    out["note"] = " · ".join(notes)
+    return out
 
 
 def _norm_sheet_key(s):
@@ -678,7 +940,9 @@ def add_curtailment_entry(
     osos_uretim_mwh: float = 0.0,
     aciklama: str = "",
     ekleyen_kullanici: str = "Saha Operatörü",
-    tur_turu: str = "Tümü"
+    tur_turu: str = "Tümü",
+    enforce_formula_lock: bool = False,
+    ges_possible_mw: float = 0.0,
 ) -> Tuple[bool, str]:
     """Yeni bir kısıntı/derate kaydını parquet'e yazar ve önbellekleri temizler."""
     if not santral_adi:
@@ -689,32 +953,46 @@ def add_curtailment_entry(
         return False, "Talimat süresi en fazla 1 saat (60 dk) olabilir. 1 saati aşan talimatları saatlik dilimler halinde giriniz."
     if talimat_turu not in VALID_TALIMAT_TURLERI and not talimat_turu.strip():
         return False, "Geçerli bir talimat türü seçilmelidir."
+    if requires_mandatory_note(talimat_turu) and not str(aciklama or "").strip():
+        return False, f"'{talimat_turu}' için Açıklama / Telefon Kayıt Notu zorunludur (arayan YTM, saat, isim vb.)."
+
+    s_dt = pd.to_datetime(start_dt)
+    e_dt = pd.to_datetime(end_dt)
+    duration_hours = normalize_curtailment_duration_hours(start_dt, end_dt)
+
+    det_loss = calculate_curtailment_loss_detailed(
+        talimat_turu=talimat_turu,
+        possible_mwh=possible_power_mwh,
+        kgup_mwh=kgup_mwh,
+        talimat_mw=talimat_mwh,
+        osos_mwh=osos_uretim_mwh,
+        sure_saat=duration_hours,
+        ges_possible_mw=ges_possible_mw,
+    )
+    eff_kayip = float(det_loss["talimat_kayip_mwh"]) if enforce_formula_lock else float(kayip_mwh)
 
     p_path = get_parquet_path()
-
     df = load_curtailment_dataframe()
 
     _v_errs, _ = validate_curtailment_entry(
         df, santral_adi, start_dt, end_dt,
-        kayip_mwh=kayip_mwh, possible_power_mwh=possible_power_mwh, osos_uretim_mwh=osos_uretim_mwh,
+        kayip_mwh=eff_kayip, possible_power_mwh=float(possible_power_mwh or 0.0) + max(0.0, float(ges_possible_mw or 0.0)),
+        osos_uretim_mwh=osos_uretim_mwh,
     )
     if _v_errs:
         return False, " | ".join(_v_errs)
 
     _backup_parquet(p_path)
 
-    s_dt = pd.to_datetime(start_dt)
-    e_dt = pd.to_datetime(end_dt)
-    duration_hours = max(0.1, (e_dt - s_dt).total_seconds() / 3600.0)
-
     tur_n = _norm_talimat_turu(talimat_turu)
     yat_val = talimat_mwh if "yat" in tur_n else None
-    enerji_val = talimat_mwh if any(k in tur_n for k in ("enerji ticaret", "curtailment", "derate", "kisinti", "kisit")) else None
+    enerji_val = talimat_mwh if is_set_limit_talimat(talimat_turu) else None
     yal_val = talimat_mwh if "yal" in tur_n else None
 
-    # Possible Power ve OSOS değerleri doğrudan kaydedilir
-    pos_val = float(possible_power_mwh) if possible_power_mwh > 0 else (float(kgup_mwh + kayip_mwh) if (kgup_mwh > 0 or kayip_mwh > 0) else None)
-    osos_val = float(osos_uretim_mwh) if osos_uretim_mwh > 0 else (float(max(0.0, kgup_mwh - kayip_mwh)) if (kgup_mwh > 0 and kayip_mwh > 0) else None)
+    # Possible Power ve OSOS değerleri doğrudan kaydedilir (hibrit GES potansiyeli varsa toplam possible'a eklenir)
+    tot_pos_in = float(possible_power_mwh or 0.0) + max(0.0, float(ges_possible_mw or 0.0))
+    pos_val = tot_pos_in if tot_pos_in > 0 else (float(kgup_mwh + eff_kayip) if (kgup_mwh > 0 or eff_kayip > 0) else None)
+    osos_val = float(osos_uretim_mwh) if osos_uretim_mwh > 0 else (float(max(0.0, kgup_mwh - eff_kayip)) if (kgup_mwh > 0 and eff_kayip > 0) else None)
 
     yeni_satir = {
         "sheet_name": str(santral_adi).strip(),
@@ -731,7 +1009,9 @@ def add_curtailment_entry(
         "yal_talimati_mwh": yal_val,
         "osos_uretim_mwh": osos_val,
         "talimat_suresi_saat": round(duration_hours, 2),
-        "saatlik_kayip_mwh": float(kayip_mwh) if kayip_mwh > 0 else None,
+        "saatlik_kayip_mwh": float(eff_kayip) if eff_kayip > 0 else 0.0,
+        "fiili_kayip_mwh": float(det_loss["fiili_kayip_mwh"]),
+        "limit_asildi": bool(det_loss["limit_asildi"]),
         "yat_kgup_orani": f"Talimat: {talimat_mwh:.1f} MW" if talimat_mwh > 0 else "Manuel / EPİAŞ Otomasyon",
         "uyari": str(aciklama).strip() if aciklama else f"Ekleyen: {ekleyen_kullanici} | Türbin: {tur_turu}",
         "talimat_turu": str(talimat_turu).strip(),
@@ -765,7 +1045,9 @@ def update_curtailment_entry(
     possible_power_mwh: float = 0.0,
     osos_uretim_mwh: float = 0.0,
     aciklama: str = "",
-    duzenleyen_kullanici: str = "Saha Operatörü"
+    duzenleyen_kullanici: str = "Saha Operatörü",
+    enforce_formula_lock: bool = False,
+    ges_possible_mw: float = 0.0,
 ) -> Tuple[bool, str]:
     """Mevcut bir kısıntı/derate kaydını yerinde günceller (satır sayısı değişmez).
 
@@ -784,10 +1066,29 @@ def update_curtailment_entry(
         return False, "Talimat süresi en fazla 1 saat (60 dk) olabilir. 1 saati aşan talimatları saatlik dilimler halinde giriniz."
     if talimat_turu not in VALID_TALIMAT_TURLERI and not talimat_turu.strip():
         return False, "Geçerli bir talimat türü seçilmelidir."
+    if requires_mandatory_note(talimat_turu) and not str(aciklama or "").strip():
+        return False, f"'{talimat_turu}' için Açıklama / Telefon Kayıt Notu zorunludur."
+
+    s_dt = pd.to_datetime(start_dt)
+    e_dt = pd.to_datetime(end_dt)
+    duration_hours = normalize_curtailment_duration_hours(start_dt, end_dt)
+
+    det_loss = calculate_curtailment_loss_detailed(
+        talimat_turu=talimat_turu,
+        possible_mwh=possible_power_mwh,
+        kgup_mwh=kgup_mwh,
+        talimat_mw=talimat_mwh,
+        osos_mwh=osos_uretim_mwh,
+        sure_saat=duration_hours,
+        ges_possible_mw=ges_possible_mw,
+    )
+    eff_kayip = float(det_loss["talimat_kayip_mwh"]) if enforce_formula_lock else float(kayip_mwh)
 
     _v_errs, _ = validate_curtailment_entry(
         df, santral_adi, start_dt, end_dt,
-        kayip_mwh=kayip_mwh, possible_power_mwh=possible_power_mwh, osos_uretim_mwh=osos_uretim_mwh,
+        kayip_mwh=eff_kayip,
+        possible_power_mwh=float(possible_power_mwh or 0.0) + max(0.0, float(ges_possible_mw or 0.0)),
+        osos_uretim_mwh=osos_uretim_mwh,
         exclude_index=index,
     )
     if _v_errs:
@@ -795,17 +1096,14 @@ def update_curtailment_entry(
 
     _backup_parquet(p_path)
 
-    s_dt = pd.to_datetime(start_dt)
-    e_dt = pd.to_datetime(end_dt)
-    duration_hours = max(0.1, (e_dt - s_dt).total_seconds() / 3600.0)
-
     tur_n = _norm_talimat_turu(talimat_turu)
     yat_val = talimat_mwh if "yat" in tur_n else None
-    enerji_val = talimat_mwh if any(k in tur_n for k in ("enerji ticaret", "curtailment", "derate", "kisinti", "kisit")) else None
+    enerji_val = talimat_mwh if is_set_limit_talimat(talimat_turu) else None
     yal_val = talimat_mwh if "yal" in tur_n else None
 
-    pos_val = float(possible_power_mwh) if possible_power_mwh > 0 else (float(kgup_mwh + kayip_mwh) if (kgup_mwh > 0 or kayip_mwh > 0) else None)
-    osos_val = float(osos_uretim_mwh) if osos_uretim_mwh > 0 else (float(max(0.0, kgup_mwh - kayip_mwh)) if (kgup_mwh > 0 and kayip_mwh > 0) else None)
+    tot_pos_in = float(possible_power_mwh or 0.0) + max(0.0, float(ges_possible_mw or 0.0))
+    pos_val = tot_pos_in if tot_pos_in > 0 else (float(kgup_mwh + eff_kayip) if (kgup_mwh > 0 or eff_kayip > 0) else None)
+    osos_val = float(osos_uretim_mwh) if osos_uretim_mwh > 0 else (float(max(0.0, kgup_mwh - eff_kayip)) if (kgup_mwh > 0 and eff_kayip > 0) else None)
 
     _eski_uyari = ""
     try:
@@ -829,7 +1127,9 @@ def update_curtailment_entry(
     df.loc[index, "yal_talimati_mwh"] = yal_val
     df.loc[index, "osos_uretim_mwh"] = osos_val
     df.loc[index, "talimat_suresi_saat"] = round(duration_hours, 2)
-    df.loc[index, "saatlik_kayip_mwh"] = float(kayip_mwh) if kayip_mwh > 0 else None
+    df.loc[index, "saatlik_kayip_mwh"] = float(eff_kayip) if eff_kayip > 0 else 0.0
+    df.loc[index, "fiili_kayip_mwh"] = float(det_loss["fiili_kayip_mwh"])
+    df.loc[index, "limit_asildi"] = bool(det_loss["limit_asildi"])
     df.loc[index, "yat_kgup_orani"] = f"Talimat: {talimat_mwh:.1f} MW" if talimat_mwh > 0 else "Manuel / EPİAŞ Otomasyon"
     df.loc[index, "uyari"] = str(aciklama).strip() if str(aciklama or "").strip() else (_eski_uyari or f"Düzenleyen: {duzenleyen_kullanici}")
     df.loc[index, "talimat_turu"] = str(talimat_turu).strip()

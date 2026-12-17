@@ -243,6 +243,8 @@ def render(**kwargs):
         "🧠 Otomatik Düzeltme & Kalibrasyon Matrisi (MOS)",
         "🧭 Rüzgar Yönü & Sektör Dağılımı",
     ]
+    if "saros" in str(plant_id or "").lower():
+        fc_tab_options.append("☀️ Hibrit GES Tahmini (RES + GES)")
     if st.session_state.get("fc_micro_active_tab") not in fc_tab_options:
         st.session_state["fc_micro_active_tab"] = fc_tab_options[0]
     active_fc_tab = render_horizontal_tabs(
@@ -388,6 +390,21 @@ def render(**kwargs):
                 width="stretch",
                 height=380
             )
+
+    elif active_fc_tab == "☀️ Hibrit GES Tahmini (RES + GES)":
+        from views_forecast.components.saros_ges_panel import render_saros_ges_forecast_tab
+
+        _res_arr = (
+            df_v2_pre["V2_Realistic_MWh"].to_numpy(dtype=float)
+            if (df_v2_pre is not None and not df_v2_pre.empty and "V2_Realistic_MWh" in df_v2_pre.columns)
+            else df_fc["Plant_Power_MWh"].to_numpy(dtype=float)
+        )
+        render_saros_ges_forecast_tab(
+            plant_id=plant_id,
+            df_fc=df_fc,
+            res_hourly_mw=_res_arr,
+            forecast_days=forecast_days,
+        )
 
     st.markdown("---")
     st.markdown("### 📘 Metodoloji & Çalışma Prensibi")

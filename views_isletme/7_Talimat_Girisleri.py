@@ -21,11 +21,27 @@ import streamlit as st
 from utils.role_manager import has_all_plants_access
 
 from theme import inject_corporate_css, render_page_header, render_section_header, render_metric_card
-from services.curtailment_service import load_reconciled_curtailment_dataframe, add_curtailment_entry, delete_curtailment_entry, duplicate_curtailment_entry, calculate_curtailment_loss_exact, _norm_talimat_turu, VALID_TALIMAT_TURLERI
+from services.curtailment_service import (
+    load_reconciled_curtailment_dataframe,
+    add_curtailment_entry,
+    delete_curtailment_entry,
+    duplicate_curtailment_entry,
+    calculate_curtailment_loss_detailed,
+    calculate_curtailment_loss_exact,
+    fetch_auto_fill_for_curtailment_window,
+    get_default_ska_limit_mw,
+    is_hybrid_curtailment_plant,
+    is_set_limit_talimat,
+    normalize_curtailment_duration_hours,
+    requires_mandatory_note,
+    _norm_talimat_turu,
+    VALID_TALIMAT_TURLERI,
+)
 from services.curtailment_major_reconciler import preview_single_interval_major_overlap
 from utils.role_manager import filter_authorized_plants, is_plant_authorized
 from views_isletme.components.talimat_edit_panel import render_talimat_edit_panel
 from views_isletme.components.talimat_alert_banner import render_curtailment_alert_banner
+from views_isletme.components.talimat_guide_panel import render_talimat_guide_panel
 
 logger = logging.getLogger(__name__)
 
@@ -149,6 +165,8 @@ if "_val_sinir" not in st.session_state:
     st.session_state["_val_sinir"] = 0.0
 if "_val_aciklama" not in st.session_state:
     st.session_state["_val_aciklama"] = ""
+if "_val_ges_pos" not in st.session_state:
+    st.session_state["_val_ges_pos"] = 0.0
 
 # ------------------------------------------------------------- Mevcut Veriyi Oku ve Yetkiye Göre Filtrele
 df_all = load_reconciled_curtailment_dataframe()
@@ -167,13 +185,33 @@ toplam_sure_saat = float(df_scope["talimat_suresi_saat"].fillna(0).sum()) if "ta
 
 k1, k2, k3, k4 = st.columns(4)
 with k1:
-    render_metric_card("Kayıtlı Talimat", f"{toplam_kayit:,}", f"adet • {toplam_sure_saat:,.0f} sa", "blue")
+    render_metric_card(
+        "Kayıtlı Talimat",
+        f"{toplam_kayit:,}",
+        f"adet • {toplam_sure_saat:,.0f} sa",
+        "blue",
+        info_text="Seçili santral için sistemde kayıtlı toplam kısıntı/derate talimat satırı ve toplam süresi.",
+    )
 with k2:
-    render_metric_card("Net Talimat Kaybı", f"{toplam_net_mwh:,.1f}", f"MWh (Brüt: {toplam_brut_mwh:,.1f})", "red" if toplam_net_mwh > 0 else "green")
+    render_metric_card(
+        "Net Talimat Kaybı",
+        f"{toplam_net_mwh:,.1f}",
+        f"MWh (Brüt: {toplam_brut_mwh:,.1f})",
+        "red" if toplam_net_mwh > 0 else "green",
+        info_text="Talimat saatlerinde zaten arızada/majörde olan türbinlerin payı düşüldükten sonra kalan net talimat kaybıdır.",
+    )
 with k3:
-    render_metric_card("Majör Çakışma Düşümü", f"-{toplam_dusum_mwh:,.1f}", "MWh (Mükerrer Önlenen)", "orange" if toplam_dusum_mwh > 0 else "green")
+    render_metric_card(
+        "Majör Çakışma Düşümü",
+        f"-{toplam_dusum_mwh:,.1f}",
+        "MWh (Mükerrer Önlenen)",
+        "orange" if toplam_dusum_mwh > 0 else "green",
+        info_text="Talimat anında zaten arızalı olan türbinlerin hem arıza hem YAT kaybına çift yazılmasını önlemek için düşülen miktardır.",
+    )
 with k4:
     render_metric_card("Aktif Santral", f"{secili_santral}", "Saha", "purple")
+
+render_talimat_guide_panel()
 
 st.markdown("<div style='margin-bottom: 12px;'></div>", unsafe_allow_html=True)
 
@@ -279,14 +317,14 @@ if _active_talimat_tab == _talimat_tab_labels[0]:
         )
 
     with c_sure:
-        # Otomatik ve Anlık Süre Hesabı (Reaktif Gösterge - İnsan Dostu Format)
+        # Otomatik ve Anlık Süre Hesabı (HH:00 -> HH:59 uyarısız 1.00 saat sayılır)
         dt_start_temp = datetime.datetime.combine(yeni_tarih, yeni_b_saat)
         dt_end_temp = datetime.datetime.combine(yeni_tarih, yeni_e_saat)
         if dt_end_temp <= dt_start_temp:
-            # Gece yarısını aşan durum kontrolü
             dt_end_temp += datetime.timedelta(days=1)
-        hesaplanan_sure = max(0.0, (dt_end_temp - dt_start_temp).total_seconds() / 3600.0)
-        sure_asim = hesaplanan_sure > (1.0 + 1e-6)
+        raw_secs = max(0.0, (dt_end_temp - dt_start_temp).total_seconds())
+        hesaplanan_sure = normalize_curtailment_duration_hours(dt_start_temp, dt_end_temp)
+        sure_asim = raw_secs > (3600.0 + 1e-6)
         insan_sure_label = format_sure_insan(hesaplanan_sure)
 
         _sure_bg = "#fef2f2" if sure_asim else "#f1f5f9"
@@ -299,7 +337,57 @@ if _active_talimat_tab == _talimat_tab_labels[0]:
         </div>
         """, unsafe_allow_html=True)
 
-    c_pos, c_kgup, c_talimat, c_osos, c_kay = st.columns([1.0, 1.0, 1.15, 1.0, 1.1])
+    # SKA seçildiğinde santralin varsayılan SKA tavanını otomatik doldur (değiştirilebilir!)
+    t_norm = _norm_talimat_turu(yeni_tur)
+    _is_ska = ("ska" in t_norm) or ("sistem kullanim" in t_norm)
+    _is_et = ("enerji ticaret" in t_norm)
+    _is_yat = ("yat" in t_norm)
+    _is_sozlu = requires_mandatory_note(yeni_tur)
+    _is_hybrid_plant = is_hybrid_curtailment_plant(secili_santral)
+
+    _ska_sig = f"{secili_santral}__{yeni_tur}"
+    if st.session_state.get("_last_talimat_type_sig") != _ska_sig:
+        st.session_state["_last_talimat_type_sig"] = _ska_sig
+        if _is_ska:
+            _def_ska = get_default_ska_limit_mw(secili_santral)
+            if _def_ska > 0:
+                st.session_state["_val_sinir"] = float(_def_ska)
+                st.session_state[f"k_talimat_{ver}"] = float(_def_ska)
+
+    # Tek tıkla OSOS & SCADA Otomatik Getir satırı
+    _af_c1, _af_c2 = st.columns([1.8, 3.8])
+    with _af_c1:
+        if st.button(
+            "📥 OSOS & SCADA Otomatik Getir",
+            key=f"btn_autofill_{ver}",
+            disabled=sure_asim,
+            help="EPİAŞ'tan fiili OSOS'u ve varsa SCADA arşivinden rüzgar potansiyelini (Possible Power) getirir.",
+        ):
+            with st.spinner("EPİAŞ & SCADA sorgulanıyor..."):
+                _af = fetch_auto_fill_for_curtailment_window(secili_santral, dt_start_temp, dt_end_temp)
+            st.session_state["_val_tarih"] = yeni_tarih
+            st.session_state["_val_tur"] = yeni_tur
+            st.session_state["_val_b_saat"] = yeni_b_saat
+            st.session_state["_val_e_saat"] = yeni_e_saat
+            if _af.get("osos_mwh") is not None:
+                st.session_state["_val_osos"] = float(_af["osos_mwh"])
+            if _af.get("scada_possible_mw") is not None:
+                st.session_state["_val_possible"] = float(_af["scada_possible_mw"])
+            if _af.get("ges_possible_mw") is not None:
+                st.session_state["_val_ges_pos"] = float(_af["ges_possible_mw"])
+            st.session_state["_last_autofill_note"] = str(_af.get("note") or "")
+            st.session_state["_form_ver"] += 1
+            st.rerun()
+    with _af_c2:
+        _af_note = st.session_state.get("_last_autofill_note", "")
+        if _af_note:
+            st.caption(f"ℹ️ {_af_note}")
+
+    if _is_hybrid_plant:
+        c_pos, c_ges, c_kgup, c_talimat, c_osos, c_kay = st.columns([1.0, 0.9, 0.95, 1.15, 0.95, 1.05])
+    else:
+        c_pos, c_kgup, c_talimat, c_osos, c_kay = st.columns([1.0, 1.0, 1.15, 1.0, 1.1])
+        c_ges = None
 
     with c_pos:
         yeni_possible = st.number_input(
@@ -309,27 +397,46 @@ if _active_talimat_tab == _talimat_tab_labels[0]:
             step=0.5,
             format="%.2f",
             key=f"k_pos_{ver}",
-            help="Tam santralin (brüt) rüzgar potansiyeli. Sahada aktif majör duruş varsa sistem çakışmayı otomatik düşerek Net Kaybı ayrıca hesaplar."
+            help="Rüzgar santralinin brüt potansiyeli (MW). Aktif majör/arıza duruşları sistem tarafından düşülerek P_eff hesaplanır.",
         )
 
+    yeni_ges_possible = 0.0
+    if c_ges is not None:
+        with c_ges:
+            yeni_ges_possible = st.number_input(
+                "GES Potansiyel (MW)",
+                min_value=0.0,
+                value=float(st.session_state.get("_val_ges_pos", 0.0)),
+                step=0.5,
+                format="%.2f",
+                key=f"k_ges_pos_{ver}",
+                help="Hibrit Saros için opsiyonel: Gündüz GES kısıntısı varsa GES'in o saatteki potansiyelini (MW) girin; yoksa 0 bırakın.",
+            )
+
     with c_kgup:
+        _kgup_req_star = " *" if _is_yat else ""
         yeni_kgup = st.number_input(
-            "KGÜP (MWh) *",
+            f"KGÜP (MW){_kgup_req_star}",
             min_value=0.0,
             value=float(st.session_state.get("_val_kgup", 0.0)),
             step=0.5,
             format="%.2f",
             key=f"k_kgup_{ver}",
-            help="Gün Öncesi Üretim Planı (MWh). Her şartta zorunludur."
+            help="Gün Öncesi Üretim Planı. YAT Talimatı ve 'KGÜP'e Uy' modunda zorunludur; diğer set kısıntılarında opsiyoneldir.",
         )
 
-    # Talimat türüne göre dinamik etiket ve yardım metni (Türkçe ASCII güvenli)
-    t_norm = _norm_talimat_turu(yeni_tur)
-    if "yat" in t_norm:
+    # Talimat türüne göre dinamik etiket ve yardım metni
+    if _is_yat:
         talimat_label = "YAT Miktarı (MW) *"
-        talimat_help = "TEİAŞ Yük Atma (YAT) talimatı düşüş miktarı (MW)."
-    elif any(k in t_norm for k in ("enerji ticaret", "curtailment", "derate", "kisinti", "kisit")):
-        talimat_label = "Kısıntı Sınırı (MW) *"
+        talimat_help = "TEİAŞ Yük Atma (YAT) talimatı düşüş miktarı (MW). Hedef = KGÜP − YAT."
+    elif _is_ska:
+        talimat_label = "SKA Set Sınırı (MW) *"
+        talimat_help = "Sistem Kullanım Anlaşması (SKA) tavan gücü (MW). Santralin varsayılan SKA sınırı otomatik gelir, gerekirse değiştirebilirsiniz."
+    elif _is_sozlu:
+        talimat_label = "YTM Max Set (MW) *"
+        talimat_help = "Bölge YTM tarafından telefonla verilen maksimum üretim sınırı (MW). Tam duruş ise 0 giriniz."
+    elif is_set_limit_talimat(yeni_tur):
+        talimat_label = "Max Set Değeri (MW) *"
         talimat_help = "Santralin çalışmasına izin verilen maksimum tavan güç sınırı (MW). Tam duruş ise 0 giriniz."
     elif "yal" in t_norm:
         talimat_label = "YAL Miktarı (MW) *"
@@ -338,16 +445,37 @@ if _active_talimat_tab == _talimat_tab_labels[0]:
         talimat_label = "Talimat Miktarı (MW) *"
         talimat_help = "Talimat / Kısıntı miktarı (MW)."
 
+    kgup_uy_checked = False
     with c_talimat:
-        yeni_talimat_miktari = st.number_input(
-            talimat_label,
-            min_value=0.0,
-            value=float(st.session_state.get("_val_sinir", 0.0)),
-            step=0.5,
-            format="%.2f",
-            key=f"k_talimat_{ver}",
-            help=talimat_help
-        )
+        if _is_et:
+            kgup_uy_checked = st.checkbox(
+                "KGÜP'e Uy (Set = KGÜP)",
+                value=False,
+                key=f"k_kgup_uy_{ver}",
+                help="İşaretlenirse Max Set Değeri otomatik olarak KGÜP değerine eşitlenir.",
+            )
+        if kgup_uy_checked:
+            yeni_talimat_miktari = float(yeni_kgup)
+            st.number_input(
+                talimat_label,
+                min_value=0.0,
+                value=float(yeni_kgup),
+                step=0.5,
+                format="%.2f",
+                disabled=True,
+                key=f"k_talimat_locked_{ver}",
+                help="KGÜP'e Uy seçili olduğu için Max Set Değeri KGÜP'e kilitlendi.",
+            )
+        else:
+            yeni_talimat_miktari = st.number_input(
+                talimat_label,
+                min_value=0.0,
+                value=float(st.session_state.get("_val_sinir", 0.0)),
+                step=0.5,
+                format="%.2f",
+                key=f"k_talimat_{ver}",
+                help=talimat_help,
+            )
 
     with c_osos:
         yeni_osos = st.number_input(
@@ -357,36 +485,34 @@ if _active_talimat_tab == _talimat_tab_labels[0]:
             step=0.5,
             format="%.2f",
             key=f"k_osos_{ver}",
-            help="Fiili sayaç üretimi (MWh). Zorunlu."
+            help="EPİAŞ Şeffaflık / sayaç fiili üretimi (MWh). Limit aşım kontrolü için kullanılır.",
         )
 
     with c_kay:
-        # Algoritma ile hesaplanan kayıp
-        oto_kayip, oto_kayip_label = calculate_curtailment_loss_exact(
+        # KİLİTLİ Kayıp Motoru: Manuel değiştirilemez!
+        _loss_det = calculate_curtailment_loss_detailed(
             talimat_turu=yeni_tur,
             possible_mwh=yeni_possible,
             kgup_mwh=yeni_kgup,
             talimat_mw=yeni_talimat_miktari,
             osos_mwh=yeni_osos,
-            sure_saat=hesaplanan_sure
+            sure_saat=hesaplanan_sure,
+            ges_possible_mw=yeni_ges_possible,
         )
+        oto_kayip = float(_loss_det["talimat_kayip_mwh"])
+        fiili_kayip = float(_loss_det["fiili_kayip_mwh"])
+        oto_kayip_label = str(_loss_det["label"])
+        yeni_kayip = oto_kayip
 
-        # Girdi değişimi takibi (Kullanıcı girdileri değiştirdiğinde kayıp hücresi reaktif olarak güncellenir)
-        fp_key = f"_inputs_fp_{ver}"
-        cur_fp = f"{yeni_tur}_{yeni_possible:.2f}_{yeni_kgup:.2f}_{yeni_talimat_miktari:.2f}_{yeni_osos:.2f}_{hesaplanan_sure:.4f}"
-        if st.session_state.get(fp_key) != cur_fp:
-            st.session_state[fp_key] = cur_fp
-            st.session_state[f"k_kayip_{ver}"] = float(oto_kayip)
-        elif f"k_kayip_{ver}" not in st.session_state:
-            st.session_state[f"k_kayip_{ver}"] = float(oto_kayip)
-
-        yeni_kayip = st.number_input(
-            "SAATLİK KAYIP (MWh) *",
+        st.number_input(
+            "🔒 SAATLİK KAYIP (MWh)",
             min_value=0.0,
+            value=float(oto_kayip),
             step=0.5,
             format="%.2f",
-            key=f"k_kayip_{ver}",
-            help=f"Resmi talimat kaybı (MWh). Formül sonucu: {oto_kayip_label} (Zorunlu)."
+            disabled=True,
+            key=f"k_kayip_locked_{ver}",
+            help=f"Kilitli formül sonucu (elle değiştirilemez): {oto_kayip_label} MWh | Fiili (OSOS): {fiili_kayip:.2f} MWh",
         )
 
     c_acik, c_btn = st.columns([4.5, 1.1])
@@ -395,12 +521,26 @@ if _active_talimat_tab == _talimat_tab_labels[0]:
         raw_acik_val = str(st.session_state.get("_val_aciklama", ""))
         if raw_acik_val.lower() in ("nan", "none"):
             raw_acik_val = ""
+        _acik_lbl = "Açıklama / Telefon Kayıt Notu *" if _is_sozlu else "Açıklama (Opsiyonel)"
+        _acik_ph = (
+            "Zorunlu: Örn. Trakya YTM — 14:10 telefon görüşmesi, görüşülen kişi, verilen set..."
+            if _is_sozlu
+            else "Opsiyonel saha / TEİAŞ talimat notu..."
+        )
         yeni_aciklama = st.text_input(
-            "Açıklama (Opsiyonel)",
+            _acik_lbl,
             value=raw_acik_val,
-            placeholder="Opsiyonel saha / TEİAŞ talimat notu...",
+            placeholder=_acik_ph,
             key=f"k_acik_{ver}",
-            help="Yalnızca açıklama alanı opsiyoneldir."
+            help="Bölge YTM Sözlü Talimat için telefon kayıt notu zorunludur." if _is_sozlu else "Opsiyonel not.",
+        )
+
+    # Limit Aşım Uyarısı (tam saatte OSOS > Hedef × 1.02)
+    if _loss_det.get("limit_asildi"):
+        st.warning(
+            f"⚠️ **Talimat Limiti Aşıldı (+{_loss_det['limit_asim_mwh']:.2f} MWh):** "
+            f"Hedef sınır `{_loss_det['hedef_mw']:.2f} MW` iken gerçekleşen OSOS `{yeni_osos:.2f} MWh`. "
+            f"Ana Kayıp (Hedef Bazlı): **`{oto_kayip:.2f} MWh`** | Fiili Kayıp (OSOS Bazlı): **`{fiili_kayip:.2f} MWh`**."
         )
 
     # Merkezi tutarlılık kalkanı: canlı çakışma + fiziksel tavan denetimi
@@ -408,7 +548,9 @@ if _active_talimat_tab == _talimat_tab_labels[0]:
         from services.curtailment_service import validate_curtailment_entry as _vce
         _live_errs, _live_warns = _vce(
             df_scope, secili_santral, dt_start_temp, dt_end_temp,
-            kayip_mwh=yeni_kayip, possible_power_mwh=yeni_possible, osos_uretim_mwh=yeni_osos,
+            kayip_mwh=yeni_kayip,
+            possible_power_mwh=yeni_possible + yeni_ges_possible,
+            osos_uretim_mwh=yeni_osos,
         )
     except Exception:
         _live_errs, _live_warns = [], []
@@ -430,7 +572,7 @@ if _active_talimat_tab == _talimat_tab_labels[0]:
         start_dt=dt_start_temp,
         end_dt=dt_end_temp,
         talimat_turu=yeni_tur,
-        possible_mwh=yeni_possible,
+        possible_mwh=yeni_possible + yeni_ges_possible,
         kgup_mwh=yeni_kgup,
         talimat_mwh=yeni_talimat_miktari,
         osos_mwh=yeni_osos,
@@ -447,7 +589,10 @@ if _active_talimat_tab == _talimat_tab_labels[0]:
             f"*(Ham brüt giriş korunur, mükerrerlik raporlamada otomatik düşülür.)*"
         )
     else:
-        st.caption(f"📐 **Canlı Formül Hesabı (Brüt):** {oto_kayip_label} → **{oto_kayip:.2f} MWh** | Seçili aralıkta çakışan aktif majör duruş yok.")
+        st.caption(
+            f"🔒 **Kilitli Formül Hesabı (Brüt):** Hedef Kaybı **`{oto_kayip:.2f} MWh`** · "
+            f"Fiili Kayıp (OSOS): **`{fiili_kayip:.2f} MWh`** | Seçili aralıkta çakışan aktif majör duruş yok."
+        )
 
     # Aksiyon: Kaydet ve Tabloya Ekle
     if btn_ekle:
@@ -461,18 +606,18 @@ if _active_talimat_tab == _talimat_tab_labels[0]:
             val_errors.append("Başlangıç saati ile Bitiş saati aynı olamaz.")
         if hesaplanan_sure <= 0:
             val_errors.append("Talimat süresi 0'dan büyük olmalıdır.")
-        if hesaplanan_sure > (1.0 + 1e-6):
+        if sure_asim:
             val_errors.append("Talimat süresi en fazla 1 saat (60 dk) olabilir. Lütfen saatlik dilimler halinde giriniz.")
-        if yeni_kgup <= 0:
-            val_errors.append("KGÜP (Gün Öncesi Üretim Planı) boş bırakılamaz ve 0'dan büyük olmalıdır.")
-        if yeni_possible <= 0:
-            val_errors.append("Possible Power (Teorik Potansiyel) boş bırakılamaz ve 0'dan büyük olmalıdır.")
+        if (_is_yat or kgup_uy_checked) and yeni_kgup <= 0:
+            val_errors.append("YAT Talimatı ve 'KGÜP'e Uy' modunda KGÜP 0'dan büyük olmalıdır.")
+        if (yeni_possible + yeni_ges_possible) <= 0:
+            val_errors.append("Possible Power (Teorik Potansiyel) 0'dan büyük olmalıdır.")
+        if _is_sozlu and not str(yeni_aciklama or "").strip():
+            val_errors.append("Bölge YTM Sözlü Talimat için Açıklama / Telefon Kayıt Notu zorunludur.")
         if yeni_talimat_miktari < 0:
             val_errors.append("Talimat miktarı negatif olamaz.")
         if yeni_osos < 0:
             val_errors.append("OSOS Üretim değeri negatif olamaz.")
-        if yeni_kayip < 0:
-            val_errors.append("Saatlik Kayıp değeri negatif olamaz.")
 
         if val_errors:
             for err in val_errors:
@@ -484,6 +629,9 @@ if _active_talimat_tab == _talimat_tab_labels[0]:
                 e_dt_save += datetime.timedelta(days=1)
 
             kullanici_adi = st.session_state.get("username", "Saha Operatörü")
+            _acik_save = str(yeni_aciklama or "").strip()
+            if kgup_uy_checked and "kgüp" not in _acik_save.lower():
+                _acik_save = f"[KGÜP'e Uy] {_acik_save}".strip()
             with st.spinner(f"Talimat {secili_santral} santraline işleniyor..."):
                 ok, msg = add_curtailment_entry(
                     santral_adi=secili_santral,
@@ -495,8 +643,10 @@ if _active_talimat_tab == _talimat_tab_labels[0]:
                     talimat_mwh=yeni_talimat_miktari,
                     possible_power_mwh=yeni_possible,
                     osos_uretim_mwh=yeni_osos,
-                    aciklama=yeni_aciklama,
-                    ekleyen_kullanici=kullanici_adi
+                    aciklama=_acik_save,
+                    ekleyen_kullanici=kullanici_adi,
+                    enforce_formula_lock=True,
+                    ges_possible_mw=yeni_ges_possible,
                 )
             if ok:
                 st.success(f"✅ {msg}")
@@ -505,6 +655,8 @@ if _active_talimat_tab == _talimat_tab_labels[0]:
                 st.session_state["_val_e_saat"] = (e_dt_save + datetime.timedelta(hours=1)).time()
                 st.session_state["_val_sinir"] = yeni_talimat_miktari
                 st.session_state["_val_aciklama"] = ""
+                st.session_state["_val_ges_pos"] = 0.0
+                st.session_state.pop("_last_autofill_note", None)
                 st.session_state["_form_ver"] += 1
                 st.rerun()
             else:

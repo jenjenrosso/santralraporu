@@ -438,3 +438,157 @@ def test_talimat_listesi_tarih_filtreli_ust_kopyasiz():
     src = open(_p, encoding="utf-8").read()
     assert "btn_quick_clone_top" not in src
     assert "table_filt_tarih_" in src
+
+
+def test_locked_loss_engine_dual_output_hh59_ska_and_mandatory_note(monkeypatch, tmp_path):
+    """Kilitli kayıp motoru: HH:00->HH:59=1 sa, SKA limitleri, Limit Aşımı+Fiili Kayıp, Sözlü YTM zorunlu not."""
+    import services.curtailment_service as cs
+
+    # 1) HH:00 -> HH:59 uyarısız 1.00 saat sayılmalı
+    assert cs.normalize_curtailment_duration_hours(
+        datetime.datetime(2026, 11, 23, 13, 0),
+        datetime.datetime(2026, 11, 23, 13, 59),
+    ) == 1.0
+    assert abs(cs.normalize_curtailment_duration_hours(
+        datetime.datetime(2026, 11, 23, 13, 0),
+        datetime.datetime(2026, 11, 23, 13, 30),
+    ) - 0.5) < 1e-6
+
+    # 2) SKA varsayılanları (Lisans - AK)
+    assert cs.get_default_ska_limit_mw("Saros") == 138.0
+    assert cs.get_default_ska_limit_mw("Pelit") == 74.3
+    assert cs.get_default_ska_limit_mw("Harmanlık") == 50.0
+    assert cs.get_default_ska_limit_mw("Koru") == 50.0
+
+    # 3) Çift çıktı + Limit Aşımı uyarısı (Hedef=80, Possible=100, OSOS=90 -> Talimat=20, Fiili=10, Limit Aşıldı=+10)
+    det = cs.calculate_curtailment_loss_detailed(
+        talimat_turu="YAT TALİMATI",
+        possible_mwh=100.0,
+        kgup_mwh=100.0,
+        talimat_mw=20.0,
+        osos_mwh=90.0,
+        sure_saat=1.0,
+    )
+    assert det["hedef_mw"] == 80.0
+    assert det["talimat_kayip_mwh"] == 20.0
+    assert det["fiili_kayip_mwh"] == 10.0
+    assert det["limit_asildi"] is True
+    assert det["limit_asim_mwh"] == 10.0
+
+    # 4) Hibrit Saros SKA: RES=120 + GES=68 = 188 > 138 -> 50 MWh SKA kaybı
+    det_ska = cs.calculate_curtailment_loss_detailed(
+        talimat_turu="Sistem Kullanım Anlaşması (SKA) Kısıntısı",
+        possible_mwh=120.0,
+        kgup_mwh=0.0,
+        talimat_mw=138.0,
+        osos_mwh=138.0,
+        sure_saat=1.0,
+        ges_possible_mw=68.0,
+    )
+    assert det_ska["talimat_kayip_mwh"] == 50.0
+    assert det_ska["limit_asildi"] is False
+
+    # 5) Bölge YTM Sözlü Talimat: açıklama boşsa reddedilmeli; dolu + enforce_formula_lock=True ile elle kayıp ezilememeli
+    p = tmp_path / "curt_lock.parquet"
+    pd.DataFrame(columns=["sheet_name", "start_dt", "end_dt"]).to_parquet(p, index=False)
+    monkeypatch.setattr(cs, "get_parquet_path", lambda: str(p))
+
+    ok_empty, _ = cs.add_curtailment_entry(
+        santral_adi="Saros",
+        start_dt=datetime.datetime(2026, 11, 25, 13, 0),
+        end_dt=datetime.datetime(2026, 11, 25, 13, 59),
+        talimat_turu="Bölge YTM Sözlü Talimat",
+        kayip_mwh=99.0,
+        talimat_mwh=80.0,
+        possible_power_mwh=100.0,
+        osos_uretim_mwh=80.0,
+        aciklama="",
+        enforce_formula_lock=True,
+    )
+    assert not ok_empty
+
+    ok_lock, _ = cs.add_curtailment_entry(
+        santral_adi="Saros",
+        start_dt=datetime.datetime(2026, 11, 25, 13, 0),
+        end_dt=datetime.datetime(2026, 11, 25, 13, 59),
+        talimat_turu="Bölge YTM Sözlü Talimat",
+        kayip_mwh=99.0,  # kilit ezmeli -> 100 - 80 = 20.0 MWh (1.00 saat!)
+        talimat_mwh=80.0,
+        possible_power_mwh=100.0,
+        osos_uretim_mwh=80.0,
+        aciklama="Trakya YTM 12:55 telefon",
+        enforce_formula_lock=True,
+    )
+    assert ok_lock
+    df_saved = cs.load_curtailment_dataframe()
+    assert float(df_saved.loc[0, "talimat_suresi_saat"]) == 1.0
+    assert float(df_saved.loc[0, "saatlik_kayip_mwh"]) == 20.0
+    assert float(df_saved.loc[0, "fiili_kayip_mwh"]) == 20.0
+
+
+def test_recalculate_curtailment_history_transform_rules():
+    """Dry-run geçmiş veri dönüşümü: Talimat Yok (Limit/KGÜP/OSOS), KGÜP'e Uy ve Saros 138 SKA doğru sınıflanmalı."""
+    from scripts.recalculate_curtailment_history import transform_curtailment_history
+
+    df_in = pd.DataFrame(
+        [
+            # 1) Saros 138 MW -> SKA Kısıntısı + HH:00-HH:59 -> 1.00 saat
+            {
+                "sheet_name": "Saros",
+                "start_dt": pd.Timestamp("2026-11-23 16:00:00"),
+                "end_dt": pd.Timestamp("2026-11-23 16:59:00"),
+                "talimat_turu": "Enerji Ticaret Curtailment",
+                "possible_power_mwh": 143.5,
+                "kgup_mwh": 141.5,
+                "yat_talimati_mwh": None,
+                "enerji_ticaret_curtailment_mwh": 138.0,
+                "osos_uretim_mwh": 138.0,
+                "talimat_suresi_saat": 0.9833,
+                "saatlik_kayip_mwh": 5.41,
+                "uyari": None,
+            },
+            # 2) Talimat Yok + KGÜP dolu -> Enerji Ticaret Curtailment (Set=KGÜP)
+            {
+                "sheet_name": "Bandırma",
+                "start_dt": pd.Timestamp("2026-02-15 00:00:00"),
+                "end_dt": pd.Timestamp("2026-02-15 01:00:00"),
+                "talimat_turu": "Talimat Yok",
+                "possible_power_mwh": 89.7,
+                "kgup_mwh": 84.1,
+                "yat_talimati_mwh": None,
+                "enerji_ticaret_curtailment_mwh": None,
+                "osos_uretim_mwh": 83.53,
+                "talimat_suresi_saat": 1.0,
+                "saatlik_kayip_mwh": 6.17,
+                "uyari": None,
+            },
+            # 3) Talimat Yok + KGÜP boş + Limit boş (Alt Grup 3B) -> Set=OSOS vekil + şeffaf not
+            {
+                "sheet_name": "Balabanlı",
+                "start_dt": pd.Timestamp("2026-06-19 11:00:00"),
+                "end_dt": pd.Timestamp("2026-06-19 12:00:00"),
+                "talimat_turu": "Talimat Yok",
+                "possible_power_mwh": 86.55,
+                "kgup_mwh": None,
+                "yat_talimati_mwh": None,
+                "enerji_ticaret_curtailment_mwh": None,
+                "osos_uretim_mwh": 80.36,
+                "talimat_suresi_saat": 1.0,
+                "saatlik_kayip_mwh": 6.19,
+                "uyari": None,
+            },
+        ]
+    )
+    df_out, st_map = transform_curtailment_history(df_in)
+    assert df_out.loc[0, "talimat_turu"] == "Sistem Kullanım Anlaşması (SKA) Kısıntısı"
+    assert float(df_out.loc[0, "talimat_suresi_saat"]) == 1.0
+    assert float(df_out.loc[0, "saatlik_kayip_mwh"]) == 5.5
+    assert df_out.loc[1, "talimat_turu"] == "Enerji Ticaret Curtailment"
+    assert float(df_out.loc[1, "enerji_ticaret_curtailment_mwh"]) == 84.1
+    assert float(df_out.loc[1, "saatlik_kayip_mwh"]) == 5.6
+    assert df_out.loc[2, "talimat_turu"] == "Enerji Ticaret Curtailment"
+    assert float(df_out.loc[2, "enerji_ticaret_curtailment_mwh"]) == 80.36
+    assert float(df_out.loc[2, "saatlik_kayip_mwh"]) == 6.19
+    assert "Set=OSOS" in str(df_out.loc[2, "uyari"])
+    assert st_map["reclassified_ska"] == 1
+    assert st_map["hh59_normalized_to_1h"] == 1

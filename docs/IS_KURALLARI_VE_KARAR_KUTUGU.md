@@ -49,11 +49,18 @@
 * **Kural:** YAT / kısıntı verisinin tek kaynağı `data/ortak/curtailment_intervals.parquet`, tek giriş/düzenleme ekranı `İşletme → Talimat Girişleri`dir (2 sekmeli yapı: Yeni Ekle / Kayıtlı Talimatlar & Düzenle).
 * **Neden:** Excel ile kod bağı tamamen kesildi (`build_yat_parquet.py` ve yenileme butonları kaldırıldı). Eski yerel Excel `30.08.2026`'da biterken canlı parquet `07.12.2026`'ya kadar dolu olduğu için yenileme butonu veri silme riski taşıyordu.
 
-### 2.2 Resmi Saatlik Talimat Kaybı Formülü *(Aktif)*
-* **YAT Talimatı:** `Hedef = max(0, KGÜP − YAT)` → `Possible < Hedef` ise `0`, değilse `(Possible − Hedef) × Süre`.
-* **Enerji Ticareti / Curtailment / Derate:** `Possible < Sınır` veya `Possible < OSOS` ise `0`, değilse `(Possible − Sınır) × Süre`.
+### 2.2 Resmi Saatlik Talimat Kaybı Formülü — Kilitli Motor *(Aktif)*
+* **Kilitli Hesaplama (`calculate_curtailment_loss_detailed`):** UI'da (`7_Talimat_Girisleri.py` + `talimat_edit_panel.py`) `SAATLİK KAYIP (MWh)` elle değiştirilemez (`enforce_formula_lock=True`). Tam saatlik `HH:00 → HH:59` (59 dk) girişleri uyarısız **`1,00 saat`** sayılır (`normalize_curtailment_duration_hours`).
+* **YAT Talimatı:** `Hedef = max(0, KGÜP − YAT)` → `max(0, P_eff − Hedef) × Süre`.
+* **Enerji Ticaret Curtailment / SKA Kısıntısı / Bölge YTM Sözlü Talimat / Derate:** `Hedef = Max Set (MW)` → `max(0, P_eff − Hedef) × Süre`.
+  * `Enerji Ticaret Curtailment` altında `KGÜP'e Uy` işaretlenirse `Max Set = KGÜP` olur (eski `KGÜP'e Uy Talimatı` buraya dahildir).
+  * `Sistem Kullanım Anlaşması (SKA) Kısıntısı` şebeke yoğunluğunda verilen arızi kısıntıdır (normal lisans tavanı değildir); varsayılan SKA sınırları (`Lisans − AK`: Saros `138,0`, Pelit `74,3`, Harmanlık `50,0`, Koru `50,0` MW) forma otomatik gelir ve değiştirilebilir.
+  * `Bölge YTM Sözlü Talimat` için Açıklama / Telefon Kayıt Notu zorunludur.
+  * Hibrit santralde (Saros) opsiyonel `GES Potansiyeli (MW)` girilirse `P_eff = Possible_RES + GES_Possible` alınır.
+* **Çift Çıktı & Limit Aşım Kalkanı:** Ana sütun **Talimat Hedefi Kaybı**, yan denetim sütunu **Fiili Kayıp (`max(0, P_eff − max(Hedef, OSOS/Süre)) × Süre`)** olarak hesaplanır; tam saatlik (`≥ 0,98 sa`) kayıtlarda `OSOS > Hedef × 1,02` ise **`Limit Aşıldı`** uyarısı verilir.
 * **YAL Talimatı ve Talimatsız Sapma (`Possible − OSOS`):** Her zaman **`0,0 MWh`** (talimatsız sapma talimat kaybı sayılmaz).
-* **Kod:** `services/curtailment_service.py::calculate_curtailment_loss_exact`
+* **Kod:** `services/curtailment_service.py`, `views_isletme/7_Talimat_Girisleri.py`, `views_isletme/components/talimat_edit_panel.py`, `views_isletme/components/talimat_guide_panel.py`, `scripts/recalculate_curtailment_history.py`
+* **Saros Hibrit GES Fizik Modeli & Tahmini (`services/solar_forecast_service.py`):** `Saros_A_GES` (`40.082116 N, 26.662755 E`, `74,0 MWp`) + `Saros_B_GES` (`40.067410 N, 26.818182 E`, `20,0 MWp`) = `94,0 MWp DC` / `84,76 MW AC` inverter çıkışı; `Phono Solar PS555M8H-24/TH` (`NOCT=45°C`, `γ=-0,35%/°C`, Güney, `25°–35°` eğim). PR kalibrasyonu yalnızca RES önceliğiyle kırpılmamış (`Toplam < 115 MW`, `Solar >= 5 MWh`) açık saatlerde yapılır. Normal operasyon tavanı **Lisans Gücü (`143,5 MW`)**'dir; RES öncelikli olarak şebekeye verilir, kalan boşlukta GES ihracı ve lisans kırpılması hesaplanır. — `views_forecast/components/saros_ges_panel.py`, `views_forecast/1_Turbin_Mikro_Uretim_Tahmini.py`
 
 ### 2.3 KGÜP Satır Filtresi *(Aktif — `95c6046`)*
 * **Kural:** `talimat_turu` alanında `"Talimat Yok"` yazsa bile satırda KGÜP / YAT / curtailment ifadesi veya `saatlik_kayip_mwh > 0` varsa aktif kısıntı olarak korunur; yalnızca gerçekten boş/sıfır satırlar elenir.
