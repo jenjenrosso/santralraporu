@@ -120,6 +120,10 @@ _PTF_BADGE_CSS = """
 .ptf-badge-btn::-webkit-details-marker { display: none; }
 .ptf-badge-btn:hover, .ptf-badge[open] > .ptf-badge-btn { background: #0f766e; color: #ffffff; }
 .ptf-badge-pop { position: absolute; top: 28px; right: 0; min-width: 215px; background: #0f172a; color: #f8fafc; border: 1px solid #334155; border-radius: 10px; padding: 10px 12px; box-shadow: 0 10px 26px rgba(15, 23, 42, 0.28); font-size: 11.5px; line-height: 1.45; text-align: left; }
+.info-badge-btn { list-style: none; cursor: pointer; width: 20px; height: 20px; border-radius: 50%; display: inline-flex; align-items: center; justify-content: center; font-size: 11.5px; font-weight: 700; font-family: Georgia, serif; font-style: italic; color: #475569; background: rgba(100, 116, 139, 0.10); border: 1px solid rgba(100, 116, 139, 0.30); user-select: none; transition: all 0.15s ease; }
+.info-badge-btn::-webkit-details-marker { display: none; }
+.info-badge-btn:hover, .ptf-badge[open] > .info-badge-btn { background: #1e293b; color: #ffffff; border-color: #1e293b; }
+.info-badge-pop { position: absolute; top: 26px; right: 0; width: 265px; max-width: 82vw; background: #0f172a; color: #f8fafc; border: 1px solid #334155; border-radius: 10px; padding: 10px 12px; box-shadow: 0 10px 26px rgba(15, 23, 42, 0.30); font-size: 12px; font-weight: 400; line-height: 1.45; text-align: left; white-space: normal; }
 """
 
 
@@ -331,11 +335,32 @@ def render_section_header(text: str, subtitle: str | None = None):
         st.markdown(f"<div class='section-header'>{text}</div>", unsafe_allow_html=True)
 
 
-def render_metric_card(label: str, value: str, unit: str = "", color: str = "blue", subtitle: str | None = None, badge_html: str = ""):
+def render_metric_card(
+    label: str,
+    value: str,
+    unit: str = "",
+    color: str = "blue",
+    subtitle: str | None = None,
+    badge_html: str = "",
+    info_text: str | None = None,
+):
     """Kurumsal metrik kartı bileşeni."""
+    import html as _html
+
     unit_html = f"<span class='metric-unit'>{unit}</span>" if unit else ""
     sub_html = f"<div style='font-size: 11px; color: #64748b; margin-top: 5px; font-weight: 500; line-height: 1.3;'>{subtitle}</div>" if subtitle else ""
-    badge = badge_html or ""
+    if badge_html:
+        badge = badge_html
+    elif info_text:
+        safe_info = _html.escape(info_text)
+        badge = (
+            "<details class='ptf-badge'>"
+            "<summary class='info-badge-btn' title='Açıklamayı gör'>i</summary>"
+            f"<div class='info-badge-pop'>{safe_info}</div>"
+            "</details>"
+        )
+    else:
+        badge = ""
     card_html = (
         f"<div class='metric-card {color}'>{badge}"
         f"<div class='metric-label'>{label}</div>"

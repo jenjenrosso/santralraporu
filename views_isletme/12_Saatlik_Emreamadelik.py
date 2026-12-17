@@ -475,14 +475,14 @@ def _render_error_decomposition_tab(
     fc1, fc2 = st.columns([1.6, 1.0])
     with fc1:
         _wind_mode = st.radio(
-            "🌬️ Rüzgâr Sapma Filtresi",
-            ["Tümü", "Rüzgâr İsabetli (|ΔV| ≤ Eşik)", "Rüzgâr Sapmalı (|ΔV| > Eşik)"],
+            "🌬️ Rüzgar Tahmin İsabeti Filtresi",
+            ["Tümü", "Rüzgar İsabetli (Fark ≤ Eşik)", "Rüzgar Sapmalı (Fark > Eşik)"],
             horizontal=True,
             key=f"herr_wmode_{_safe_p2}",
         )
     with fc2:
         _wind_thr = st.number_input(
-            "Rüzgâr Sapma Eşiği (m/s)",
+            "Rüzgar Sapma Eşiği (m/s)",
             min_value=0.1,
             max_value=10.0,
             value=1.0,
@@ -513,7 +513,7 @@ def _render_error_decomposition_tab(
 
     if _wind_mode != "Tümü" and not df_det.empty and "Rüzgâr Hatası (GÖP − SCADA, m/s)" in df_det.columns:
         _w_err = pd.to_numeric(df_det["Rüzgâr Hatası (GÖP − SCADA, m/s)"], errors="coerce").abs()
-        if _wind_mode.startswith("Rüzgâr İsabetli"):
+        if _wind_mode.startswith("Rüzgar İsabetli"):
             _w_ts = set(pd.to_datetime(df_det.loc[_w_err <= float(_wind_thr), "Timestamp"], errors="coerce").dropna())
         else:
             _w_ts = set(pd.to_datetime(df_det.loc[_w_err > float(_wind_thr), "Timestamp"], errors="coerce").dropna())
@@ -536,14 +536,14 @@ def _render_error_decomposition_tab(
     rated_mw = summary.get("rated_mw")
     pure_wind_only = False
     if is_hybrid:
-        _cap_note = f" (NMAE kayıtlı rüzgâr kurulu gücü **{rated_mw:.1f} MW** üzerinden normalize edilir)" if rated_mw else ""
+        _cap_note = f"; hata yüzdesi **{rated_mw:.1f} MW** rüzgar kurulu gücüne göre hesaplandı" if rated_mw else ""
         st.info(
-            f"☀️ **Hibrit Santral (RES + GES) Algılandı:** Seçili aralıkta **{solar_hrs:,} saat** güneş üretimi aktif (`Solar > 0,1 MWh`). "
-            f"GÖP tahmini hibrit toplam olduğu için EPİAŞ **toplam üretimi (RES+GES)** baz alındı; gündüz saatlerinde rüzgâr türbini "
-            f"EA ölçeklemesi yalnızca rüzgâr bileşenine uygulanır (GES üretimi korunur){_cap_note}."
+            f"☀️ **Hibrit Santral (Rüzgar + Güneş):** Seçili aralıkta **{solar_hrs:,} saat** güneş santrali de üretim yapmış. "
+            f"Karşılaştırma **toplam üretim (Rüzgar + Güneş)** üzerinden yapıldı; türbin duruş düzeltmesi yalnızca rüzgar kısmına "
+            f"uygulandı (güneş üretimi korundu{_cap_note})."
         )
         pure_wind_only = st.checkbox(
-            "🌬️ Yalnızca Saf Rüzgâr Saatlerini Göster (GES = 0 · Güneş bulutluluk hatasını dışla)",
+            "🌬️ Sadece Rüzgar Saatlerine Bak (Güneşsiz saatler — bulutlanma etkisini ayır)",
             value=False,
             key=f"herr_pw_{_safe_p2}",
         )
@@ -577,41 +577,61 @@ def _render_error_decomposition_tab(
     e1, e2, e3, e4, e5 = st.columns(5)
     with e1:
         render_metric_card(
-            "Ham GÖP Hatası (NMAE)",
+            "Toplam Tahmin Hatası",
             f"%{raw_nmae:.2f}" if pd.notna(raw_nmae) else f"{raw_mae:.2f} MWh",
-            f"MAE: {raw_mae:.2f} MWh ({valid_hrs:,} sa)",
+            f"Saatlik ort. sapma: {raw_mae:.2f} MWh ({valid_hrs:,} saat)",
             "red",
+            info_text=(
+                "Dün elektrik piyasasına 'yarın şu kadar elektrik üreteceğiz' diye verdiğimiz tahmin ile "
+                "gün sonunda gerçekten ürettiğimiz elektrik arasındaki toplam farktır. Ne kadar düşükse o kadar iyidir."
+            ),
         )
     with e2:
         render_metric_card(
-            "EA-Düzeltilmiş Hata",
+            "Duruşlar Bilinseydi Hata",
             f"%{adj_nmae:.2f}" if pd.notna(adj_nmae) else f"{adj_mae:.2f} MWh",
-            f"MAE: {adj_mae:.2f} MWh (Gerç. EA ile)",
+            f"Saatlik ort. sapma: {adj_mae:.2f} MWh (gerçek duruşlarla)",
             "blue",
+            info_text=(
+                "Eğer yarın hangi türbinlerin arızalanacağını veya bakıma gireceğini önceden bilip "
+                "tahminimizi ona göre düzeltseydik, hatamız kaç çıkardı? Bunu gösterir."
+            ),
         )
     with e3:
         render_metric_card(
-            "Saf Model (YAT Hariç)",
+            "Sadece Hava/Model Hatası",
             f"%{mod_nmae:.2f}" if pd.notna(mod_nmae) else f"{mod_mae:.2f} MWh",
-            f"MAE: {mod_mae:.2f} MWh · {yat_hrs} YAT sa hariç",
+            f"Ort. {mod_mae:.2f} MWh · {yat_hrs} YAT saati hariç",
             "purple",
+            info_text=(
+                "Hem türbin arızalarını önceden bilseydik hem de şebekenin (TEİAŞ) üretimi kıstığı saatleri "
+                "dışarıda bıraksaydık, geriye sadece rüzgar ve hava tahmininden kaynaklanan saf hata ne kalırdı? Onu gösterir."
+            ),
         )
     with e4:
         render_metric_card(
-            "EA Kaynaklı Hata Payı",
+            "Arıza/Duruşun Hataya Payı",
             f"%{red_pct:+.1f}",
-            "YAT dışı hata azalımı" if red_pct >= 0 else "EA düzeltmesi hatayı büyüttü",
+            "Duruşlar bilinseydi hata bu kadar azalırdı" if red_pct >= 0 else "Duruş düzeltmesi hatayı artırdı",
             "green" if red_pct >= 20 else ("orange" if red_pct > 0 else "red"),
+            info_text=(
+                "Toplam tahmin hatamızın yüzde kaçı beklenmedik türbin arıza ve duruşlarından kaynaklandı? "
+                "Değer pozitif ve büyükse sorun türbin duruşlarındadır. Negatifse duruşları bilmek bile hatayı artırmış demektir."
+            ),
         )
     with e5:
         render_metric_card(
-            "EA Farkı (Gerç. − GÖP)",
+            "Çalışırlık Farkı (Gerçek − Plan)",
             f"{ea_gap:+.2f} puan",
-            f"Duruşun %{maj_pct:.0f}'i Majör",
+            f"Duruşların %{maj_pct:.0f}'i majör arıza",
             "orange" if ea_gap < -1.0 else "green",
+            info_text=(
+                "Tahmin yapılırken santralin yüzde kaçının çalışacağı varsayıldı, sahada gerçekten yüzde kaçı çalıştı? "
+                "Eksi değer, sahada planlanandan daha az türbinin çalışır durumda olduğunu gösterir."
+            ),
         )
 
-    # ── 2. SATIR KPI KARTLARI (HUB-HEIGHT RÜZGÂR FORENSİKS — GÖP WindSpeed VARSA) ──
+    # ── 2. SATIR KPI KARTLARI (RÜZGAR KARŞILAŞTIRMASI — GÖP WindSpeed VARSA) ──
     has_wind = bool(summary.get("has_wind_comparison"))
     if has_wind:
         w_mae = float(summary.get("wind_mae_ms") or 0.0)
@@ -630,75 +650,89 @@ def _render_error_decomposition_tab(
         w1, w2, w3, w4 = st.columns(4)
         with w1:
             render_metric_card(
-                "Hub Rüzgâr MAE (m/s)",
+                "Ortalama Rüzgar Hızı Hatası",
                 f"{w_mae:.2f} m/s",
-                f"RMSE: {w_rmse:.2f} m/s ({w_hrs:,} sa)",
+                f"Tahmin ile saha rüzgarı farkı ({w_hrs:,} saat)",
                 "orange" if w_mae >= 1.5 else ("blue" if w_mae >= 1.0 else "green"),
+                info_text=(
+                    "Tahmin modelinin beklediği rüzgar hızı ile santraldeki türbinlerin ölçtüğü gerçek rüzgar hızı "
+                    "arasındaki ortalama farktır (m/s). 1 m/s altı genelde iyi tahmin sayılır."
+                ),
             )
         with w2:
-            _bias_lbl = "GÖP yüksek tahmin" if w_bias > 0.15 else ("GÖP düşük tahmin" if w_bias < -0.15 else "Dengeli (nötr)")
+            _bias_lbl = "Tahmin rüzgarı yüksek görmüş" if w_bias > 0.15 else ("Tahmin rüzgarı düşük görmüş" if w_bias < -0.15 else "Tahmin dengeli (sağa sola çekmiyor)")
             render_metric_card(
-                "Rüzgâr Bias (GÖP − SCADA)",
+                "Rüzgar Tahmin Yönü",
                 f"{w_bias:+.2f} m/s",
                 _bias_lbl,
                 "orange" if abs(w_bias) >= 0.5 else "green",
+                info_text=(
+                    "Tahmin, rüzgarı gerçekte esenden genelde daha mı hızlı (+) yoksa daha mı yavaş (-) görmüş? "
+                    "Sıfıra yakınsa tahmin bir tarafa çekmiyor, dengeli demektir."
+                ),
             )
         with w3:
             _r2_val = f"%{w_r2:.1f}" if pd.notna(w_r2) else "—"
-            _r_sub = f"r = {w_corr:+.2f} · {w_scope}" if pd.notna(w_corr) else f"Yetersiz örnek ({w_scope})"
+            _r_sub = f"Üretim hatasının bu kadarı rüzgardan ({w_scope})" if pd.notna(w_corr) else f"Yetersiz veri ({w_scope})"
             render_metric_card(
-                "Meteoroloji Açıklama Gücü (R²)",
+                "Hatanın Ne Kadarı Rüzgardan?",
                 _r2_val,
                 _r_sub,
                 "purple",
+                info_text=(
+                    "Üretimdeki tahmin hatasının yüzde kaçı doğrudan rüzgar hızını yanlış bilmekten kaynaklanıyor? "
+                    "Oran yüksekse sorun hava tahminindedir; düşükse rüzgar doğru bilinse bile güç hesabında sapma var demektir."
+                ),
             )
         with w4:
             _acc_s = f"{w_acc_mae:.1f}" if pd.notna(w_acc_mae) else "—"
             _miss_s = f"{w_miss_mae:.1f}" if pd.notna(w_miss_mae) else "—"
             render_metric_card(
-                "|ΔV|≤1 vs >1 m/s Kalan MAE",
+                "Rüzgar Tutturduğunda vs. Şaştığında",
                 f"{_acc_s} vs {_miss_s} MWh",
-                f"|ΔV|>1 m/s ({w_miss_hrs:,} sa) kalan hatanın %{w_miss_share:.0f}'i",
+                f"Rüzgar >1 m/s şaştığında ({w_miss_hrs:,} sa) hatanın %{w_miss_share:.0f}'i",
                 "red" if w_miss_share >= 65.0 else "blue",
+                info_text=(
+                    "Sol sayı: Rüzgar tahmininin doğru çıktığı (1 m/s'den az saptığı) saatlerdeki ortalama üretim hatası. "
+                    "Sağ sayı: Rüzgar tahmininin 1 m/s'den fazla şaştığı saatlerdeki hata. İkincisi çok büyükse asıl sorun rüzgarı tutturamamaktır."
+                ),
             )
 
-    # ── OBJEKTİF MÜHENDİSLİK HÜKMÜ ──
+    # ── SADE ÖZET DEĞERLENDİRME ──
     _wind_verdict_part = ""
     if has_wind:
-        _r2_txt = f"**%{summary['wind_err_r2_pct']:.1f}** ($R^2$)" if pd.notna(summary.get("wind_err_r2_pct")) else "hesaplanamadı"
         _acc_txt = f"`{summary['wind_acc_adj_mae_mwh']:.2f} MWh`" if pd.notna(summary.get("wind_acc_adj_mae_mwh")) else "—"
         _miss_txt = f"`{summary['wind_miss_adj_mae_mwh']:.2f} MWh`" if pd.notna(summary.get("wind_miss_adj_mae_mwh")) else "—"
         _wind_verdict_part = (
-            f" **Hub-Height Rüzgâr Kanıtı ({summary.get('wind_r2_scope')}):** Rüzgâr tahmin hatası "
-            f"`MAE {summary['wind_mae_ms']:.2f} m/s` (`Bias {summary['wind_bias_ms']:+.2f} m/s`) olup, EA-düzeltilmiş kalan üretim "
-            f"hatasındaki varyansın {_r2_txt} kısmını açıklamaktadır. Rüzgârın isabetli olduğu saatlerde (`|ΔV| ≤ 1 m/s`, {summary['wind_acc_hours']:,} sa) "
-            f"kalan güç dönüşüm hatası {_acc_txt} iken, rüzgârın sapmalı olduğu saatlerde (`|ΔV| > 1 m/s`, {summary['wind_miss_hours']:,} sa) "
-            f"hata {_miss_txt} düzeyindedir (kalan hatanın **%{summary['wind_miss_error_share_pct']:.0f}**'i)."
+            f" **Rüzgar Tahmini Özeti:** Rüzgar hızı ortalama `{summary['wind_mae_ms']:.2f} m/s` sapmış (`Yön {summary['wind_bias_ms']:+.2f} m/s`). "
+            f"Rüzgarı doğru bildiğimiz saatlerde (fark ≤ 1 m/s, {summary['wind_acc_hours']:,} saat) üretim sapması {_acc_txt} iken, "
+            f"rüzgarın 1 m/s'den fazla şaştığı saatlerde ({summary['wind_miss_hours']:,} saat) sapma {_miss_txt}'e çıkıyor "
+            f"(kalan hatanın **%{summary['wind_miss_error_share_pct']:.0f}**'i bu saatlerde)."
         )
     _hybrid_pw_note = ""
     if is_hybrid and not pure_wind_only and pd.notna(summary.get("pure_wind_ea_reduction_pct")):
         _hybrid_pw_note = (
-            f" *(Yalnızca GES=0 saf rüzgâr saatlerinde `{int(summary.get('pure_wind_hours') or 0):,} sa`: "
-            f"EA düzeltmesi `{summary['pure_wind_raw_mae_mwh']:.2f} → {summary['pure_wind_adj_mae_mwh']:.2f} MWh`, "
+            f" *(Sadece güneşsiz rüzgar saatlerinde `{int(summary.get('pure_wind_hours') or 0):,} saat`: "
+            f"duruş düzeltmesi hatayı `{summary['pure_wind_raw_mae_mwh']:.2f} → {summary['pure_wind_adj_mae_mwh']:.2f} MWh` yapıyor, "
             f"**%{summary['pure_wind_ea_reduction_pct']:+.1f}**.)*"
         )
 
     if red_pct >= 35.0:
         st.success(
-            f"✅ **EA Etkisi Güçlü:** YAT dışı saatlerde gerçek Emre Amadelik düzeltmesi toplam hatayı "
-            f"**%{red_pct:.1f}** azaltıyor (`{raw_mae:.2f} → {mod_mae:.2f} MWh/sa`). Duruş açığının **%{maj_pct:.0f}**'i "
-            f"**Majör Duruşlar** kaynaklı.{_wind_verdict_part}{_hybrid_pw_note}"
+            f"✅ **Asıl Sebep Türbin Duruşları:** Türbinlerin çalışırlık durumu önceden bilinseydi toplam hata "
+            f"**%{red_pct:.1f}** azalacaktı (`{raw_mae:.2f} → {mod_mae:.2f} MWh/sa`). Duruş açığının **%{maj_pct:.0f}**'i "
+            f"**Majör Arızalar** kaynaklı.{_wind_verdict_part}{_hybrid_pw_note}"
         )
     elif red_pct >= 10.0:
         st.info(
-            f"ℹ️ **Karma Etki (EA + Meteoroloji/Model):** Gerçek EA düzeltmesi hatanın **%{red_pct:.1f}**'ini azaltıyor "
-            f"(`{raw_mae:.2f} → {mod_mae:.2f} MWh/sa`), ancak hatanın **%{100.0 - red_pct:.1f}**'i YAT dışı model/meteorolojide kalıyor."
+            f"ℹ️ **Hem Duruşlar Hem Hava Tahmini Etkili:** Türbin duruşları önceden bilinseydi hatanın **%{red_pct:.1f}**'i düzelirdi "
+            f"(`{raw_mae:.2f} → {mod_mae:.2f} MWh/sa`), ancak hatanın **%{100.0 - red_pct:.1f}**'i yine hava durumu ve tahmin modelinden kaynaklanıyor."
             f"{_wind_verdict_part}{_hybrid_pw_note}"
         )
     else:
         st.warning(
-            f"⚠️ **Ana Sürücü EA Değil:** Gerçek EA düzeltmesi toplam hatayı yalnızca **%{red_pct:.1f}** değiştiriyor "
-            f"(`{raw_mae:.2f} → {mod_mae:.2f} MWh/sa`). Sapmanın baskın kısmı meteoroloji/güç modeli veya YAT ({yat_hrs} sa) kaynaklı."
+            f"⚠️ **Asıl Sebep Duruşlar Değil, Hava/Model Tahmini:** Türbin duruşlarını önceden bilsek bile toplam hata yalnızca **%{red_pct:.1f}** değişiyor "
+            f"(`{raw_mae:.2f} → {mod_mae:.2f} MWh/sa`). Sapmanın ana nedeni türbin arızaları değil; rüzgar/hava tahmini, güç modeli veya şebeke kısıntıları (YAT: {yat_hrs} saat)."
             f"{_wind_verdict_part}{_hybrid_pw_note}"
         )
 
