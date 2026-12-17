@@ -264,7 +264,11 @@ def fetch_epias_generation_for_window(santral_adi: str, start_dt: datetime.datet
             mask_plant = df_ep["Plant_Key"].str.lower().str.replace("ı", "i").str.contains(p_clean, na=False) | \
                          df_ep["EPIAS_Plant_Name"].str.lower().str.replace("ı", "i").str.contains(p_clean, na=False)
             
-            mask_date = (df_ep["Timestamp_naive"] >= s_ts) & (df_ep["Timestamp_naive"] <= e_ts)
+            # [s_ts.floor("h"), e_ts) yarı-açık aralığı:
+            # 12:00–13:00 talimatında 13:00 (sonraki saat) çift toplanmaz; 12:15–12:45 ise 12:00 saatini yakalar.
+            s_floor = s_ts.floor("h")
+            e_bound = e_ts if e_ts > s_ts else (s_floor + pd.Timedelta(hours=1))
+            mask_date = (df_ep["Timestamp_naive"] >= s_floor) & (df_ep["Timestamp_naive"] < e_bound)
             sub = df_ep[mask_plant & mask_date]
             if not sub.empty:
                 # Bölünmüş EPİAŞ santralleri (örn. Kıyıköy Kırklareli + Tekirdağ) için aynı saatleri topla
@@ -285,7 +289,8 @@ def fetch_epias_generation_for_window(santral_adi: str, start_dt: datetime.datet
             from services.epias_service import EpiasClient
             client = EpiasClient()
             s_iso = start_dt.strftime("%Y-%m-%dT%H:00:00+03:00")
-            e_iso = end_dt.strftime("%Y-%m-%dT%H:59:59+03:00")
+            end_eff = (end_dt - datetime.timedelta(seconds=1)) if end_dt > start_dt else end_dt
+            e_iso = end_eff.strftime("%Y-%m-%dT%H:59:59+03:00")
             hourly_map: Dict[str, float] = {}
             for p_rec in p_infos:
                 items = client.fetch_chunk(p_rec["power_plant_id"], s_iso, e_iso) or []
@@ -546,11 +551,12 @@ def calculate_curtailment_loss_detailed(
     else:
         fiili_kayip = round(max(0.0, (p_eff - l_fiili) * sure), 2)
 
-    # Limit aşım denetimi: yalnızca tam saatlik (~1 sa) kayıtlarda 60 dk OSOS ile anlamlı kıyas yapılır
+    # Limit aşım denetimi: yalnızca tam saatlik (~1 sa) ve girdileri doldurulmuş kayıtlarda anlamlı kıyas yapılır
     is_full_hour = sure >= 0.98
+    has_active_inputs = (p_eff > 0.0) and ((kgup > 0.0) if ("yat" in tur_n) else True)
     limit_asildi = False
     limit_asim_mwh = 0.0
-    if is_full_hour and osos > 0.0 and hedef_mw is not None:
+    if is_full_hour and has_active_inputs and osos > 0.0 and hedef_mw is not None:
         tol = max(hedef_mw * 0.02, 0.5)
         if osos > (hedef_mw + tol):
             limit_asildi = True
@@ -656,11 +662,23 @@ def fetch_auto_fill_for_curtailment_window(
                         m_win &= ~df_sc["Gap_Filled"].fillna(False).astype(bool)
                     sub = df_sc.loc[m_win]
                     if not sub.empty:
-                        from loaders.metadata_loader import load_power_curves, load_turbine_metadata
+                        from loaders.metadata_loader import load_power_curve_master
 
-                        curves = load_power_curves() or {}
-                        tmeta = (load_turbine_metadata() or {}).get(pid, {}) or {}
-                        # Her türbin için güç eğrisinden teorik kW, aktif üretim/rüzgar ortalaması
+                        mapping_all, curves = load_power_curve_master()
+                        plant_map = (mapping_all or {}).get(pid, {}) or {}
+                        curves = curves or {}
+                        default_curve = next(iter(curves.values()), None)
+
+                        def _curve_xy(crv):
+                            if isinstance(crv, pd.DataFrame) and len(crv.columns) >= 2 and not crv.empty:
+                                return (
+                                    pd.to_numeric(crv.iloc[:, 0], errors="coerce").to_numpy(dtype=float),
+                                    pd.to_numeric(crv.iloc[:, 1], errors="coerce").to_numpy(dtype=float),
+                                )
+                            if isinstance(crv, dict) and crv.get("ws") is not None and crv.get("kw") is not None:
+                                return _np.asarray(crv["ws"], dtype=float), _np.asarray(crv["kw"], dtype=float)
+                            return None, None
+
                         sub_ts = pd.to_datetime(sub[t_col], errors="coerce")
                         tot_kw_per_slice = []
                         for _, grp in sub.groupby(sub_ts):
@@ -668,14 +686,20 @@ def fetch_auto_fill_for_curtailment_window(
                             for _, r in grp.iterrows():
                                 ws_v = float(pd.to_numeric(r.get(w_col), errors="coerce") or 0.0)
                                 tb_id = str(r.get(tb_col, "")).strip()
-                                pc_key = (tmeta.get(tb_id) or {}).get("power_curve")
-                                curve = curves.get(pc_key) if pc_key else None
-                                if curve is None and curves:
-                                    curve = next(iter(curves.values()))
-                                if isinstance(curve, dict) and curve.get("ws") and curve.get("kw"):
-                                    sl_kw += float(_np.interp(ws_v, curve["ws"], curve["kw"], left=0.0, right=0.0))
+                                pc_key = plant_map.get(tb_id)
+                                if not pc_key:
+                                    digits = "".join(ch for ch in tb_id if ch.isdigit())
+                                    if digits:
+                                        for mk, mv in plant_map.items():
+                                            if "".join(ch for ch in str(mk) if ch.isdigit()) == digits:
+                                                pc_key = mv
+                                                break
+                                crv = curves.get(pc_key) if pc_key else default_curve
+                                xs, ys = _curve_xy(crv)
+                                if xs is not None and ys is not None and len(xs) >= 2:
+                                    sl_kw += float(_np.interp(ws_v, xs, ys, left=0.0, right=0.0))
                             tot_kw_per_slice.append(sl_kw)
-                        if tot_kw_per_slice:
+                        if tot_kw_per_slice and _np.mean(tot_kw_per_slice) > 0:
                             out["scada_possible_mw"] = round(float(_np.mean(tot_kw_per_slice)) / 1000.0, 2)
                             out["scada_available"] = True
     except Exception as exc:

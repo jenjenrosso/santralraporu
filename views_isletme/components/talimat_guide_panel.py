@@ -35,9 +35,11 @@ def render_talimat_guide_panel() -> None:
                   `Kayıp = max(0, P_eff − Max Set) × Süre`  
                   *(Enerji Ticaret'te **`KGÜP'e Uy`** işaretlenirse `Max Set = KGÜP` olur.)*
                 * **Tam Saat Kuralı (`13:00 → 13:59`):** Başlangıç `:00` ve bitiş `:59` (59 dk) girilirse sistem bunu doğrudan **`1.00 saat` (60 dk)** kabul eder.
-                * **Talimat Hedefi Kaybı vs. Fiili Kayıp:**
-                  * **Saatlik Kayıp (Ana Kilitli Değer):** Talimat hedefine göre hesaplanan resmi kayıptır (`P_eff − Hedef`).
-                  * **Fiili Kayıp (Denetim):** Eğer tam saatlik bir kayıtta santral hedefin üzerinde üretmişse (`OSOS > Hedef`), sistem **`⚠️ Talimat Limiti Aşıldı`** uyarısı verir ve gerçek kaybı (`P_eff − OSOS`) bilgi amaçlı ayrıca gösterir.
+                * **Tablodaki 3 Kayıp Sütunu Ne Anlama Gelir?**
+                  * **Brüt Kayıp (MWh):** O saatte arızalı türbinler düşülmeden, tüm santral üzerinden formülle hesaplanan ham talimat kaybıdır (`P_eff − Hedef`).
+                  * **Arıza/Majör Düşümü (MWh):** Talimat anında zaten arızada/bakımda olduğu için elektrik üretemeyecek türbinlerin payıdır (aynı kaybın hem arıza hem talimat olarak iki kez sayılmasını önler).
+                  * **Gerçek Net Kayıp (MWh):** Raporlamada esas alınan gerçek talimat kaybıdır (`Brüt Kayıp − Arıza/Majör Düşümü`).
+                  * **Fiili Kayıp & Limit Durumu (Denetim):** Tam saatlik kayıtta santral hedefin üzerinde üretmişse (`OSOS > Hedef`), sistem **`⚠️ Talimat Limiti Aşıldı`** uyarısı verir ve gerçek kaybı (`P_eff − OSOS`) ayrıca gösterir.
                 * **Hibrit Santral (Saros RES + GES):** Gündüz GES kısıntısı varsa `GES Potansiyeli (MW)` girildiğinde toplam potansiyele eklenir.
                 """
             )

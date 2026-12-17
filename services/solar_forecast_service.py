@@ -153,6 +153,7 @@ def _fetch_open_meteo_gti_single(
     tilt_deg: float,
     azimuth_deg: float,
     forecast_days: Optional[int] = None,
+    past_days: Optional[int] = None,
     start_date: Optional[str] = None,
     end_date: Optional[str] = None,
 ) -> pd.DataFrame:
@@ -180,6 +181,8 @@ def _fetch_open_meteo_gti_single(
             "azimuth": azimuth_deg,
             "timezone": "Europe/Istanbul",
         }
+        if past_days is not None and int(past_days) > 0:
+            params["past_days"] = int(min(92, int(past_days)))
 
     resp = requests.get(url, params=params, timeout=(6, 15), verify=_resolve_ssl_verify())
     resp.raise_for_status()
@@ -190,11 +193,11 @@ def _fetch_open_meteo_gti_single(
         return pd.DataFrame()
     return pd.DataFrame(
         {
-            "Timestamp": pd.to_datetime(times, errors="coerce"),
-            "gti_wm2": pd.to_numeric(hr.get("global_tilted_irradiance"), errors="coerce").fillna(0.0),
-            "ghi_wm2": pd.to_numeric(hr.get("shortwave_radiation"), errors="coerce").fillna(0.0),
-            "temp_c": pd.to_numeric(hr.get("temperature_2m"), errors="coerce").fillna(20.0),
-            "cloud_pct": pd.to_numeric(hr.get("cloud_cover"), errors="coerce").fillna(0.0),
+            "Timestamp": pd.to_datetime(pd.Series(times), errors="coerce"),
+            "gti_wm2": pd.to_numeric(pd.Series(hr.get("global_tilted_irradiance", [])), errors="coerce").fillna(0.0),
+            "ghi_wm2": pd.to_numeric(pd.Series(hr.get("shortwave_radiation", [])), errors="coerce").fillna(0.0),
+            "temp_c": pd.to_numeric(pd.Series(hr.get("temperature_2m", [])), errors="coerce").fillna(20.0),
+            "cloud_pct": pd.to_numeric(pd.Series(hr.get("cloud_cover", [])), errors="coerce").fillna(0.0),
         }
     ).dropna(subset=["Timestamp"])
 
@@ -390,14 +393,15 @@ def estimate_saros_ges_potential_for_hour(
     cal = calibrate_saros_ges_pr_cached(tilt_deg=tilt_deg)
     pr = float(cal.get("pr") or DEFAULT_PR)
     try:
-        if t_ts.date() >= today - datetime.timedelta(days=5):
+        if t_ts.date() >= today - datetime.timedelta(days=10):
+            # Son 10 gün + ileri tarihler için forecast endpoint'i `past_days=10` ile doğrudan döner
             df_1 = _fetch_open_meteo_gti_single(
                 float(SAROS_GES_SITES[0]["lat"]), float(SAROS_GES_SITES[0]["lon"]),
-                tilt_deg=tilt_deg, azimuth_deg=DEFAULT_AZIMUTH_DEG, forecast_days=3,
+                tilt_deg=tilt_deg, azimuth_deg=DEFAULT_AZIMUTH_DEG, forecast_days=3, past_days=10,
             )
             df_2 = _fetch_open_meteo_gti_single(
                 float(SAROS_GES_SITES[1]["lat"]), float(SAROS_GES_SITES[1]["lon"]),
-                tilt_deg=tilt_deg, azimuth_deg=DEFAULT_AZIMUTH_DEG, forecast_days=3,
+                tilt_deg=tilt_deg, azimuth_deg=DEFAULT_AZIMUTH_DEG, forecast_days=3, past_days=10,
             )
             df_c = _combine_saros_dm_gti(df_1, df_2, pr=pr)
             hit = df_c.loc[df_c["Timestamp"] == t_ts] if not df_c.empty else pd.DataFrame()

@@ -105,7 +105,7 @@ def render_talimat_edit_panel(df_table, df_scope, secili_santral, current_user,
                     _oid,
                     f"{r.get('Tarih', '?')} {r.get('Başlangıç Saati', '?')}-{r.get('Bitiş Saati', '?')} | "
                     f"{r.get('Santral', r.get('sheet_name', secili_santral))} | "
-                    f"{r.get('Talimat Tipi', '?')} | Kayıp: {r.get('SAATLİK KAYIP', '?')}",
+                    f"{r.get('Talimat Tipi', '?')} | Kayıp: {r.get('Gerçek Net Kayıp (MWh)', r.get('Brüt Kayıp (MWh)', r.get('SAATLİK KAYIP', '?')))}",
                 ))
             if not secim_ops:
                 st.info("Düzenlenecek talimat kaydı bulunmuyor.")

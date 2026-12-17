@@ -592,3 +592,63 @@ def test_recalculate_curtailment_history_transform_rules():
     assert "Set=OSOS" in str(df_out.loc[2, "uyari"])
     assert st_map["reclassified_ska"] == 1
     assert st_map["hh59_normalized_to_1h"] == 1
+
+
+def test_empty_form_does_not_trigger_limit_asildi_warning():
+    """Form henüz boşken (Possible=0 veya YAT'ta KGÜP=0) OSOS dolu diye sahte limit aşımı uyarısı üretilmemeli."""
+    import services.curtailment_service as cs
+
+    det_empty_yat = cs.calculate_curtailment_loss_detailed(
+        talimat_turu="YAT TALİMATI",
+        possible_mwh=0.0,
+        kgup_mwh=0.0,
+        talimat_mw=0.0,
+        osos_mwh=88.76,
+        sure_saat=1.0,
+    )
+    assert det_empty_yat["limit_asildi"] is False
+    assert det_empty_yat["limit_asim_mwh"] == 0.0
+
+    det_no_kgup_yat = cs.calculate_curtailment_loss_detailed(
+        talimat_turu="YAT TALİMATI",
+        possible_mwh=120.0,
+        kgup_mwh=0.0,
+        talimat_mw=20.0,
+        osos_mwh=88.76,
+        sure_saat=1.0,
+    )
+    assert det_no_kgup_yat["limit_asildi"] is False
+
+
+def test_epias_generation_window_half_open_single_hour(monkeypatch, tmp_path):
+    """15:00–16:00 penceresi yalnızca 15:00 saatini toplamalı (16:00 çift sayılmamalı); 15:15–15:45 de 15:00'i yakalamalı."""
+    import datetime
+    import services.curtailment_service as cs
+
+    pq = tmp_path / "epias_realtime_generation.parquet"
+    pd.DataFrame(
+        [
+            {"Timestamp": pd.Timestamp("2026-12-12 15:00:00"), "Plant_Key": "Saros", "EPIAS_Plant_Name": "SAROS RES", "Generation_MWh": 88.76},
+            {"Timestamp": pd.Timestamp("2026-12-12 16:00:00"), "Plant_Key": "Saros", "EPIAS_Plant_Name": "SAROS RES", "Generation_MWh": 48.21},
+        ]
+    ).to_parquet(pq, index=False)
+
+    monkeypatch.setattr(cs, "oku_ortak", lambda name: pq if name == "epias_realtime_generation.parquet" else tmp_path / name)
+    if hasattr(cs.fetch_epias_generation_for_window, "clear"):
+        cs.fetch_epias_generation_for_window.clear()
+
+    r_full = cs.fetch_epias_generation_for_window("Saros", datetime.datetime(2026, 12, 12, 15, 0), datetime.datetime(2026, 12, 12, 16, 0))
+    assert r_full["found"] is True
+    assert r_full["total_mwh"] == 88.76
+    assert len(r_full["hourly"]) == 1
+
+    r_sub = cs.fetch_epias_generation_for_window("Saros", datetime.datetime(2026, 12, 12, 15, 15), datetime.datetime(2026, 12, 12, 15, 45))
+    assert r_sub["found"] is True
+    assert r_sub["total_mwh"] == 88.76
+    assert len(r_sub["hourly"]) == 1
+
+    r_59 = cs.fetch_epias_generation_for_window("Saros", datetime.datetime(2026, 12, 12, 15, 0), datetime.datetime(2026, 12, 12, 15, 59))
+    assert r_59["found"] is True
+    assert r_59["total_mwh"] == 88.76
+    assert len(r_59["hourly"]) == 1
+

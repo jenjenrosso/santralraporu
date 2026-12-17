@@ -505,14 +505,14 @@ if _active_talimat_tab == _talimat_tab_labels[0]:
         yeni_kayip = oto_kayip
 
         st.number_input(
-            "🔒 SAATLİK KAYIP (MWh)",
+            "🔒 Brüt Talimat Kaybı (MWh)",
             min_value=0.0,
             value=float(oto_kayip),
             step=0.5,
             format="%.2f",
             disabled=True,
             key=f"k_kayip_locked_{ver}",
-            help=f"Kilitli formül sonucu (elle değiştirilemez): {oto_kayip_label} MWh | Fiili (OSOS): {fiili_kayip:.2f} MWh",
+            help=f"Arızalı türbinler düşülmeden formülle hesaplanan kilitli brüt kayıp: {oto_kayip_label} MWh | Fiili (OSOS): {fiili_kayip:.2f} MWh",
         )
 
     c_acik, c_btn = st.columns([4.5, 1.1])
@@ -584,8 +584,8 @@ if _active_talimat_tab == _talimat_tab_labels[0]:
             f"⚠️ **Aktif Majör Duruş Çakışması ({_ov_prev['aktif_turbin_sayisi']} türbin: {_ov_prev['aktif_turbinler']})** — "
             f"Yöntem: **{_ov_prev['yontem']}** | "
             f"Emre Amade Possible: **{_ov_prev['emre_amade_possible_mw']:.2f} MW** | "
-            f"Brüt Kayıp: **{yeni_kayip:.2f} MWh** − Majör Düşüm: **{_ov_prev['major_cakisma_dusum_mwh']:.2f} MWh** "
-            f"→ **Net Talimat Kaybı: {_ov_prev['net_talimat_kayip_mwh']:.2f} MWh** "
+            f"Brüt Kayıp: **{yeni_kayip:.2f} MWh** − Arıza/Majör Düşümü: **{_ov_prev['major_cakisma_dusum_mwh']:.2f} MWh** "
+            f"→ **Gerçek Net Kayıp: {_ov_prev['net_talimat_kayip_mwh']:.2f} MWh** "
             f"*(Ham brüt giriş korunur, mükerrerlik raporlamada otomatik düşülür.)*"
         )
     else:
@@ -785,12 +785,12 @@ elif _active_talimat_tab == _talimat_tab_labels[1]:
             table_data["KGÜP"] = _fmt_num_col(df_f["kgup_mwh"])
             table_data["Talimat Miktarı"] = _tal_formatted
             table_data["OSOS Üretim"] = _fmt_num_col(df_f["osos_uretim_mwh"])
-            table_data["SAATLİK KAYIP"] = _kayip_formatted
+            table_data["Brüt Kayıp (MWh)"] = _kayip_formatted
             if "major_cakisma_dusum_mwh" in df_f.columns and "net_talimat_kayip_mwh" in df_f.columns:
                 _dusum_vals = pd.to_numeric(df_f["major_cakisma_dusum_mwh"], errors="coerce").fillna(0.0).to_numpy(dtype=float)
                 _net_vals = pd.to_numeric(df_f["net_talimat_kayip_mwh"], errors="coerce").fillna(0.0).to_numpy(dtype=float)
-                table_data["Majör Düşüm (MWh)"] = [f"-{v:.2f}" if v > 0 else "-" for v in _dusum_vals]
-                table_data["Net Kayıp (MWh)"] = [
+                table_data["Arıza/Majör Düşümü (MWh)"] = [f"-{v:.2f}" if v > 0 else "-" for v in _dusum_vals]
+                table_data["Gerçek Net Kayıp (MWh)"] = [
                     "YAL Talimatı Uygulanmıştır"
                     if "YAL" in t_u
                     else ("Üretim Kaybı Yoktur" if (not np.isfinite(nv) or nv <= 0.0) else f"{nv:.2f}")
@@ -798,10 +798,13 @@ elif _active_talimat_tab == _talimat_tab_labels[1]:
                 ]
                 _m_turbs = df_f["major_aktif_turbinler"].fillna("").astype(str).to_numpy()
                 _m_yontem = df_f["major_hesap_yontemi"].fillna("").astype(str).to_numpy()
-                table_data["Majör Çakışma"] = [
+                table_data["Çakışan Arızalı Türbinler"] = [
                     f"{tb} ({yn})" if tb else "-"
                     for tb, yn in zip(_m_turbs, _m_yontem)
                 ]
+            if "limit_asildi" in df_f.columns:
+                _la_flags = df_f["limit_asildi"].fillna(False).astype(bool).to_numpy()
+                table_data["Limit Durumu"] = ["⚠️ Aşıldı" if fl else "✅ Uygun" for fl in _la_flags]
             table_data["Açıklama"] = df_f["uyari"].fillna("").astype(str).replace({"None": "", "none": "", "nan": "", "NaN": ""}).to_numpy()
             table_data["_sort_dt"] = _start_dt_s.to_numpy()
 
@@ -811,11 +814,33 @@ elif _active_talimat_tab == _talimat_tab_labels[1]:
             df_table = df_table.sort_values(by="_sort_dt", ascending=False).drop(columns=["_sort_dt"]).reset_index(drop=True)
             df_export = df_table.drop(columns=["_Orig_Index"])
 
+            st.caption(
+                "ℹ️ **Tablo Okuma Rehberi:** **Brüt Kayıp** *(tüm santral hesabı)* − **Arıza/Majör Düşümü** "
+                "*(o saatte zaten arızalı olan türbinlerin payı)* = **Gerçek Net Kayıp** *(raporlamada esas alınan net talimat kaybı)*."
+            )
+            _col_help = {
+                "Brüt Kayıp (MWh)": st.column_config.Column(
+                    help="Arızadaki türbinler düşülmeden, girilen Possible Power üzerinden formülle hesaplanan ham talimat kaybı."
+                ),
+                "Arıza/Majör Düşümü (MWh)": st.column_config.Column(
+                    help="Talimat saatinde zaten arızada/majörde olduğu için üretmeyecek türbinlerin payı (çift sayımı önlemek için düşülür)."
+                ),
+                "Gerçek Net Kayıp (MWh)": st.column_config.Column(
+                    help="Esas alınacak gerçek talimat kaybı = Brüt Kayıp − Arıza/Majör Düşümü."
+                ),
+                "Çakışan Arızalı Türbinler": st.column_config.Column(
+                    help="Talimat saatinde aktif majör hasar veya arıza nedeniyle zaten duruk olan türbinler."
+                ),
+                "Limit Durumu": st.column_config.Column(
+                    help="Tam saatlik kayıtlarda fiili OSOS üretiminin talimat hedef sınırını aşıp aşmadığını gösterir."
+                ),
+            }
             _tbl_key = f"talimat_list_table_{secili_santral}"
             st.dataframe(
                 df_export,
                 width="stretch",
                 height=450,
+                column_config=_col_help,
                 on_select="rerun",
                 selection_mode="single-row",
                 key=_tbl_key,
@@ -888,7 +913,8 @@ elif _active_talimat_tab == _talimat_tab_labels[1]:
                     # P0-12: sabit ilk-30 dilimi kaldırıldı; aktif filtredeki TÜM kayıtlar
                     # (df_table zaten en-yeni-üstte sıralı) seçilebilir.
                     for i, r in df_table.iterrows():
-                        secim_ops.append((int(r["_Orig_Index"]), f"{r['Tarih']} {r['Başlangıç Saati']}-{r['Bitiş Saati']} | {r['Talimat Tipi']} | Kayıp: {r['SAATLİK KAYIP']}"))
+                        _k_ozet = r.get("Gerçek Net Kayıp (MWh)", r.get("Brüt Kayıp (MWh)", "-"))
+                        secim_ops.append((int(r["_Orig_Index"]), f"{r['Tarih']} {r['Başlangıç Saati']}-{r['Bitiş Saati']} | {r['Talimat Tipi']} | Net Kayıp: {_k_ozet}"))
 
                     if secim_ops:
                         secili_tup = st.selectbox(
