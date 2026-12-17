@@ -704,36 +704,36 @@ def _render_error_decomposition_tab(
         _acc_txt = f"`{summary['wind_acc_adj_mae_mwh']:.2f} MWh`" if pd.notna(summary.get("wind_acc_adj_mae_mwh")) else "—"
         _miss_txt = f"`{summary['wind_miss_adj_mae_mwh']:.2f} MWh`" if pd.notna(summary.get("wind_miss_adj_mae_mwh")) else "—"
         _wind_verdict_part = (
-            f" **Rüzgar Tahmini Özeti:** Rüzgar hızı ortalama `{summary['wind_mae_ms']:.2f} m/s` sapmış (`Yön {summary['wind_bias_ms']:+.2f} m/s`). "
-            f"Rüzgarı doğru bildiğimiz saatlerde (fark ≤ 1 m/s, {summary['wind_acc_hours']:,} saat) üretim sapması {_acc_txt} iken, "
+            f" **Rüzgar Tahmini Nasıl?** Tahmin ile gerçek rüzgar hızı arasında ortalama `{summary['wind_mae_ms']:.2f} m/s` fark var. "
+            f"Rüzgarı doğru bildiğimiz saatlerde ({summary['wind_acc_hours']:,} saat) üretim sapması ort. {_acc_txt} iken, "
             f"rüzgarın 1 m/s'den fazla şaştığı saatlerde ({summary['wind_miss_hours']:,} saat) sapma {_miss_txt}'e çıkıyor "
-            f"(kalan hatanın **%{summary['wind_miss_error_share_pct']:.0f}**'i bu saatlerde)."
+            f"(yani kalan hatanın **%{summary['wind_miss_error_share_pct']:.0f}**'i rüzgarı tutturamadığımız saatlerden geliyor)."
         )
     _hybrid_pw_note = ""
     if is_hybrid and not pure_wind_only and pd.notna(summary.get("pure_wind_ea_reduction_pct")):
         _hybrid_pw_note = (
-            f" *(Sadece güneşsiz rüzgar saatlerinde `{int(summary.get('pure_wind_hours') or 0):,} saat`: "
-            f"duruş düzeltmesi hatayı `{summary['pure_wind_raw_mae_mwh']:.2f} → {summary['pure_wind_adj_mae_mwh']:.2f} MWh` yapıyor, "
-            f"**%{summary['pure_wind_ea_reduction_pct']:+.1f}**.)*"
+            f" *(Sadece güneşsiz saatlerde `{int(summary.get('pure_wind_hours') or 0):,} saat`: "
+            f"duruşları bilseydik hata `{summary['pure_wind_raw_mae_mwh']:.2f}`'ten `{summary['pure_wind_adj_mae_mwh']:.2f} MWh`'e düşerdi, "
+            f"yani **%{summary['pure_wind_ea_reduction_pct']:+.1f}** değişim.)*"
         )
 
     if red_pct >= 35.0:
         st.success(
-            f"✅ **Asıl Sebep Türbin Duruşları:** Türbinlerin çalışırlık durumu önceden bilinseydi toplam hata "
-            f"**%{red_pct:.1f}** azalacaktı (`{raw_mae:.2f} → {mod_mae:.2f} MWh/sa`). Duruş açığının **%{maj_pct:.0f}**'i "
-            f"**Majör Arızalar** kaynaklı.{_wind_verdict_part}{_hybrid_pw_note}"
+            f"✅ **Asıl Sebep Türbin Duruşları:** Hangi türbinin duracağını önceden bilseydik toplam hata **%{red_pct:.1f}** azalacaktı "
+            f"(saatlik ortalama sapma `{raw_mae:.2f}`'ten `{mod_mae:.2f} MWh`'e düşerdi). "
+            f"Bu duruşların **%{maj_pct:.0f}**'i **büyük (majör) arızalardan** kaynaklanıyor.{_wind_verdict_part}{_hybrid_pw_note}"
         )
     elif red_pct >= 10.0:
         st.info(
-            f"ℹ️ **Hem Duruşlar Hem Hava Tahmini Etkili:** Türbin duruşları önceden bilinseydi hatanın **%{red_pct:.1f}**'i düzelirdi "
-            f"(`{raw_mae:.2f} → {mod_mae:.2f} MWh/sa`), ancak hatanın **%{100.0 - red_pct:.1f}**'i yine hava durumu ve tahmin modelinden kaynaklanıyor."
-            f"{_wind_verdict_part}{_hybrid_pw_note}"
+            f"ℹ️ **Hem Duruşlar Hem Hava Tahmini Etkili:** Türbin duruşlarını önceden bilseydik toplam hatanın sadece **%{red_pct:.1f}**'i düzelirdi "
+            f"(saatlik sapma `{raw_mae:.2f}`'ten `{mod_mae:.2f} MWh`'e inerdi). Geri kalan **%{100.0 - red_pct:.1f}**'lik büyük kısım ise "
+            f"türbin arızalarından değil, **rüzgarı/havayı yanlış tahmin etmekten** kaynaklanıyor.{_wind_verdict_part}{_hybrid_pw_note}"
         )
     else:
         st.warning(
-            f"⚠️ **Asıl Sebep Duruşlar Değil, Hava/Model Tahmini:** Türbin duruşlarını önceden bilsek bile toplam hata yalnızca **%{red_pct:.1f}** değişiyor "
-            f"(`{raw_mae:.2f} → {mod_mae:.2f} MWh/sa`). Sapmanın ana nedeni türbin arızaları değil; rüzgar/hava tahmini, güç modeli veya şebeke kısıntıları (YAT: {yat_hrs} saat)."
-            f"{_wind_verdict_part}{_hybrid_pw_note}"
+            f"⚠️ **Asıl Sebep Duruşlar Değil, Hava Tahmini:** Türbin duruşlarını önceden bilsek bile toplam hata yalnızca **%{red_pct:.1f}** değişiyor "
+            f"(`{raw_mae:.2f}` → `{mod_mae:.2f} MWh`). Yani sapmanın asıl nedeni türbin arızaları değil; rüzgarı/havayı yanlış tahmin etmek "
+            f"(veya varsa şebeke kısıntıları: {yat_hrs} saat).{_wind_verdict_part}{_hybrid_pw_note}"
         )
 
     # ── GRAFİK 1: DÖNEM BAZLI EA & HATA KARŞILAŞTIRMASI ──
