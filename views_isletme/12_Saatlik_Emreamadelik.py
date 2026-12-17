@@ -286,6 +286,8 @@ def main() -> None:
     avg_gop_ea = float(df_hourly["GÖP EA (%)"].mean()) if has_gop else np.nan
     avg_diff_t = float(df_hourly["Fark (Gerç. − GÖP Türbin)"].mean()) if has_gop else np.nan
     avg_diff_ea = float(df_hourly["Fark (EA Puan %)"].mean()) if has_gop else np.nan
+    abs_diff_t = float(df_hourly["Fark (Gerç. − GÖP Türbin)"].abs().mean()) if has_gop else np.nan
+    abs_diff_ea = float(df_hourly["Fark (EA Puan %)"].abs().mean()) if has_gop else np.nan
     below_gop_hrs = int((df_hourly["Fark (Gerç. − GÖP Türbin)"] < -0.05).sum()) if has_gop else 0
     total_hrs = len(df_hourly)
 
@@ -305,8 +307,18 @@ def main() -> None:
         render_metric_card(
             "Türbin Sapması (Gerç. − GÖP)",
             f"{avg_diff_t:+.2f}" if pd.notna(avg_diff_t) else "—",
-            f"%{avg_diff_ea:+.2f} EA farkı" if pd.notna(avg_diff_ea) else "—",
+            f"%{avg_diff_ea:+.2f} EA" if pd.notna(avg_diff_ea) else "—",
             "green" if (pd.notna(avg_diff_t) and avg_diff_t >= 0) else "red",
+            subtitle=(
+                f"Mutlak sapma: ±{abs_diff_t:.2f} türbin (%{abs_diff_ea:.2f})"
+                if pd.notna(abs_diff_t)
+                else None
+            ),
+            info_text=(
+                "Üstteki sayı yönlü (net) ortalamadır: + ve − saatler birbirini götürür, GÖP'ün genel olarak "
+                "iyimser (eksi) mi kötümser (artı) mı girildiğini gösterir. "
+                "Alttaki 'Mutlak sapma' ise işaretlere bakmadan (|Gerç. − GÖP| ort.) her saat ortalama kaç türbin yanıldığınızı gösterir."
+            ),
         )
     with k5:
         render_metric_card(
