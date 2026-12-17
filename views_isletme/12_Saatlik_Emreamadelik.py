@@ -239,6 +239,45 @@ def main() -> None:
         st.info("Seçili tarih aralığında saatlik veri üretilemedi.")
         return
 
+    _safe_p = "".join(ch if (ch.isalnum() or ch in ("-", "_")) else "_" for ch in sel_plant).strip("_")
+    _excl_key = f"herr_excl_ranges_{_safe_p}"
+    if _excl_key not in st.session_state:
+        st.session_state[_excl_key] = []
+    _excl_ranges = list(st.session_state[_excl_key])
+    if _excl_ranges and "Timestamp" in df_hourly.columns:
+        _ts_m = pd.to_datetime(df_hourly["Timestamp"], errors="coerce")
+        _keep_m = pd.Series(True, index=df_hourly.index)
+        for _s_iso, _e_iso in _excl_ranges:
+            _s_dt = pd.to_datetime(_s_iso, errors="coerce")
+            _e_dt = pd.to_datetime(_e_iso, errors="coerce")
+            if pd.notna(_s_dt) and pd.notna(_e_dt):
+                _keep_m &= ~((_ts_m >= _s_dt) & (_ts_m <= _e_dt))
+        df_hourly = df_hourly.loc[_keep_m].copy()
+
+    if _excl_ranges:
+        st.caption("🚫 **Hariç Tutulan Zaman Aralıkları (Tüm Sekmeler & KPI Kartları):**")
+        _chip_cols = st.columns(min(len(_excl_ranges) + 1, 6))
+        for _idx, (_s_iso, _e_iso) in enumerate(_excl_ranges):
+            _s_p = pd.to_datetime(_s_iso)
+            _e_p = pd.to_datetime(_e_iso)
+            _lbl = (
+                f"❌ {_s_p.strftime('%d.%m %H:%M')}–{_e_p.strftime('%d.%m %H:%M')}"
+                if (_s_p.hour != 0 or _e_p.hour not in (0, 23))
+                else f"❌ {_s_p.strftime('%d.%m')}–{_e_p.strftime('%d.%m')}"
+            )
+            with _chip_cols[_idx % len(_chip_cols)]:
+                if st.button(_lbl, key=f"hea_del_excl_{_safe_p}_{_idx}"):
+                    st.session_state[_excl_key].pop(_idx)
+                    st.rerun()
+        with _chip_cols[min(len(_excl_ranges), len(_chip_cols) - 1)]:
+            if st.button("🗑️ Tümünü Temizle", key=f"hea_clr_excl_{_safe_p}"):
+                st.session_state[_excl_key] = []
+                st.rerun()
+
+    if df_hourly.empty:
+        st.warning("⚠️ Seçili aralıkların tümü hariç tutulduğu için görüntülenecek saat kalmadı.")
+        return
+
     # ── 4. KPI KARTLARI ──
     avg_act_t = float(df_hourly["Gerç. Emreamade Türbin"].mean())
     avg_act_ea = float(df_hourly["Gerç. EA (%)"].mean())
@@ -375,7 +414,34 @@ def main() -> None:
         )
         fig.update_yaxes(title_text="Türbin Sayısı", range=[0, n_tot * 1.08], row=1, col=1)
         fig.update_yaxes(title_text="Duruş (Türbin)", row=2, col=1)
-        st.plotly_chart(fig, width="stretch")
+        st.caption("💡 Grafikte fareyle kutu (Box Select) çizerek belirli bir tarih/saat aralığını hesaplamalardan hariç tutabilirsiniz.")
+        _ev_main = st.plotly_chart(
+            fig,
+            width="stretch",
+            on_select="rerun",
+            selection_mode="box",
+            key=f"hea_fig_main_{_safe_p}",
+        )
+        _sel_pts_m = (
+            (_ev_main.get("selection") or {}).get("points") or []
+            if isinstance(_ev_main, dict)
+            else getattr(getattr(_ev_main, "selection", None), "points", []) or []
+        )
+        _xs_m = [p.get("x") for p in _sel_pts_m if isinstance(p, dict) and p.get("x") is not None]
+        if _xs_m:
+            _parsed_m = pd.to_datetime(_xs_m, errors="coerce").dropna()
+            if not _parsed_m.empty:
+                _s_dt_m = _parsed_m.min()
+                _e_dt_m = _parsed_m.max()
+                if st.button(
+                    f"➕ Seçili Aralığı Hariç Tut ({_s_dt_m.strftime('%d.%m.%Y %H:%M')} – {_e_dt_m.strftime('%d.%m.%Y %H:%M')})",
+                    key=f"hea_add_excl_main_{_safe_p}",
+                    type="primary",
+                ):
+                    _pair_m = (_s_dt_m.isoformat(), _e_dt_m.isoformat())
+                    if _pair_m not in st.session_state[_excl_key]:
+                        st.session_state[_excl_key].append(_pair_m)
+                    st.rerun()
 
         # ── 6. SAATLİK TABLO & LAZY EXCEL İNDİRME ──
         render_section_header("📋 Saatlik Emre Amadelik Tablosu")
@@ -474,19 +540,7 @@ def _render_error_decomposition_tab(
     _excl_key = f"herr_excl_ranges_{_safe_p2}"
     if _excl_key not in st.session_state:
         st.session_state[_excl_key] = []
-    _excl_ranges = list(st.session_state[_excl_key])
-
-    # ── Hariç Tutulan Zaman Aralıklarını Uygula ──
     df_hourly_work = df_hourly
-    if _excl_ranges and "Timestamp" in df_hourly_work.columns:
-        _ts_s = pd.to_datetime(df_hourly_work["Timestamp"], errors="coerce")
-        _keep_mask = pd.Series(True, index=df_hourly_work.index)
-        for _s_iso, _e_iso in _excl_ranges:
-            _s_dt = pd.to_datetime(_s_iso, errors="coerce")
-            _e_dt = pd.to_datetime(_e_iso, errors="coerce")
-            if pd.notna(_s_dt) and pd.notna(_e_dt):
-                _keep_mask &= ~((_ts_s >= _s_dt) & (_ts_s <= _e_dt))
-        df_hourly_work = df_hourly_work.loc[_keep_mask].copy()
 
     # ── Rüzgâr Sapma Filtresi UI ──
     fc1, fc2 = st.columns([1.6, 1.0])
@@ -507,20 +561,6 @@ def _render_error_decomposition_tab(
             key=f"herr_wthr_{_safe_p2}",
             help="Rüzgar isabetli/sapmalı ayrımı ve alttaki rüzgar kartındaki eşik için kullanılır.",
         )
-
-    if _excl_ranges:
-        st.caption("🚫 **Hariç Tutulan Zaman Aralıkları:**")
-        _chip_cols = st.columns(min(len(_excl_ranges) + 1, 6))
-        for _idx, (_s_iso, _e_iso) in enumerate(_excl_ranges):
-            _lbl = f"❌ {pd.to_datetime(_s_iso).strftime('%d.%m')}–{pd.to_datetime(_e_iso).strftime('%d.%m')}"
-            with _chip_cols[_idx % len(_chip_cols)]:
-                if st.button(_lbl, key=f"herr_del_{_safe_p2}_{_idx}"):
-                    st.session_state[_excl_key].pop(_idx)
-                    st.rerun()
-        with _chip_cols[min(len(_excl_ranges), len(_chip_cols) - 1)]:
-            if st.button("🗑️ Tümünü Temizle", key=f"herr_clr_{_safe_p2}"):
-                st.session_state[_excl_key] = []
-                st.rerun()
 
     df_det, df_mon, summary, epias_max = build_forecast_error_analysis(
         sel_plant,
