@@ -702,3 +702,44 @@ def test_decompose_fixes_bug1_bug2_bug4_and_ea_direct_impact():
     # Madde 5: Doğrudan EA etkisi ve ilk 10 gün tablosu dolu
     assert summ["ea_direct_impact_mwh"] > 20.0
     assert len(summ["top_ea_impact_days_df"]) == 1
+
+
+def test_absolute_turbine_and_ea_deviation_does_not_cancel_signs():
+    """+2 ve -2 türbin sapmalı saatlerde net fark 0.0 olsa bile Mutlak Sapma 2.0 türbin / 10.0 puan olmalı."""
+    import pandas as pd
+    from calculators.hourly_availability import analyze_ea_schedule_profile, decompose_gop_forecast_error
+
+    ts = pd.to_datetime(["2026-11-10 10:00:00", "2026-11-10 11:00:00"])
+    df_h = pd.DataFrame(
+        {
+            "Timestamp": ts,
+            "Toplam Türbin": [20, 20],
+            "GÖP Türbin Sayısı": [16.0, 16.0],
+            "Gerç. Emreamade Türbin": [18.0, 14.0],  # +2 ve -2 türbin
+            "GÖP EA (%)": [80.0, 80.0],
+            "Gerç. EA (%)": [90.0, 70.0],
+            "Fark (EA Puan %)": [10.0, -10.0],
+            "Duruşta Türbin Eşdeğeri": [2.0, 6.0],
+            "Majör Duruş Eşdeğeri": [0.0, 0.0],
+            "GÖP Tahmin (MWh)": [50.0, 50.0],
+        }
+    )
+    df_ep = pd.DataFrame(
+        {
+            "Timestamp": ts,
+            "Gerç. Üretim (MWh)": [55.0, 45.0],
+            "Gerç. Güneş (MWh)": [0.0, 0.0],
+        }
+    )
+    _, _, summ = decompose_gop_forecast_error(df_hourly=df_h, df_epias=df_ep, curt_intervals=[], rated_plant_mw=100.0)
+    assert summ["ea_gap_pp"] == 0.0
+    assert summ["ea_abs_gap_pp"] == 10.0
+    top_df = summ["top_ea_impact_days_df"]
+    assert float(top_df.loc[0, "Mutlak Türbin Sapması"]) == 2.0
+    assert float(top_df.loc[0, "Net Türbin Farkı"]) == 0.0
+
+    prof = analyze_ea_schedule_profile(df_h)
+    wk = prof["weekday_df"]
+    assert float(wk.loc[0, "Mutlak Türbin Sapması"]) == 2.0
+    assert float(wk.loc[0, "Net Türbin Farkı"]) == 0.0
+

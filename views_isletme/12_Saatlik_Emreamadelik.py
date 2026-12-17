@@ -305,19 +305,19 @@ def main() -> None:
         )
     with k4:
         render_metric_card(
-            "Türbin Sapması (Gerç. − GÖP)",
-            f"{avg_diff_t:+.2f}" if pd.notna(avg_diff_t) else "—",
-            f"%{avg_diff_ea:+.2f} EA" if pd.notna(avg_diff_ea) else "—",
-            "green" if (pd.notna(avg_diff_t) and avg_diff_t >= 0) else "red",
+            "Mutlak Türbin Sapması",
+            f"±{abs_diff_t:.2f}" if pd.notna(abs_diff_t) else "—",
+            f"%{abs_diff_ea:.2f} EA" if pd.notna(abs_diff_ea) else "—",
+            "green" if (pd.notna(abs_diff_t) and abs_diff_t <= 0.5) else ("orange" if (pd.notna(abs_diff_t) and abs_diff_t <= 1.5) else "red"),
             subtitle=(
-                f"Mutlak sapma: ±{abs_diff_t:.2f} türbin (%{abs_diff_ea:.2f})"
-                if pd.notna(abs_diff_t)
+                f"Net yön (Gerç.−GÖP): {avg_diff_t:+.2f} türbin (%{avg_diff_ea:+.2f})"
+                if pd.notna(avg_diff_t)
                 else None
             ),
             info_text=(
-                "Üstteki sayı yönlü (net) ortalamadır: + ve − saatler birbirini götürür, GÖP'ün genel olarak "
-                "iyimser (eksi) mi kötümser (artı) mı girildiğini gösterir. "
-                "Alttaki 'Mutlak sapma' ise işaretlere bakmadan (|Gerç. − GÖP| ort.) her saat ortalama kaç türbin yanıldığınızı gösterir."
+                "Üstteki büyük sayı mutlak sapmadır (|Gerç. − GÖP| ort.): artı (+ fazla çalışan) ve "
+                "eksi (− eksik çalışan) saatler birbirini götürmez; her saat ortalama kaç türbin yanıldığınızı gösterir. "
+                "Alttaki 'Net yön' ise genel olarak GÖP'ü iyimser (−) mi yoksa kötümser (+) mı girdiğinizi gösterir."
             ),
         )
     with k5:
@@ -653,6 +653,7 @@ def _render_error_decomposition_tab(
     ea_dir_mwh = float(summary.get("ea_direct_impact_mwh") or 0.0)
     ea_dir_nmae = summary.get("ea_direct_impact_nmae_pct")
     ea_gap = float(summary.get("ea_gap_pp") or 0.0)
+    ea_abs_gap = float(summary.get("ea_abs_gap_pp") if summary.get("ea_abs_gap_pp") is not None else abs(ea_gap))
     maj_pct = float(summary.get("major_downtime_share_pct") or 0.0)
     yat_hrs = int(summary.get("yat_hours") or 0)
 
@@ -703,13 +704,15 @@ def _render_error_decomposition_tab(
         )
     with e5:
         render_metric_card(
-            "Çalışırlık Farkı (Gerçek − Plan)",
-            f"{ea_gap:+.2f} puan",
-            f"Duruşların %{maj_pct:.0f}'i majör arıza",
-            "orange" if ea_gap < -1.0 else "green",
+            "Mutlak Çalışırlık Sapması",
+            f"±{ea_abs_gap:.2f} puan",
+            f"Net yön: {ea_gap:+.2f} puan",
+            "green" if ea_abs_gap <= 2.0 else ("orange" if ea_abs_gap <= 5.0 else "red"),
+            subtitle=f"Duruşların %{maj_pct:.0f}'i majör arıza",
             info_text=(
-                "Tahmin yapılırken santralin yüzde kaçının çalışacağı varsayıldı, sahada gerçekten yüzde kaçı çalıştı? "
-                "Eksi değer, sahada planlanandan daha az türbinin çalışır durumda olduğunu gösterir."
+                "Üstteki sayı mutlak çalışırlık sapmasıdır (|Gerçek EA − Plan EA| ort.): artı ve eksi saatler "
+                "birbirini götürmez. Yanındaki 'Net yön' ise sahada planlanandan genel olarak daha mı az (−) "
+                "yoksa daha mı fazla (+) türbinin çalıştığını gösterir."
             ),
         )
 

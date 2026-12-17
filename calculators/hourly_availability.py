@@ -987,7 +987,8 @@ def decompose_gop_forecast_error(
                     "Saat": int(len(dg)),
                     "Ort. GÖP Türbin": round(float(dg["GÖP Türbin Sayısı"].mean()), 2),
                     "Ort. Gerç. Türbin": round(float(dg["Gerç. Emreamade Türbin"].mean()), 2),
-                    "Türbin Sapması": round(float((dg["Gerç. Emreamade Türbin"] - dg["GÖP Türbin Sayısı"]).mean()), 2),
+                    "Mutlak Türbin Sapması": round(float((dg["Gerç. Emreamade Türbin"] - dg["GÖP Türbin Sayısı"]).abs().mean()), 2),
+                    "Net Türbin Farkı": round(float((dg["Gerç. Emreamade Türbin"] - dg["GÖP Türbin Sayısı"]).mean()), 2),
                     "EA Doğrudan Etki (MWh/sa)": round(float(dg["EA Etki Farkı (MWh)"].abs().mean()), 2),
                     "Ham Hata (MWh/sa)": round(float(dg["|Ham Hata| (MWh)"].mean()), 2),
                     "EA-Düz. Hata (MWh/sa)": round(float(dg["|EA-Düz. Hata| (MWh)"].mean()), 2),
@@ -1017,6 +1018,7 @@ def decompose_gop_forecast_error(
         "avg_gop_ea_pct": round(float(valid_df["GÖP EA (%)"].mean()), 2),
         "avg_act_ea_pct": round(float(valid_df["Gerç. EA (%)"].mean()), 2),
         "ea_gap_pp": round(float(valid_df["Fark (EA Puan %)"].mean()), 2),
+        "ea_abs_gap_pp": round(float(valid_df["Fark (EA Puan %)"].abs().mean()), 2),
         "major_downtime_share_pct": round((maj_down_all / tot_down_all) * 100.0, 1) if tot_down_all > 0 else 0.0,
         "raw_mae_mwh": round(raw_mae_all, 2),
         "raw_mae_noyat_mwh": round(raw_mae_ny, 2),
@@ -1060,8 +1062,16 @@ def analyze_ea_schedule_profile(df_det: pd.DataFrame) -> Dict[str, object]:
     act_ea = pd.to_numeric(work.get("Gerç. EA (%)"), errors="coerce")
     gop_t = pd.to_numeric(work.get("GÖP Türbin Sayısı"), errors="coerce")
     act_t = pd.to_numeric(work.get("Gerç. Emreamade Türbin"), errors="coerce")
-    maj_d = pd.to_numeric(work.get("Majör Duruş Eşdeğeri"), errors="coerce").fillna(0.0)
-    oth_d = pd.to_numeric(work.get("Diğer Arıza/Bakım Eşdeğeri"), errors="coerce").fillna(0.0)
+    maj_d = (
+        pd.to_numeric(work["Majör Duruş Eşdeğeri"], errors="coerce").fillna(0.0)
+        if "Majör Duruş Eşdeğeri" in work.columns
+        else pd.Series(0.0, index=work.index)
+    )
+    oth_d = (
+        pd.to_numeric(work["Diğer Arıza/Bakım Eşdeğeri"], errors="coerce").fillna(0.0)
+        if "Diğer Arıza/Bakım Eşdeğeri" in work.columns
+        else pd.Series(0.0, index=work.index)
+    )
 
     has_pair = work["Timestamp"].notna() & gop_ea.notna() & act_ea.notna() & gop_t.notna() & act_t.notna()
     anom_mask = has_pair & ((gop_ea > 100.5) | (gop_ea < 0.0))
@@ -1105,7 +1115,8 @@ def analyze_ea_schedule_profile(df_det: pd.DataFrame) -> Dict[str, object]:
                     "EA Farkı (Gerç.−GÖP)": round(float((g["act_ea"] - g["gop_ea"]).mean()), 2),
                     "Ort. GÖP Türbin": round(float(g["gop_t"].mean()), 2),
                     "Ort. Gerç. Türbin": round(float(g["act_t"].mean()), 2),
-                    "Türbin Sapması": round(float((g["act_t"] - g["gop_t"]).mean()), 2),
+                    "Mutlak Türbin Sapması": round(float((g["act_t"] - g["gop_t"]).abs().mean()), 2),
+                    "Net Türbin Farkı": round(float((g["act_t"] - g["gop_t"]).mean()), 2),
                     "Majör Duruş (Adet)": round(float(g["maj_d"].mean()), 2),
                     "Rutin Arıza/Bakım (Adet)": round(float(g["oth_d"].mean()), 2),
                 }
