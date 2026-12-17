@@ -43,12 +43,12 @@ def test_hybrid_res_priority_dispatch_uses_license_143_5_mw():
 
 
 def test_combine_saros_ab_gti_weights_74_and_20_mwp():
-    """Saros_A (74 MWp) + Saros_B (20 MWp) ayrı ışınımlar toplanıp 84.76 MW AC ile sınırlandırılmalı."""
+    """DM-1 (Tali TM, 20.50 MWp) + DM-2..5 (Ana Trafo, 73.45 MWp) ayrı ışınımlar toplanıp 84.76 MW AC ile sınırlanmalı."""
     ts = pd.date_range("2026-07-15 12:00:00", periods=2, freq="h")
-    df_a = pd.DataFrame({"Timestamp": ts, "gti_wm2": [900.0, 0.0], "ghi_wm2": [850.0, 0.0], "temp_c": [25.0, 18.0], "cloud_pct": [5.0, 0.0]})
-    df_b = pd.DataFrame({"Timestamp": ts, "gti_wm2": [500.0, 0.0], "ghi_wm2": [450.0, 0.0], "temp_c": [25.0, 18.0], "cloud_pct": [40.0, 0.0]})
-    out = _combine_saros_ab_gti(df_a, df_b, pr=0.84)
+    df_dm1 = pd.DataFrame({"Timestamp": ts, "gti_wm2": [500.0, 0.0], "ghi_wm2": [450.0, 0.0], "temp_c": [25.0, 18.0], "cloud_pct": [40.0, 0.0]})
+    df_ana = pd.DataFrame({"Timestamp": ts, "gti_wm2": [900.0, 0.0], "ghi_wm2": [850.0, 0.0], "temp_c": [25.0, 18.0], "cloud_pct": [5.0, 0.0]})
+    out = _combine_saros_ab_gti(df_dm1, df_ana, pr=0.84)
     assert len(out) == 2
-    assert out.loc[0, "ges_a_mw"] > out.loc[0, "ges_b_mw"] * 4.0
-    assert abs(out.loc[0, "ges_pot_mw"] - (out.loc[0, "ges_a_mw"] + out.loc[0, "ges_b_mw"])) < 0.05
+    assert out.loc[0, "ges_ana_mw"] > out.loc[0, "ges_dm1_mw"] * 4.0
+    assert abs(out.loc[0, "ges_pot_mw"] - (out.loc[0, "ges_ana_mw"] + out.loc[0, "ges_dm1_mw"])) < 0.05
     assert out.loc[1, "ges_pot_mw"] == 0.0

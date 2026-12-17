@@ -2,23 +2,28 @@
 """
 Saros Hibrit GES (Güneş Enerji Santrali) Fizik Tabanlı Tahmin & Potansiyel Servisi
 ===================================================================================
-- Resmi Saha Envanteri (Saros_A_GES + Saros_B_GES):
-    * Saros_A_GES : 40.082116 N, 26.662755 E | 74.00 MWp DC
-    * Saros_B_GES : 40.067410 N, 26.818182 E | 20.00 MWp DC
-    * Toplam DC   : 94.00 MWp | Toplam İnverter AC Çıkışı: 84.76 MW AC
-- Panel Fizik Modeli (Phono Solar PS555M8H-24/TH — 555 W Monokristal PERC):
-    * NOCT = 45 °C, gamma_Pmax = -0.35 %/°C, Yön: Güney (azimuth = 0°), Eğim: 30°
-- Hibrit Lisans Kuralı (RES Öncelikli):
-    * Normal operasyon tavanı Lisans Gücü (143.5 MW)'dir (SKA 138 MW yalnızca arızi
-      şebeke kısıntısı geldiğinde geçerlidir, sürekli tavan olarak alınmaz).
-    * RES öncelikli olduğu için:
-        GES_Verilebilir = min(GES_Potansiyel, max(0, 143.5 - RES_Tahmin))
-        GES_Kirpilan    = GES_Potansiyel - GES_Verilebilir
+- Resmi DM / TM Envanteri (ITRF96 3° TM, CM=27°E → WGS84):
+    * DM-1 (Tali TM — 2. Trafo, TM-1..4) : 40.104275°N, 26.659073°E | 20.50 MWp DC (36.936 × 555 Wp)
+    * DM-2..5 (Ana Trafo, TM-5..18)      : 40.063192°N, 26.756710°E | 73.45 MWp DC (DM-2: 26.11, DM-3: 21.05, DM-4: 21.05, DM-5: 5.23)
+    * Toplam DC : 93.94814 MWp (55.508 × 550 Wp + 114.268 × 555 Wp = 169.776 panel)
+    * Toplam AC : 84.76 MW AC (18 TM inverter çıkışı toplamı)
+- Panel Fizik Modeli (Phono Solar PS555M8H-24/TH — 550/555 W Monokristal PERC):
+    * NOCT = 45 °C, gamma_Pmax = -0.35 %/°C, Yön: Güney (azimuth = 0°), Eğim: 30° (25–35°)
+- Kırpılmamış (Unclipped) PR Kalibrasyonu:
+    * OSOS tek başına GES potansiyelini göstermez (RES öncelikli hibrit kırpılması nedeniyle).
+    * Model, üretimi OSOS'tan değil doğrudan Open-Meteo eğik ışınımı (GTI) + panel fiziğinden üretir.
+    * EPİAŞ `Solar_MWh` yalnızca PR (kablo/kirlenme/trafo kayıp faktörü) kalibrasyonu için ve
+      YALNIZCA 4 filtreden geçen kırpılmamış saatlerde kullanılır:
+        1) Toplam Üretim (RES+GES) < 110 MW (143.5 MW tavanından uzak),
+        2) Resmi YAT/Curtailment/SKA penceresi DIŞINDA,
+        3) Güneşli & açık saatler (GTI >= 250 W/m², Bulut <= %30),
+        4) Üst sağlıklı çeyrek/medyan (Q75, fiziksel [0.72, 0.90] sınırında).
 """
 from __future__ import annotations
 
 import datetime
 import logging
+import os
 from typing import Dict, List, Optional, Tuple
 
 import numpy as np
@@ -29,17 +34,42 @@ from infrastructure.cache import safe_cache_data
 
 logger = logging.getLogger(__name__)
 
-# Resmi Saros GES teknik parametreleri
-SAROS_GES_SITES: List[Dict[str, float | str]] = [
-    {"name": "Saros_A_GES", "lat": 40.082116, "lon": 26.662755, "dc_mwp": 74.00},
-    {"name": "Saros_B_GES", "lat": 40.067410, "lon": 26.818182, "dc_mwp": 20.00},
+# Resmi Saros GES DM-TM envanteri (ITRF96 3° TM -> WGS84)
+SAROS_GES_DM_TABLE: List[Dict[str, float | str | int]] = [
+    {"dm": "DM-1", "trafo": "Tali TM (2. Trafo)", "tms": "TM-1..4", "p550": 0, "p555": 36936, "dc_mwp": 20.49948},
+    {"dm": "DM-2", "trafo": "Ana Trafo", "tms": "TM-5..9", "p550": 0, "p555": 47088, "dc_mwp": 26.13384},
+    {"dm": "DM-3", "trafo": "Ana Trafo", "tms": "TM-10..13", "p550": 9504, "p555": 28512, "dc_mwp": 21.05136},
+    {"dm": "DM-4", "trafo": "Ana Trafo", "tms": "TM-14..17", "p550": 36500, "p555": 1732, "dc_mwp": 21.03626},
+    {"dm": "DM-5", "trafo": "Ana Trafo", "tms": "TM-18", "p550": 9504, "p555": 0, "dc_mwp": 5.22720},
 ]
-SAROS_GES_TOTAL_DC_MWP: float = 94.00
+
+# İki ana coğrafi referans grubu (Tali TM DM-1 ve Ana Trafo DM-2..5)
+SAROS_GES_SITES: List[Dict[str, float | str]] = [
+    {
+        "name": "DM-1 (Tali TM · TM-1..4)",
+        "short": "DM-1",
+        "lat": 40.104275,
+        "lon": 26.659073,
+        "utm_y": 470931.22874781,
+        "utm_x": 4441162.9949162,
+        "dc_mwp": 20.49948,
+    },
+    {
+        "name": "DM-2..5 (Ana Trafo · TM-5..18)",
+        "short": "DM-2..5",
+        "lat": 40.063192,
+        "lon": 26.756710,
+        "utm_y": 479243.66231998,
+        "utm_x": 4436573.92661493,
+        "dc_mwp": 73.44866,
+    },
+]
+SAROS_GES_TOTAL_DC_MWP: float = 93.94814
 SAROS_GES_AC_LIMIT_MW: float = 84.76
 SAROS_HYBRID_LICENSE_MW: float = 143.50
 
-# Phono Solar PS555M8H-24/TH panel fizik sabitleri
-PANEL_MODEL_NAME: str = "Phono Solar PS555M8H-24/TH (555W)"
+# Phono Solar PS555M8H-24/TH (550/555W) panel fizik sabitleri
+PANEL_MODEL_NAME: str = "Phono Solar PS555M8H-24/TH (550/555W)"
 PANEL_NOCT_C: float = 45.0
 PANEL_TEMP_COEFF_PER_C: float = -0.0035  # -0.35 %/°C
 DEFAULT_TILT_DEG: float = 30.0
@@ -50,6 +80,20 @@ DEFAULT_PR: float = 0.84
 def is_saros_plant(plant_id: str) -> bool:
     """Seçili santralin Saros hibrit santrali olup olmadığını döner."""
     return "saros" in str(plant_id or "").lower()
+
+
+def _resolve_ssl_verify():
+    """Projenin merkezi SSL yapılandırmasını (`config.settings` + `REQUESTS_CA_BUNDLE`) döner."""
+    try:
+        from config.settings import settings
+
+        ssl_verify = getattr(settings, "ssl_verify", True)
+    except Exception:
+        ssl_verify = True
+    ca_bundle = os.getenv("REQUESTS_CA_BUNDLE") or os.getenv("CURL_CA_BUNDLE")
+    if ca_bundle and os.path.exists(ca_bundle):
+        return ca_bundle
+    return ssl_verify
 
 
 def compute_pv_ac_power_mw(
@@ -137,7 +181,7 @@ def _fetch_open_meteo_gti_single(
             "timezone": "Europe/Istanbul",
         }
 
-    resp = requests.get(url, params=params, timeout=15)
+    resp = requests.get(url, params=params, timeout=(6, 15), verify=_resolve_ssl_verify())
     resp.raise_for_status()
     payload = resp.json() or {}
     hr = payload.get("hourly") or {}
@@ -155,70 +199,82 @@ def _fetch_open_meteo_gti_single(
     ).dropna(subset=["Timestamp"])
 
 
-def _combine_saros_ab_gti(
-    df_a: pd.DataFrame,
-    df_b: pd.DataFrame,
+def _combine_saros_dm_gti(
+    df_dm1: pd.DataFrame,
+    df_ana: pd.DataFrame,
     pr: float = DEFAULT_PR,
 ) -> pd.DataFrame:
-    """Saros_A_GES (74 MWp) ve Saros_B_GES (20 MWp) ışınımlarını ayrı ayrı hesaplayıp AC tavanında toplar."""
-    if df_a.empty and df_b.empty:
+    """
+    DM-1 (Tali TM, 20.50 MWp) ve DM-2..5 (Ana Trafo, 73.45 MWp) ışınımlarını
+    ayrı ayrı hesaplayıp 84.76 MW AC inverter tavanında toplar.
+    """
+    dc_1 = float(SAROS_GES_SITES[0]["dc_mwp"])
+    dc_2 = float(SAROS_GES_SITES[1]["dc_mwp"])
+    dc_tot = dc_1 + dc_2
+    w1, w2 = dc_1 / dc_tot, dc_2 / dc_tot
+    ac_1 = SAROS_GES_AC_LIMIT_MW * w1
+    ac_2 = SAROS_GES_AC_LIMIT_MW * w2
+
+    if df_dm1.empty and df_ana.empty:
         return pd.DataFrame()
-    if df_b.empty:
-        base = df_a.copy()
+    if df_ana.empty:
+        base = df_dm1.copy()
         p_tot = compute_pv_ac_power_mw(
             base["gti_wm2"].to_numpy(), base["temp_c"].to_numpy(),
-            dc_mwp=SAROS_GES_TOTAL_DC_MWP, ac_limit_mw=SAROS_GES_AC_LIMIT_MW, pr=pr,
+            dc_mwp=dc_tot, ac_limit_mw=SAROS_GES_AC_LIMIT_MW, pr=pr,
         )
-        base["ges_a_mw"] = np.round(p_tot * (74.0 / 94.0), 2)
-        base["ges_b_mw"] = np.round(p_tot * (20.0 / 94.0), 2)
+        base["ges_dm1_mw"] = np.round(p_tot * w1, 2)
+        base["ges_ana_mw"] = np.round(p_tot * w2, 2)
         base["ges_pot_mw"] = np.round(p_tot, 2)
         return base
 
-    m = df_a.merge(df_b, on="Timestamp", how="inner", suffixes=("_a", "_b"))
+    m = df_dm1.merge(df_ana, on="Timestamp", how="inner", suffixes=("_1", "_2"))
     if m.empty:
         return pd.DataFrame()
 
-    # Her alt sahanın kendi DC kapasitesi ve oransal AC çıkışı
-    ac_a = SAROS_GES_AC_LIMIT_MW * (74.0 / 94.0)
-    ac_b = SAROS_GES_AC_LIMIT_MW * (20.0 / 94.0)
-    p_a = compute_pv_ac_power_mw(m["gti_wm2_a"].to_numpy(), m["temp_c_a"].to_numpy(), dc_mwp=74.0, ac_limit_mw=ac_a, pr=pr)
-    p_b = compute_pv_ac_power_mw(m["gti_wm2_b"].to_numpy(), m["temp_c_b"].to_numpy(), dc_mwp=20.0, ac_limit_mw=ac_b, pr=pr)
-    p_tot = np.clip(p_a + p_b, 0.0, SAROS_GES_AC_LIMIT_MW)
+    p_1 = compute_pv_ac_power_mw(m["gti_wm2_1"].to_numpy(), m["temp_c_1"].to_numpy(), dc_mwp=dc_1, ac_limit_mw=ac_1, pr=pr)
+    p_2 = compute_pv_ac_power_mw(m["gti_wm2_2"].to_numpy(), m["temp_c_2"].to_numpy(), dc_mwp=dc_2, ac_limit_mw=ac_2, pr=pr)
+    p_tot = np.clip(p_1 + p_2, 0.0, SAROS_GES_AC_LIMIT_MW)
 
-    w_a, w_b = 74.0 / 94.0, 20.0 / 94.0
     return pd.DataFrame(
         {
             "Timestamp": m["Timestamp"],
-            "gti_wm2": np.round(m["gti_wm2_a"] * w_a + m["gti_wm2_b"] * w_b, 1),
-            "ghi_wm2": np.round(m["ghi_wm2_a"] * w_a + m["ghi_wm2_b"] * w_b, 1),
-            "temp_c": np.round(m["temp_c_a"] * w_a + m["temp_c_b"] * w_b, 1),
-            "cloud_pct": np.round(m["cloud_pct_a"] * w_a + m["cloud_pct_b"] * w_b, 1),
-            "ges_a_mw": np.round(p_a, 2),
-            "ges_b_mw": np.round(p_b, 2),
+            "gti_wm2": np.round(m["gti_wm2_1"] * w1 + m["gti_wm2_2"] * w2, 1),
+            "ghi_wm2": np.round(m["ghi_wm2_1"] * w1 + m["ghi_wm2_2"] * w2, 1),
+            "temp_c": np.round(m["temp_c_1"] * w1 + m["temp_c_2"] * w2, 1),
+            "cloud_pct": np.round(m["cloud_pct_1"] * w1 + m["cloud_pct_2"] * w2, 1),
+            "ges_dm1_mw": np.round(p_1, 2),
+            "ges_ana_mw": np.round(p_2, 2),
             "ges_pot_mw": np.round(p_tot, 2),
         }
     )
 
 
+# Geriye dönük takma ad
+_combine_saros_ab_gti = _combine_saros_dm_gti
+
+
 @safe_cache_data(ttl=21600, max_entries=4, show_spinner=False)
 def calibrate_saros_ges_pr_cached(tilt_deg: float = DEFAULT_TILT_DEG) -> Dict[str, object]:
     """
-    Son 45 günün kırpılmamış (unclipped: `Generation_MWh < 115 MW` ve `Solar_MWh >= 5 MWh`)
-    EPİAŞ Saros GES saatlerini Open-Meteo Archive GTI ile kıyaslayıp ampirik Performans Oranı (PR)
-    kalibre eder. RES'in GES'i kıstığı saatler eğitime kesinlikle alınmaz.
-    Ağ hatasında güvenli fiziksel sabit `DEFAULT_PR = 0.84` döner.
+    Son 45 günün KESİNLİKLE kırpılmamış (`Toplam < 110 MW`, resmi YAT/Curtailment dışı,
+    açık gökyüzü `Bulut <= %30`, `GTI >= 250 W/m²`) EPİAŞ saatlerinden yalnızca saha kayıp
+    katsayısını (`PR`) kalibre eder.
+    RES önceliğiyle kırpılmış veya kısıntılı saatler eğitime asla alınmaz.
+    Ağ/API erişilemezse güvenli fiziksel standart `DEFAULT_PR = 0.84` döner.
     """
     fallback = {
         "pr": DEFAULT_PR,
         "calibrated": False,
         "sample_hours": 0,
         "mae_mw": None,
-        "note": f"Fiziksel standart PR ({DEFAULT_PR:.2f}) kullanıldı",
+        "note": f"Fiziksel standart PR ({DEFAULT_PR:.2f}) kullanıldı (doğrudan GTI + panel fiziği)",
     }
     try:
         from config.data_paths import oku_ortak
+        from loaders.metadata_loader import load_curtailment_intervals
+        from calculators.hourly_availability import _yat_hour_flags
         from services.hourly_availability_service import _load_epias_hourly_for_plant_cached
-        import os
 
         ep_path = str(oku_ortak("epias_realtime_generation.parquet"))
         if not os.path.exists(ep_path):
@@ -232,41 +288,52 @@ def calibrate_saros_ges_pr_cached(tilt_deg: float = DEFAULT_TILT_DEG) -> Dict[st
         max_dt = df_ep["Timestamp"].max()
         if pd.isna(max_dt):
             return fallback
-        # Open-Meteo archive son 5 gün gecikmeli olabilir; güvenli pencere: [max-50d, max-5d]
         end_d = (max_dt - pd.Timedelta(days=5)).date()
         start_d = (max_dt - pd.Timedelta(days=50)).date()
+
         sub = df_ep.loc[
             (df_ep["Timestamp"].dt.date >= start_d)
             & (df_ep["Timestamp"].dt.date <= end_d)
             & (df_ep["Gerç. Güneş (MWh)"] >= 5.0)
-            & (df_ep["Gerç. Üretim (MWh)"] < 115.0)  # RES öncelikli hibrit kırpılması olmayan saatler!
+            & (df_ep["Gerç. Üretim (MWh)"] < 110.0)  # 143.5 MW lisans tavanından >= 33.5 MW uzak!
         ].copy()
-        if len(sub) < 20:
+        if len(sub) < 15:
+            return fallback
+
+        # Resmi YAT / Enerji Ticaret / SKA kısıntı saatlerini de dışla
+        try:
+            curt_ivs = load_curtailment_intervals("9 - Saros WPP")
+            if curt_ivs:
+                is_curt = _yat_hour_flags(sub["Timestamp"], curt_ivs)
+                sub = sub.loc[~is_curt].copy()
+        except Exception:
+            pass
+        if len(sub) < 12:
             return fallback
 
         s_str, e_str = start_d.strftime("%Y-%m-%d"), end_d.strftime("%Y-%m-%d")
-        df_a = _fetch_open_meteo_gti_single(
+        df_1 = _fetch_open_meteo_gti_single(
             float(SAROS_GES_SITES[0]["lat"]), float(SAROS_GES_SITES[0]["lon"]),
             tilt_deg=tilt_deg, azimuth_deg=DEFAULT_AZIMUTH_DEG, start_date=s_str, end_date=e_str,
         )
-        df_b = _fetch_open_meteo_gti_single(
+        df_2 = _fetch_open_meteo_gti_single(
             float(SAROS_GES_SITES[1]["lat"]), float(SAROS_GES_SITES[1]["lon"]),
             tilt_deg=tilt_deg, azimuth_deg=DEFAULT_AZIMUTH_DEG, start_date=s_str, end_date=e_str,
         )
-        df_base = _combine_saros_ab_gti(df_a, df_b, pr=1.0)
+        df_base = _combine_saros_dm_gti(df_1, df_2, pr=1.0)
         if df_base.empty:
             return fallback
 
         m = sub.merge(df_base, on="Timestamp", how="inner")
-        # Sadece açık/az bulutlu (cloud_pct <= 35) ve güçlü ışınımlı (gti >= 200) saatlerle temiz PR kalibrasyonu
-        m_clean = m.loc[(m["gti_wm2"] >= 200.0) & (m["cloud_pct"] <= 35.0) & (m["ges_pot_mw"] > 5.0)]
-        if len(m_clean) < 12:
-            m_clean = m.loc[(m["gti_wm2"] >= 150.0) & (m["ges_pot_mw"] > 5.0)]
+        m_clean = m.loc[(m["gti_wm2"] >= 250.0) & (m["cloud_pct"] <= 30.0) & (m["ges_pot_mw"] > 8.0)]
+        if len(m_clean) < 10:
+            m_clean = m.loc[(m["gti_wm2"] >= 180.0) & (m["ges_pot_mw"] > 8.0)]
         if len(m_clean) < 10:
             return fallback
 
+        # Gizli/kısmi inverter kısıntıları PR'yi aşağı çekmesin diye üst sağlıklı çeyrek (75. yüzdelik) kullanılır
         ratios = m_clean["Gerç. Güneş (MWh)"].to_numpy(dtype=float) / m_clean["ges_pot_mw"].to_numpy(dtype=float)
-        pr_est = float(np.clip(np.median(ratios), 0.70, 0.92))
+        pr_est = float(np.clip(np.percentile(ratios, 75), 0.72, 0.90))
         pred = np.clip(m_clean["ges_pot_mw"].to_numpy(dtype=float) * pr_est, 0.0, SAROS_GES_AC_LIMIT_MW)
         mae = float(np.mean(np.abs(pred - m_clean["Gerç. Güneş (MWh)"].to_numpy(dtype=float))))
         return {
@@ -274,7 +341,10 @@ def calibrate_saros_ges_pr_cached(tilt_deg: float = DEFAULT_TILT_DEG) -> Dict[st
             "calibrated": True,
             "sample_hours": int(len(m_clean)),
             "mae_mw": round(mae, 2),
-            "note": f"Son 45 günün kırpılmamış {len(m_clean)} açık saatinden kalibre edildi (PR={pr_est:.2f}, MAE={mae:.1f} MW)",
+            "note": (
+                f"Son 45 günün kırpılmamış ve kısıntısız {len(m_clean)} açık saatinden (Toplam < 110 MW, Q75) "
+                f"kalibre edildi (PR={pr_est:.2f}, MAE={mae:.1f} MW)"
+            ),
         }
     except Exception as exc:
         logger.debug("Saros GES PR kalibrasyonu atlandı, fiziksel PR kullanılıyor: %s", exc)
@@ -286,19 +356,19 @@ def fetch_saros_ges_forecast(
     days: int = 7,
     tilt_deg: float = DEFAULT_TILT_DEG,
 ) -> Tuple[pd.DataFrame, Dict[str, object]]:
-    """Saros_A_GES + Saros_B_GES için 1–7 günlük saatlik GES potansiyel tahminini döner."""
+    """DM-1 (Tali TM) + DM-2..5 (Ana Trafo) için 1–7 günlük saatlik GES potansiyel tahminini döner."""
     cal = calibrate_saros_ges_pr_cached(tilt_deg=tilt_deg)
     pr = float(cal.get("pr") or DEFAULT_PR)
     try:
-        df_a = _fetch_open_meteo_gti_single(
+        df_1 = _fetch_open_meteo_gti_single(
             float(SAROS_GES_SITES[0]["lat"]), float(SAROS_GES_SITES[0]["lon"]),
             tilt_deg=tilt_deg, azimuth_deg=DEFAULT_AZIMUTH_DEG, forecast_days=days,
         )
-        df_b = _fetch_open_meteo_gti_single(
+        df_2 = _fetch_open_meteo_gti_single(
             float(SAROS_GES_SITES[1]["lat"]), float(SAROS_GES_SITES[1]["lon"]),
             tilt_deg=tilt_deg, azimuth_deg=DEFAULT_AZIMUTH_DEG, forecast_days=days,
         )
-        df_out = _combine_saros_ab_gti(df_a, df_b, pr=pr)
+        df_out = _combine_saros_dm_gti(df_1, df_2, pr=pr)
         return df_out, cal
     except Exception as exc:
         logger.warning("Saros GES Open-Meteo tahmini çekilemedi: %s", exc)
@@ -321,38 +391,37 @@ def estimate_saros_ges_potential_for_hour(
     pr = float(cal.get("pr") or DEFAULT_PR)
     try:
         if t_ts.date() >= today - datetime.timedelta(days=5):
-            # Son 5 gün ve ileri tarihler için forecast endpoint'i (past_days desteği yerine forecast + archive fallback)
-            df_a = _fetch_open_meteo_gti_single(
+            df_1 = _fetch_open_meteo_gti_single(
                 float(SAROS_GES_SITES[0]["lat"]), float(SAROS_GES_SITES[0]["lon"]),
                 tilt_deg=tilt_deg, azimuth_deg=DEFAULT_AZIMUTH_DEG, forecast_days=3,
             )
-            df_b = _fetch_open_meteo_gti_single(
+            df_2 = _fetch_open_meteo_gti_single(
                 float(SAROS_GES_SITES[1]["lat"]), float(SAROS_GES_SITES[1]["lon"]),
                 tilt_deg=tilt_deg, azimuth_deg=DEFAULT_AZIMUTH_DEG, forecast_days=3,
             )
-            df_c = _combine_saros_ab_gti(df_a, df_b, pr=pr)
+            df_c = _combine_saros_dm_gti(df_1, df_2, pr=pr)
             hit = df_c.loc[df_c["Timestamp"] == t_ts] if not df_c.empty else pd.DataFrame()
             if hit.empty:
-                df_a = _fetch_open_meteo_gti_single(
+                df_1 = _fetch_open_meteo_gti_single(
                     float(SAROS_GES_SITES[0]["lat"]), float(SAROS_GES_SITES[0]["lon"]),
                     tilt_deg=tilt_deg, azimuth_deg=DEFAULT_AZIMUTH_DEG, start_date=d_str, end_date=d_str,
                 )
-                df_b = _fetch_open_meteo_gti_single(
+                df_2 = _fetch_open_meteo_gti_single(
                     float(SAROS_GES_SITES[1]["lat"]), float(SAROS_GES_SITES[1]["lon"]),
                     tilt_deg=tilt_deg, azimuth_deg=DEFAULT_AZIMUTH_DEG, start_date=d_str, end_date=d_str,
                 )
-                df_c = _combine_saros_ab_gti(df_a, df_b, pr=pr)
+                df_c = _combine_saros_dm_gti(df_1, df_2, pr=pr)
                 hit = df_c.loc[df_c["Timestamp"] == t_ts] if not df_c.empty else pd.DataFrame()
         else:
-            df_a = _fetch_open_meteo_gti_single(
+            df_1 = _fetch_open_meteo_gti_single(
                 float(SAROS_GES_SITES[0]["lat"]), float(SAROS_GES_SITES[0]["lon"]),
                 tilt_deg=tilt_deg, azimuth_deg=DEFAULT_AZIMUTH_DEG, start_date=d_str, end_date=d_str,
             )
-            df_b = _fetch_open_meteo_gti_single(
+            df_2 = _fetch_open_meteo_gti_single(
                 float(SAROS_GES_SITES[1]["lat"]), float(SAROS_GES_SITES[1]["lon"]),
                 tilt_deg=tilt_deg, azimuth_deg=DEFAULT_AZIMUTH_DEG, start_date=d_str, end_date=d_str,
             )
-            df_c = _combine_saros_ab_gti(df_a, df_b, pr=pr)
+            df_c = _combine_saros_dm_gti(df_1, df_2, pr=pr)
             hit = df_c.loc[df_c["Timestamp"] == t_ts] if not df_c.empty else pd.DataFrame()
 
         if not hit.empty:
@@ -365,8 +434,8 @@ def estimate_saros_ges_potential_for_hour(
                 "pr": pr,
                 "note": (
                     f"Open-Meteo GTI Tahmini GES Potansiyeli: {float(r['ges_pot_mw']):.1f} MW "
-                    f"(GTI={float(r['gti_wm2']):.0f} W/m², Bulut=%{float(r['cloud_pct']):.0f} — "
-                    f"parçalı bulutlulukta ±10–20 MW sapabilir, SCADA'dan teyit ediniz)"
+                    f"(DM-1: {float(r['ges_dm1_mw']):.1f} + Ana TM: {float(r['ges_ana_mw']):.1f} MW · "
+                    f"GTI={float(r['gti_wm2']):.0f} W/m², Bulut=%{float(r['cloud_pct']):.0f})"
                 ),
             }
     except Exception as exc:

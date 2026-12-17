@@ -39,8 +39,9 @@ def render_saros_ges_forecast_tab(
     c_set1, c_set2 = st.columns([2.6, 1.0])
     with c_set1:
         st.caption(
-            f"**Saha Envanteri:** `Saros_A_GES` (`74.0 MWp`, `40.082°N, 26.663°E`) + "
-            f"`Saros_B_GES` (`20.0 MWp`, `40.067°N, 26.818°E`) = **`{SAROS_GES_TOTAL_DC_MWP:.0f} MWp DC`** / "
+            f"**Resmi DM/TM Envanteri:** `DM-1 (Tali TM · TM-1..4)`: **`20.50 MWp`** (`40.104°N, 26.659°E`) + "
+            f"`DM-2..5 (Ana Trafo · TM-5..18)`: **`73.45 MWp`** (`40.063°N, 26.757°E`) = "
+            f"**`{SAROS_GES_TOTAL_DC_MWP:.2f} MWp DC`** (`55.508×550W + 114.268×555W`) / "
             f"**`{SAROS_GES_AC_LIMIT_MW:.2f} MW AC`** inverter çıkışı · Panel: **`{PANEL_MODEL_NAME}`** (Güney yönelim)."
         )
     with c_set2:
@@ -63,9 +64,10 @@ def render_saros_ges_forecast_tab(
         return
 
     st.info(
-        f"🧠 **Kalibrasyon & Gerçekçilik Notu:** {cal_info.get('note', '')}. "
-        f"Eğitimde yalnızca RES'in GES'i kırmadığı saatler (`Toplam < 115 MW`) kullanılır. "
-        f"Açık günlerde ~%90–95 isabet beklenirken, parçalı bulutlu saatlerde lokal bulut geçişleri nedeniyle ±10–20 MW sapma olabilir."
+        f"🧠 **Fiziksel Model & Kalibrasyon Notu:** {cal_info.get('note', '')}. "
+        f"GES potansiyeli **OSOS'tan değil**, doğrudan Open-Meteo eğik yüzey ışınımı (`GTI`) + panel fiziğinden üretilir; "
+        f"böylece RES önceliği nedeniyle OSOS'a 10 MW yansıyan bir saatte bile gerçek GES potansiyeli (örn. 80 MW) doğru görünür. "
+        f"PR kalibrasyonunda ise yalnızca kırpılmamış (`Toplam < 110 MW`), YAT/kısıntısız açık saatler (Q75) kullanılır."
     )
 
     # RES tahmin serisi ile saatlik zaman eşleştirmesi
@@ -190,14 +192,14 @@ def render_saros_ges_forecast_tab(
     )
     st.plotly_chart(fig, width="stretch")
 
-    # ── GRAFİK 2: SAROS_A_GES vs SAROS_B_GES + BULUTLULUK ──
+    # ── GRAFİK 2: DM-1 (TALİ TM) vs DM-2..5 (ANA TRAFO) + BULUTLULUK ──
     fig_ab = make_subplots(specs=[[{"secondary_y": True}]])
     fig_ab.add_trace(
         go.Scatter(
             x=merged["Timestamp"],
-            y=merged["ges_a_mw"],
+            y=merged["ges_ana_mw"],
             mode="lines",
-            name="Saros_A_GES (74 MWp)",
+            name="DM-2..5 Ana Trafo (73.45 MWp)",
             line=dict(color="#ea580c", width=2.2),
         ),
         secondary_y=False,
@@ -205,9 +207,9 @@ def render_saros_ges_forecast_tab(
     fig_ab.add_trace(
         go.Scatter(
             x=merged["Timestamp"],
-            y=merged["ges_b_mw"],
+            y=merged["ges_dm1_mw"],
             mode="lines",
-            name="Saros_B_GES (20 MWp)",
+            name="DM-1 Tali TM (20.50 MWp)",
             line=dict(color="#eab308", width=2.0, dash="dot"),
         ),
         secondary_y=False,
@@ -222,7 +224,7 @@ def render_saros_ges_forecast_tab(
         secondary_y=True,
     )
     fig_ab.update_layout(
-        title="Saros_A_GES vs. Saros_B_GES Saf Potansiyel & Bulutluluk (%)",
+        title="DM-2..5 (Ana Trafo · 73.45 MWp) vs. DM-1 (Tali TM · 20.50 MWp) Saf Potansiyel & Bulutluluk",
         height=310,
         hovermode="x unified",
         legend=dict(orientation="h", yanchor="bottom", y=1.02, xanchor="center", x=0.5),
@@ -240,8 +242,8 @@ def render_saros_ges_forecast_tab(
             "GES Verilebilir (MW)",
             "GES Kırpılan (MW)",
             "Hibrit Toplam (MW)",
-            "ges_a_mw",
-            "ges_b_mw",
+            "ges_ana_mw",
+            "ges_dm1_mw",
             "gti_wm2",
             "cloud_pct",
             "temp_c",
@@ -249,8 +251,8 @@ def render_saros_ges_forecast_tab(
         disp_df = merged[show_cols].rename(
             columns={
                 "Timestamp": "Tarih / Saat",
-                "ges_a_mw": "Saros_A GES (MW)",
-                "ges_b_mw": "Saros_B GES (MW)",
+                "ges_ana_mw": "DM-2..5 Ana TM (MW)",
+                "ges_dm1_mw": "DM-1 Tali TM (MW)",
                 "gti_wm2": "Işınım GTI (W/m²)",
                 "cloud_pct": "Bulut (%)",
                 "temp_c": "Sıcaklık (°C)",
