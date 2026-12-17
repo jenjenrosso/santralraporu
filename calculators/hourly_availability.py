@@ -161,7 +161,8 @@ def _is_contextual_yat_candidate_mask(ev: pd.DataFrame) -> np.ndarray:
     # Yalnızca uzaktan durdurma / harici kısıtlama / operasyonel durdurma imzaları
     pat = (
         r"stop by opc|pause over rcs|remote stop|remote pow|curtail|external|teias|teiaş|"
-        r"demand to stop|utility|owner|dispatch|power limit|setpoint|stop by operator"
+        r"demand to stop|utility|owner|dispatch|power limit|limiting active power|setpoint|"
+        r"stop by operator|customer stop"
     )
     cand = combined.str.contains(pat, regex=True, na=False).to_numpy(dtype=bool)
     # Gerçek şebeke arızaları (voltaj/frekans hatası) veya yarasa/kuş hariç

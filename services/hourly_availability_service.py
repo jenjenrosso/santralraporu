@@ -172,6 +172,62 @@ def build_hourly_availability_report(
     return df_merged, total_turbines
 
 
+def load_curtailment_intervals_for_window(
+    plant_id: str,
+    start_date: datetime.date,
+    end_date: datetime.date,
+    merge_gap_seconds: int = 65,
+) -> list[tuple[pd.Timestamp, pd.Timestamp]]:
+    """Seçili santral ve tarih penceresindeki resmi YAT/kısıntı aralıklarını döndürür.
+
+    Bitişik veya `:59 -> :00` (<= 65 sn) ardışık saat dilimleri grafik performansı ve
+    görsel temizlik için tek sürekli bant halinde birleştirilir.
+    """
+    try:
+        from loaders.metadata_loader import load_curtailment_intervals
+
+        raw_ivs = load_curtailment_intervals(plant_id) or []
+    except Exception:
+        return []
+
+    t0 = pd.Timestamp(datetime.datetime.combine(start_date, datetime.time(0, 0, 0)))
+    t1_excl = pd.Timestamp(datetime.datetime.combine(end_date, datetime.time(0, 0, 0))) + pd.Timedelta(days=1)
+
+    clipped: list[tuple[pd.Timestamp, pd.Timestamp]] = []
+    for iv_s, iv_e in raw_ivs:
+        try:
+            ts_s = pd.Timestamp(iv_s)
+            ts_e = pd.Timestamp(iv_e)
+            if pd.isna(ts_s) or pd.isna(ts_e):
+                continue
+            if ts_s.tzinfo is not None:
+                ts_s = ts_s.tz_localize(None)
+            if ts_e.tzinfo is not None:
+                ts_e = ts_e.tz_localize(None)
+            # 13:00 -> 13:59 (59 dk) kayıtları görselde tam saati kaplasın
+            if ts_s.minute == 0 and ts_e.minute == 59 and (ts_e - ts_s) == pd.Timedelta(minutes=59):
+                ts_e = ts_e + pd.Timedelta(minutes=1)
+            if ts_e <= t0 or ts_s >= t1_excl or ts_e <= ts_s:
+                continue
+            clipped.append((max(ts_s, t0), min(ts_e, t1_excl)))
+        except Exception:
+            continue
+
+    if not clipped:
+        return []
+
+    clipped.sort(key=lambda pair: pair[0])
+    gap_td = pd.Timedelta(seconds=max(0, int(merge_gap_seconds)))
+    merged: list[tuple[pd.Timestamp, pd.Timestamp]] = [clipped[0]]
+    for s_cur, e_cur in clipped[1:]:
+        prev_s, prev_e = merged[-1]
+        if s_cur <= prev_e + gap_td:
+            merged[-1] = (prev_s, max(prev_e, e_cur))
+        else:
+            merged.append((s_cur, e_cur))
+    return merged
+
+
 def build_hourly_availability_excel_bytes(df_hourly: pd.DataFrame) -> bytes:
     """Saatlik EA kıyaslama tablosunu yalnızca kullanıcı tıklayınca Excel (.xlsx) baytlarına çevirir."""
     export_df = df_hourly.copy()

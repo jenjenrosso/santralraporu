@@ -743,3 +743,25 @@ def test_absolute_turbine_and_ea_deviation_does_not_cancel_signs():
     assert float(wk.loc[0, "Mutlak Türbin Sapması"]) == 2.0
     assert float(wk.loc[0, "Net Türbin Farkı"]) == 0.0
 
+
+def test_load_curtailment_intervals_for_window_merges_hh59_and_clips(monkeypatch):
+    """Ardışık HH:00-HH:59 + sonraki saat YAT kayıtları tek temiz banda birleşmeli ve pencereye kırpılmalı."""
+    import datetime
+    import pandas as pd
+    import loaders.metadata_loader as ml
+    from services.hourly_availability_service import load_curtailment_intervals_for_window
+
+    fake_ivs = [
+        (pd.Timestamp("2026-10-01 23:00:00"), pd.Timestamp("2026-10-02 01:00:00")),  # t0'a kırpılmalı
+        (pd.Timestamp("2026-10-02 12:00:00"), pd.Timestamp("2026-10-02 12:59:00")),  # 13:00'e tamamlanıp birleşmeli
+        (pd.Timestamp("2026-10-02 13:00:00"), pd.Timestamp("2026-10-02 14:00:00")),
+        (pd.Timestamp("2026-10-05 10:00:00"), pd.Timestamp("2026-10-05 11:00:00")),  # pencere dışı
+    ]
+    monkeypatch.setattr(ml, "load_curtailment_intervals", lambda _pid: fake_ivs)
+
+    bands = load_curtailment_intervals_for_window("9 - Saros WPP", datetime.date(2026, 10, 2), datetime.date(2026, 10, 3))
+    assert len(bands) == 2
+    assert bands[0] == (pd.Timestamp("2026-10-02 00:00:00"), pd.Timestamp("2026-10-02 01:00:00"))
+    assert bands[1] == (pd.Timestamp("2026-10-02 12:00:00"), pd.Timestamp("2026-10-02 14:00:00"))
+
+
