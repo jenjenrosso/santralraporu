@@ -227,3 +227,47 @@ def test_prefill_window_and_ui_wiring_contract():
 
     src = Path("views_isletme/7_Talimat_Girisleri.py").read_text(encoding="utf-8")
     assert "render_curtailment_alert_banner(" in src
+
+
+def test_ge_external_limit_candidates_catches_light_yat_and_avoids_false_scada_event_label():
+    """GE External Power Limit <%97 düşüşü hafif YAT/Ticaret kısıntısını yakalamalı; merge'de sahte SCADA+Event basmamalı."""
+    from services.curtailment_alert_service import (
+        detect_ge_external_limit_candidates_from_df,
+        merge_candidate_layers,
+    )
+
+    ts_list = pd.date_range("2026-11-18 10:00", periods=10, freq="10min")
+    rows = []
+    for idx, ts in enumerate(ts_list):
+        is_curt = 3 <= idx <= 6  # 40 dk hafif YAT (~5.200 kW/türbin, normal 6.636 kW)
+        for ti in range(1, 6):
+            rows.append(
+                {
+                    "PCTimeStamp": ts,
+                    "Turbine": f"WTG0{ti}",
+                    "ActivePower_kW": 4100.0,
+                    "External Power Limit": 5200.0 if is_curt else 6636.0,
+                }
+            )
+    df_sc = pd.DataFrame(rows)
+    ge_cands = detect_ge_external_limit_candidates_from_df(df_sc, "9 - Saros WPP")
+    assert len(ge_cands) == 1
+    assert ge_cands[0]["start_dt"] == pd.Timestamp("2026-11-18 10:30:00")
+    assert ge_cands[0]["end_dt"] == pd.Timestamp("2026-11-18 11:10:00")
+    assert ge_cands[0]["source_type"] == "GE Harici PPC Limiti"
+
+    # İki SCADA katmanı birleştiğinde source_type 'SCADA + Event' olmamalı
+    sc_other = [
+        {
+            "plant_id": "9 - Saros WPP",
+            "start_dt": pd.Timestamp("2026-11-18 10:40:00"),
+            "end_dt": pd.Timestamp("2026-11-18 11:00:00"),
+            "duration_hours": 0.33,
+            "source_type": "SCADA PPC Tavanı",
+            "affected_ratio": 0.8,
+            "note": "SCADA PPC limiti etkin",
+        }
+    ]
+    merged = merge_candidate_layers(sc_other + ge_cands, [], "9 - Saros WPP")
+    assert len(merged) == 1
+    assert merged.loc[0, "source_type"] == "SCADA PPC Tavanı"

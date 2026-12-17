@@ -50,7 +50,7 @@ _ALERT_COLS = [
     "note",
 ]
 
-_DISK_CACHE_VER = 1
+_DISK_CACHE_VER = 2
 
 _TIME_CANDIDATES = ("PCTimeStamp", "Timestamp", "timestamp", "DateTime", "Date")
 _POWER_CANDIDATES = ("ActivePower_kW", "ActivePower", "Active Power", "Aktif Güç")
@@ -263,6 +263,99 @@ def detect_scada_curtailment_candidates_from_df(
     return out
 
 
+def detect_ge_external_limit_candidates_from_df(
+    df_scada: pd.DataFrame,
+    plant_id: str,
+    min_turbines: int = 4,
+    min_fleet_ratio: float = 0.70,
+    min_consecutive_slots: int = 2,
+    gap_merge_min: int = 20,
+) -> List[Dict[str, Any]]:
+    """
+    Katman A2 (GE Harici PPC Limiti — yalnızca uyarı bandı):
+    GE WindSCADA'da `External Power Limit` normalde sabit tavan (~6.636 kW) değerindedir.
+    Hafif YAT (100–120 MW) veya Enerji Ticaret Curtailment (örn. 138 MW) gibi
+    durumlarda tekil türbinler üst sınıra yapışmasa bile park genelinde `External Power Limit`
+    normal tavanın <%97'sine düşer. KPI motoruna dokunmadan bu aralıkları uyarı adayı üretir.
+    """
+    if df_scada is None or df_scada.empty or "Turbine" not in df_scada.columns:
+        return []
+    if "External Power Limit" not in df_scada.columns:
+        return []
+
+    tcol = _pick_existing(df_scada.columns, _TIME_CANDIDATES)
+    pcol = _pick_existing(df_scada.columns, _POWER_CANDIDATES)
+    if not tcol or not pcol:
+        return []
+
+    ts = pd.to_datetime(df_scada[tcol], errors="coerce")
+    ext = pd.to_numeric(df_scada["External Power Limit"], errors="coerce")
+    p_act = pd.to_numeric(df_scada[pcol], errors="coerce")
+
+    valid_ext = ext.dropna()
+    if len(valid_ext) < 10:
+        return []
+    baseline = float(valid_ext.quantile(0.95))
+    if not np.isfinite(baseline) or baseline <= 100.0:
+        return []
+
+    w = pd.DataFrame(
+        {
+            "ts": ts,
+            "low": ext.notna() & (ext < 0.97 * baseline),
+            "run": p_act.notna() & (p_act > 50.0),
+            "ext_kw": ext.where(ext.notna(), np.nan),
+        }
+    ).dropna(subset=["ts"])
+    if w.empty:
+        return []
+
+    g = (
+        w.groupby("ts", sort=True)
+        .agg(
+            n=("low", "count"),
+            n_low=("low", "sum"),
+            n_run=("run", "sum"),
+            ext_sum_kw=("ext_kw", "sum"),
+        )
+        .reset_index()
+    )
+    active = g[
+        (g["n"] >= int(min_turbines))
+        & ((g["n_low"] / g["n"].clip(lower=1)) >= float(min_fleet_ratio))
+        & (g["n_run"] >= int(min_turbines))
+    ].sort_values("ts")
+    if active.empty:
+        return []
+
+    # Ardışık dilimleri (<= gap_merge_min boşluk dahil) grupla
+    gap_td = pd.Timedelta(minutes=max(10, int(gap_merge_min)))
+    diffs = active["ts"].diff()
+    grp_id = (diffs.isna() | (diffs > gap_td)).cumsum()
+
+    out: List[Dict[str, Any]] = []
+    for _, grp in active.groupby(grp_id, sort=True):
+        if len(grp) < int(min_consecutive_slots):
+            continue
+        s_ts = pd.Timestamp(grp["ts"].iloc[0])
+        e_ts = pd.Timestamp(grp["ts"].iloc[-1]) + pd.Timedelta(minutes=10)
+        dur_h = (e_ts - s_ts).total_seconds() / 3600.0
+        avg_lim_mw = float(grp["ext_sum_kw"].mean()) / 1000.0
+        avg_ratio = float((grp["n_low"] / grp["n"].clip(lower=1)).mean())
+        out.append(
+            {
+                "plant_id": str(plant_id),
+                "start_dt": s_ts,
+                "end_dt": e_ts,
+                "duration_hours": round(float(dur_h), 2),
+                "source_type": "GE Harici PPC Limiti",
+                "affected_ratio": round(avg_ratio, 3),
+                "note": f"External Power Limit düşük (ort. tavan: {avg_lim_mw:.1f} MW, filo >= %{int(min_fleet_ratio * 100)})",
+            }
+        )
+    return out
+
+
 def detect_event_curtailment_candidates_from_df(
     df_event: pd.DataFrame,
     plant_id: str,
@@ -392,8 +485,13 @@ def merge_candidate_layers(
             cur["duration_hours"] = round((cur["end_dt"] - cur["start_dt"]).total_seconds() / 3600.0, 2)
             cur["affected_ratio"] = round(max(cur["affected_ratio"], ratio_i), 3)
             if src_i != cur["source_type"] and "SCADA + Event" not in cur["source_type"]:
-                cur["source_type"] = "SCADA + Event"
-                cur["note"] = f"{cur['note']} + {note_i}".strip(" +")
+                if ("Event" in src_i) or ("Event" in cur["source_type"]):
+                    cur["source_type"] = "SCADA + Event"
+                    cur["note"] = f"{cur['note']} + {note_i}".strip(" +")
+                else:
+                    cur["source_type"] = "SCADA PPC Tavanı"
+                    if note_i and note_i not in cur["note"]:
+                        cur["note"] = f"{cur['note']} | {note_i}".strip(" |")
         else:
             merged.append(
                 {
@@ -495,6 +593,9 @@ def _detect_plant_curtailment_candidates_cached(
         try:
             df_sc = _read_narrow_scada_for_curtailment(scada_path, min_year)
             scada_cands = detect_scada_curtailment_candidates_from_df(df_sc, plant_id, plant_meta=plant_meta)
+            ge_ext_cands = detect_ge_external_limit_candidates_from_df(df_sc, plant_id)
+            if ge_ext_cands:
+                scada_cands = list(scada_cands) + ge_ext_cands
         except Exception as exc:
             logger.debug("SCADA YAT aday taraması atlandı (%s): %s", plant_id, exc)
 
