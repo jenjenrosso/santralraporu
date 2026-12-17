@@ -244,7 +244,7 @@ def main() -> None:
 
     k1, k2, k3, k4, k5 = st.columns(5)
     with k1:
-        render_metric_card("Gerç. Emreamade Türbin", f"{avg_act_t:.2f}", f"/ {n_tot} türbin ort.", "blue")
+        render_metric_card("Gerç. Emreamade Türbin", f"{avg_act_t:.2f}", f"%{avg_act_ea:.2f} EA", "blue")
     with k2:
         render_metric_card("Gerç. Saatlik EA", f"%{avg_act_ea:.2f}", f"{total_hrs:,} saat ort.", "green" if avg_act_ea >= 95 else "orange")
     with k3:
@@ -256,9 +256,9 @@ def main() -> None:
         )
     with k4:
         render_metric_card(
-            "Sapma (Gerç. − GÖP)",
+            "Türbin Sapması (Gerç. − GÖP)",
             f"{avg_diff_t:+.2f}" if pd.notna(avg_diff_t) else "—",
-            f"{avg_diff_ea:+.2f} puan" if pd.notna(avg_diff_ea) else "—",
+            f"%{avg_diff_ea:+.2f} EA farkı" if pd.notna(avg_diff_ea) else "—",
             "green" if (pd.notna(avg_diff_t) and avg_diff_t >= 0) else "red",
         )
     with k5:
