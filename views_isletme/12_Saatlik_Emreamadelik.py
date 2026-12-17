@@ -172,6 +172,14 @@ def main() -> None:
             f"(`{def_start.strftime('%d.%m.%Y')}` → `{def_end.strftime('%d.%m.%Y')}` · "
             f"ort. GÖP: **{df_gop['GÖP Türbin Sayısı'].mean():.2f}** türbin){_extra_txt}."
         )
+        _over_cap = pd.to_numeric(df_gop["GÖP Türbin Sayısı"], errors="coerce") > (float(total_turbs) * 1.005)
+        if _over_cap.any():
+            _mx_g = float(pd.to_numeric(df_gop.loc[_over_cap, "GÖP Türbin Sayısı"], errors="coerce").max())
+            st.warning(
+                f"⚠️ **GÖP Dosyasında Uç Değer Tespiti:** Yüklenen dosyada toplam türbin sayısından ({total_turbs}) "
+                f"büyük **{int(_over_cap.sum()):,} saat** var (maks. `{_mx_g:.2f}` türbin). Bu bozuk satırlar "
+                f"2. ve 3. sekmedeki EA ölçeklemesini bozmasın diye otomatik dışlanır."
+            )
     elif ev_max is not None:
         def_end = ev_max
         def_start = max(ev_min or ev_max, ev_max - datetime.timedelta(days=6))
@@ -274,6 +282,7 @@ def main() -> None:
     _hea_tabs = [
         "⏱️ Saatlik Emre Amadelik (GÖP vs. Gerç.)",
         "🔍 Tahmin Hatası Ayrıştırma (EA vs. Model)",
+        "🎯 EA Strateji & Enerji Bilançosu",
     ]
     _active_hea_tab = render_horizontal_tabs(_hea_tabs, key="hea_active_tab")
     st.markdown("<div style='margin-bottom: 10px;'></div>", unsafe_allow_html=True)
@@ -427,13 +436,21 @@ def main() -> None:
                 f"Aynı türbinde çakışan olaylar tekilleştirilir (türbin başı maks. 1,00 saat duruş)."
             )
 
-    else:
+    elif _active_hea_tab == _hea_tabs[1]:
         _render_error_decomposition_tab(
             sel_plant=sel_plant,
             df_hourly=df_hourly,
             start_d=start_d,
             end_d=end_d,
             ev_max=ev_max,
+        )
+    else:
+        from views_isletme.components.hourly_ea_strategy_tab import render_strategy_and_balance_tab
+
+        render_strategy_and_balance_tab(
+            sel_plant=sel_plant,
+            df_hourly=df_hourly,
+            end_d=end_d,
         )
 
 
@@ -488,7 +505,7 @@ def _render_error_decomposition_tab(
             value=1.0,
             step=0.5,
             key=f"herr_wthr_{_safe_p2}",
-            disabled=(_wind_mode == "Tümü"),
+            help="Rüzgar isabetli/sapmalı ayrımı ve alttaki rüzgar kartındaki eşik için kullanılır.",
         )
 
     if _excl_ranges:
@@ -509,6 +526,7 @@ def _render_error_decomposition_tab(
         sel_plant,
         df_hourly_work,
         pure_wind_hours_only=False,
+        wind_threshold_ms=float(_wind_thr),
     )
 
     if _wind_mode != "Tümü" and not df_det.empty and "Rüzgâr Hatası (GÖP − SCADA, m/s)" in df_det.columns:
@@ -523,6 +541,7 @@ def _render_error_decomposition_tab(
             sel_plant,
             df_hourly_work,
             pure_wind_hours_only=False,
+            wind_threshold_ms=float(_wind_thr),
         )
 
     if epias_max is not None and end_d > epias_max:
@@ -552,7 +571,15 @@ def _render_error_decomposition_tab(
                 sel_plant,
                 df_hourly_work,
                 pure_wind_hours_only=True,
+                wind_threshold_ms=float(_wind_thr),
             )
+
+    anom_ea_hrs = int(summary.get("anomalous_gop_ea_hours") or 0)
+    if anom_ea_hrs > 0:
+        st.warning(
+            f"⚠️ **Bozuk GÖP EA Koruması:** `GÖP EA > %100` olan **{anom_ea_hrs:,} saat** EA ölçeklemesini "
+            f"ve istatistikleri bozmaması için bu analizden dışlandı."
+        )
 
     valid_hrs = int(summary.get("valid_hours") or 0)
     if valid_hrs == 0:
@@ -567,9 +594,12 @@ def _render_error_decomposition_tab(
     adj_nmae = summary.get("adj_nmae_pct")
     mod_nmae = summary.get("model_only_nmae_pct")
     raw_mae = float(summary.get("raw_mae_mwh") or 0.0)
+    raw_mae_ny = float(summary.get("raw_mae_noyat_mwh") or raw_mae)
     adj_mae = float(summary.get("adj_mae_mwh") or 0.0)
     mod_mae = float(summary.get("model_only_mae_mwh") or 0.0)
     red_pct = float(summary.get("ea_error_reduction_pct") or 0.0)
+    ea_dir_mwh = float(summary.get("ea_direct_impact_mwh") or 0.0)
+    ea_dir_nmae = summary.get("ea_direct_impact_nmae_pct")
     ea_gap = float(summary.get("ea_gap_pp") or 0.0)
     maj_pct = float(summary.get("major_downtime_share_pct") or 0.0)
     yat_hrs = int(summary.get("yat_hours") or 0)
@@ -685,28 +715,37 @@ def _render_error_decomposition_tab(
                 ),
             )
         with w4:
+            _w_thr = float(summary.get("wind_threshold_ms") or _wind_thr or 1.0)
+            _thr_s = f"{_w_thr:g}"
             _acc_s = f"{w_acc_mae:.1f}" if pd.notna(w_acc_mae) else "—"
             _miss_s = f"{w_miss_mae:.1f}" if pd.notna(w_miss_mae) else "—"
             render_metric_card(
                 "Rüzgar Tutturduğunda vs. Şaştığında",
                 f"{_acc_s} vs {_miss_s} MWh",
-                f"Rüzgar >1 m/s şaştığında ({w_miss_hrs:,} sa) hatanın %{w_miss_share:.0f}'i",
+                f"Rüzgar >{_thr_s} m/s şaştığında ({w_miss_hrs:,} sa) hatanın %{w_miss_share:.0f}'i",
                 "red" if w_miss_share >= 65.0 else "blue",
                 info_text=(
-                    "Sol sayı: Rüzgar tahmininin doğru çıktığı (1 m/s'den az saptığı) saatlerdeki ortalama üretim hatası. "
-                    "Sağ sayı: Rüzgar tahmininin 1 m/s'den fazla şaştığı saatlerdeki hata. İkincisi çok büyükse asıl sorun rüzgarı tutturamamaktır."
+                    f"Sol sayı: Rüzgar tahmininin doğru çıktığı ({_thr_s} m/s'den az saptığı) saatlerdeki ortalama üretim hatası. "
+                    f"Sağ sayı: Rüzgar tahmininin {_thr_s} m/s'den fazla şaştığı saatlerdeki hata. İkincisi çok büyükse asıl sorun rüzgarı tutturamamaktır."
                 ),
             )
 
     # ── SADE ÖZET DEĞERLENDİRME ──
+    _w_thr_v = float(summary.get("wind_threshold_ms") or _wind_thr or 1.0)
+    _thr_v_s = f"{_w_thr_v:g}"
+    _ea_dir_pct_s = f" (`%{ea_dir_nmae:.2f}`)" if pd.notna(ea_dir_nmae) else ""
+    _ea_direct_note = (
+        f" **EA Girişinin Doğrudan Etkisi:** Hava hatasından bağımsız olarak, sadece EA farkı tahmin motorunun "
+        f"çıktısını saatte ortalama **`{ea_dir_mwh:.2f} MWh`**{_ea_dir_pct_s} oynatmış."
+    )
     _wind_verdict_part = ""
     if has_wind:
         _acc_txt = f"`{summary['wind_acc_adj_mae_mwh']:.2f} MWh`" if pd.notna(summary.get("wind_acc_adj_mae_mwh")) else "—"
         _miss_txt = f"`{summary['wind_miss_adj_mae_mwh']:.2f} MWh`" if pd.notna(summary.get("wind_miss_adj_mae_mwh")) else "—"
         _wind_verdict_part = (
             f" **Rüzgar Tahmini Nasıl?** Tahmin ile gerçek rüzgar hızı arasında ortalama `{summary['wind_mae_ms']:.2f} m/s` fark var. "
-            f"Rüzgarı doğru bildiğimiz saatlerde ({summary['wind_acc_hours']:,} saat) üretim sapması ort. {_acc_txt} iken, "
-            f"rüzgarın 1 m/s'den fazla şaştığı saatlerde ({summary['wind_miss_hours']:,} saat) sapma {_miss_txt}'e çıkıyor "
+            f"Rüzgarı doğru bildiğimiz saatlerde (`≤ {_thr_v_s} m/s`, {summary['wind_acc_hours']:,} saat) üretim sapması ort. {_acc_txt} iken, "
+            f"rüzgarın `{_thr_v_s} m/s`'den fazla şaştığı saatlerde ({summary['wind_miss_hours']:,} saat) sapma {_miss_txt}'e çıkıyor "
             f"(yani kalan hatanın **%{summary['wind_miss_error_share_pct']:.0f}**'i rüzgarı tutturamadığımız saatlerden geliyor)."
         )
     _hybrid_pw_note = ""
@@ -717,24 +756,35 @@ def _render_error_decomposition_tab(
             f"yani **%{summary['pure_wind_ea_reduction_pct']:+.1f}** değişim.)*"
         )
 
+    _yat_scope_tag = ", YAT hariç" if yat_hrs > 0 else ""
     if red_pct >= 35.0:
         st.success(
-            f"✅ **Asıl Sebep Türbin Duruşları:** Hangi türbinin duracağını önceden bilseydik toplam hata **%{red_pct:.1f}** azalacaktı "
-            f"(saatlik ortalama sapma `{raw_mae:.2f}`'ten `{mod_mae:.2f} MWh`'e düşerdi). "
-            f"Bu duruşların **%{maj_pct:.0f}**'i **büyük (majör) arızalardan** kaynaklanıyor.{_wind_verdict_part}{_hybrid_pw_note}"
+            f"✅ **Asıl Sebep Türbin Duruşları:** Hangi türbinin duracağını önceden bilseydik hata **%{red_pct:.1f}** azalacaktı "
+            f"(saatlik ortalama sapma `{raw_mae_ny:.2f}`'ten `{mod_mae:.2f} MWh`'e düşerdi{_yat_scope_tag}). "
+            f"Bu duruşların **%{maj_pct:.0f}**'i **büyük (majör) arızalardan** kaynaklanıyor.{_ea_direct_note}{_wind_verdict_part}{_hybrid_pw_note}"
         )
     elif red_pct >= 10.0:
         st.info(
-            f"ℹ️ **Hem Duruşlar Hem Hava Tahmini Etkili:** Türbin duruşlarını önceden bilseydik toplam hatanın sadece **%{red_pct:.1f}**'i düzelirdi "
-            f"(saatlik sapma `{raw_mae:.2f}`'ten `{mod_mae:.2f} MWh`'e inerdi). Geri kalan **%{100.0 - red_pct:.1f}**'lik büyük kısım ise "
-            f"türbin arızalarından değil, **rüzgarı/havayı yanlış tahmin etmekten** kaynaklanıyor.{_wind_verdict_part}{_hybrid_pw_note}"
+            f"ℹ️ **Hem Duruşlar Hem Hava Tahmini Etkili:** Türbin duruşlarını önceden bilseydik hatanın **%{red_pct:.1f}**'i düzelirdi "
+            f"(saatlik sapma `{raw_mae_ny:.2f}`'ten `{mod_mae:.2f} MWh`'e inerdi{_yat_scope_tag}). Geri kalan **%{100.0 - red_pct:.1f}**'lik kısım ise "
+            f"türbin arızalarından değil, **rüzgarı/havayı yanlış tahmin etmekten** kaynaklanıyor.{_ea_direct_note}{_wind_verdict_part}{_hybrid_pw_note}"
         )
     else:
         st.warning(
-            f"⚠️ **Asıl Sebep Duruşlar Değil, Hava Tahmini:** Türbin duruşlarını önceden bilsek bile toplam hata yalnızca **%{red_pct:.1f}** değişiyor "
-            f"(`{raw_mae:.2f}` → `{mod_mae:.2f} MWh`). Yani sapmanın asıl nedeni türbin arızaları değil; rüzgarı/havayı yanlış tahmin etmek "
-            f"(veya varsa şebeke kısıntıları: {yat_hrs} saat).{_wind_verdict_part}{_hybrid_pw_note}"
+            f"⚠️ **Asıl Sebep Duruşlar Değil, Hava Tahmini:** Türbin duruşlarını önceden bilsek bile hata yalnızca **%{red_pct:.1f}** değişiyor "
+            f"(`{raw_mae_ny:.2f}` → `{mod_mae:.2f} MWh`{_yat_scope_tag}). Yani sapmanın asıl nedeni EA girişi değil; rüzgarı/havayı yanlış tahmin etmek "
+            f"(veya varsa şebeke kısıntıları: {yat_hrs} saat).{_ea_direct_note}{_wind_verdict_part}{_hybrid_pw_note}"
         )
+
+    top_ea_days_df = summary.get("top_ea_impact_days_df")
+    if top_ea_days_df is not None and not top_ea_days_df.empty:
+        with st.expander("🎯 EA Giriş Farkının Tahmini En Çok Bozduğu İlk 10 Gün (YAT Hariç)", expanded=False):
+            st.caption(
+                "Hangi günlerde GÖP EA girişi ile gerçekleşen duruş arasındaki fark üretim tahminini en fazla büyüttü? "
+                "`EA Doğrudan Etki` hava hatasından bağımsız olarak sadece EA farkının oynattığı MWh'i, "
+                "`Kazanç` ise o gün EA kusursuz girilseydi toplam hatanın kaç MWh/sa düşeceğini gösterir."
+            )
+            st.dataframe(top_ea_days_df, width="stretch", hide_index=True)
 
     # ── GRAFİK 1: DÖNEM BAZLI EA & HATA KARŞILAŞTIRMASI ──
     daily_df = summary.get("daily_df")
@@ -959,11 +1009,11 @@ def _render_error_decomposition_tab(
 
                 fig_sc = go.Figure()
                 fig_sc.add_vrect(
-                    x0=-1.0,
-                    x1=1.0,
+                    x0=-_w_thr_v,
+                    x1=_w_thr_v,
                     fillcolor="rgba(22, 163, 74, 0.08)",
                     line_width=0,
-                    annotation_text="±1 m/s isabet bandı",
+                    annotation_text=f"±{_thr_v_s} m/s isabet bandı",
                     annotation_position="top left",
                 )
                 fig_sc.add_trace(

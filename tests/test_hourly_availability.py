@@ -473,3 +473,232 @@ def test_load_scada_hourly_wind_cached_excludes_gap_filled_and_resolves_schema(t
     # 00:00 -> (6.0 + 8.0)/2 = 7.0 (Gap_Filled=True 25.0 hariç!)
     assert out.loc[0, "SCADA Ort. Rüzgâr (m/s)"] == 7.0
     assert out.loc[1, "SCADA Ort. Rüzgâr (m/s)"] == 10.0
+
+
+def test_analyze_ea_schedule_profile_and_anomaly_filter():
+    """Profil analizi hafta içi/sonu ve saat bloklarını ayırmalı; GÖP EA > %100 satırlarını dışlamalı."""
+    import pandas as pd
+    from calculators.hourly_availability import analyze_ea_schedule_profile
+
+    ts = pd.date_range("2026-08-03 00:00:00", periods=168, freq="h")  # 1 tam hafta (Pzt-Paz)
+    gop_ea = [90.0] * 168
+    gop_ea[0] = 155.0  # bozuk GÖP EA -> dışlanmalı
+    act_ea = [85.0 if (8 <= t.hour <= 17) else 90.0 for t in ts]
+    df_det = pd.DataFrame(
+        {
+            "Timestamp": ts,
+            "GÖP EA (%)": gop_ea,
+            "Gerç. EA (%)": act_ea,
+            "GÖP Türbin Sayısı": [24.3] * 168,
+            "Gerç. Emreamade Türbin": [22.95 if (8 <= t.hour <= 17) else 24.3 for t in ts],
+            "Majör Duruş Eşdeğeri": [2.0] * 168,
+            "Diğer Arıza/Bakım Eşdeğeri": [2.05 if (8 <= t.hour <= 17) else 0.7 for t in ts],
+        }
+    )
+    prof = analyze_ea_schedule_profile(df_det)
+    assert prof["anomalous_gop_ea_hours"] == 1
+    assert prof["valid_hours"] == 167
+    assert len(prof["weekday_df"]) == 2
+    assert len(prof["block_df"]) == 3
+    mesai_row = prof["block_df"].loc[prof["block_df"]["Saat Dilimi"].str.contains("Mesai")].iloc[0]
+    assert mesai_row["Rutin Arıza/Bakım (Adet)"] > 2.0
+
+
+def test_simulate_gop_ea_strategy_major_and_out_of_sample():
+    """Majör duruşları yansıtan simülasyon hatayı düşürmeli ve ilk/ikinci yarı tutarlılığını raporlamalı."""
+    import pandas as pd
+    from calculators.hourly_availability import simulate_gop_ea_strategy
+
+    ts = pd.date_range("2026-09-01 00:00:00", periods=96, freq="h")  # 4 tam gün
+    # 27 türbin, 4 majör arıza var ama GÖP 27 türbin (100 MWh) varsaymış; gerçek üretim 23/27*100 = 85.185 MWh
+    df_det = pd.DataFrame(
+        {
+            "Timestamp": ts,
+            "Toplam Türbin": [27] * 96,
+            "GÖP Türbin Sayısı": [27.0] * 96,
+            "Gerç. Emreamade Türbin": [23.0] * 96,
+            "Majör Duruş Eşdeğeri": [4.0] * 96,
+            "GÖP Tahmin (MWh)": [100.0] * 96,
+            "Gerç. Üretim (MWh)": [100.0 * (23.0 / 27.0)] * 96,
+            "Gerç. Güneş (MWh)": [0.0] * 96,
+            "YAT Saati": [False] * 96,
+        }
+    )
+    res = simulate_gop_ea_strategy(
+        df_det=df_det,
+        reflect_major_downtimes=True,
+        rated_plant_mw=148.5,
+    )
+    assert res["valid_hours"] == 96
+    assert res["overall"]["raw_mae_mwh"] > 14.0
+    assert res["overall"]["sim_mae_mwh"] < 0.05
+    assert res["overall"]["reduction_pct"] > 99.0
+    assert res["consistency_label"].startswith("Tutarlı İyileşme")
+    assert res["overall"]["sim_under_pct"] == 0.0
+
+
+def test_compute_daily_energy_balance_yol1_and_protections():
+    """Yol 1 (%100 çalışırlık) bilançosu birebir kapanmalı; eksik kayıp günleri ve GÖP EA > %100 dışlanmalı."""
+    import pandas as pd
+    from calculators.hourly_availability import compute_daily_energy_balance
+
+    # Gün 1 (tam 24 saat, sıfır hava hatası): GÖP 22.5/27 (%83.33) -> 83.333 MWh/sa -> %100 = 100 MWh/sa = 2400 MWh/gün
+    # Gerçek: 21/27 -> 77.778 MWh/sa = 1866.67 MWh/gün; Arıza Kaybı = 533.33 MWh/gün -> Toplam = 2400 MWh/gün
+    ts1 = pd.date_range("2026-11-01 00:00:00", periods=24, freq="h")
+    # Gün 2: daily_summary'de yok (missing_loss_days = 1 olmalı, sıfır sayılmamalı!)
+    ts2 = pd.date_range("2026-12-05 00:00:00", periods=24, freq="h")
+    ts = ts1.append(ts2)
+    df_det = pd.DataFrame(
+        {
+            "Timestamp": ts,
+            "Toplam Türbin": [27] * 48,
+            "GÖP Türbin Sayısı": [22.5] * 48,
+            "GÖP Tahmin (MWh)": [100.0 * (22.5 / 27.0)] * 48,
+            "Gerç. Üretim (MWh)": [100.0 * (21.0 / 27.0)] * 48,
+            "Gerç. Rüzgâr (MWh)": [100.0 * (21.0 / 27.0)] * 48,
+            "Gerç. Güneş (MWh)": [0.0] * 48,
+            "YAT Saati": [False] * 48,
+        }
+    )
+    df_loss = pd.DataFrame(
+        {
+            "Date": [pd.Timestamp("2026-11-01")],
+            "Down_Loss_MWh_IEC": [2400.0 - 24.0 * 100.0 * (21.0 / 27.0)],
+            "Curtail_Loss_MWh_IEC": [0.0],
+        }
+    )
+    bal_df, meta = compute_daily_energy_balance(df_det, df_loss, rated_plant_mw=148.5)
+    assert meta["valid_days"] == 1
+    assert meta["missing_loss_days"] == 1
+    assert abs(meta["net_diff_mwh"]) < 0.2
+    assert abs(bal_df.loc[0, "GÖP %100 Potansiyel (MWh)"] - 2400.0) < 0.2
+    assert abs(bal_df.loc[0, "Gerç. + Kayıp Toplamı (MWh)"] - 2400.0) < 0.2
+
+
+def test_third_tab_strategy_and_balance_renders_cleanly():
+    """3. Sekme (EA Strateji & Enerji Bilançosu) AppTest üzerinden hatasız render olmalı."""
+    from streamlit.testing.v1 import AppTest
+
+    at = AppTest.from_file("views_isletme/12_Saatlik_Emreamadelik.py", default_timeout=30)
+    at.session_state["user"] = {"username": "admin", "role": "Sistem Yöneticisi", "plant": "Tümü"}
+    at.run()
+    assert not at.exception
+    tab3_btns = [b for b in at.button if "Strateji" in b.label]
+    assert len(tab3_btns) == 1
+    tab3_btns[0].click().run()
+    assert not at.exception, f"Sekme 3 render hatası: {at.exception}"
+
+
+def test_hourly_availability_excludes_contextual_yat_only_inside_curt_window():
+    """Resmi YAT penceresinde Stop by OPC arıza sayılmamalı; pencere dışında ve gerçek teknik arızada duruş kalmalı."""
+    import datetime
+    import pandas as pd
+    from calculators.hourly_availability import compute_hourly_availability
+
+    df_ev = pd.DataFrame(
+        [
+            # T01: 01:00-02:00 resmi YAT içinde Stop by OPC -> arıza sayılmamalı!
+            {
+                "Turbine": "T01",
+                "Category": "Owner",
+                "Event": "State | Stop by OPC",
+                "Event text": "Stop by OPC",
+                "Time from": pd.Timestamp("2026-05-01 01:00:00"),
+                "Time to": pd.Timestamp("2026-05-01 02:00:00"),
+            },
+            # T01: 03:00-04:00 YAT DIŞINDA Stop by OPC (örn. kuş göçü) -> arıza/duruş kalmalı!
+            {
+                "Turbine": "T01",
+                "Category": "Owner",
+                "Event": "State | Stop by OPC",
+                "Event text": "Stop by OPC",
+                "Time from": pd.Timestamp("2026-05-01 03:00:00"),
+                "Time to": pd.Timestamp("2026-05-01 04:00:00"),
+            },
+            # T02: 01:00-02:00 resmi YAT içinde AMA gerçek teknik arıza -> duruş kalmalı!
+            {
+                "Turbine": "T02",
+                "Category": "Forced Outage",
+                "Event": "Gearbox oil temp high",
+                "Event text": "Gearbox fault",
+                "Time from": pd.Timestamp("2026-05-01 01:00:00"),
+                "Time to": pd.Timestamp("2026-05-01 02:00:00"),
+            },
+        ]
+    )
+    curt = [(pd.Timestamp("2026-05-01 01:00:00"), pd.Timestamp("2026-05-01 02:00:00"))]
+    out = compute_hourly_availability(
+        df_event=df_ev,
+        total_turbines=10,
+        start_date=datetime.date(2026, 5, 1),
+        end_date=datetime.date(2026, 5, 1),
+        include_yat_as_downtime=False,
+        curt_intervals=curt,
+    )
+    h1 = out.loc[out["PowerHour"] == "01:00:00"].iloc[0]
+    h3 = out.loc[out["PowerHour"] == "03:00:00"].iloc[0]
+    # 01:00'de sadece T02 teknik arızası duruş (1.0 türbin -> 9.0 emreamade)
+    assert h1["Duruşta Türbin Eşdeğeri"] == 1.0
+    assert h1["Gerç. Emreamade Türbin"] == 9.0
+    # 03:00'de YAT dışındaki Stop by OPC duruş kalır (1.0 türbin -> 9.0 emreamade)
+    assert h3["Duruşta Türbin Eşdeğeri"] == 1.0
+
+
+def test_decompose_fixes_bug1_bug2_bug4_and_ea_direct_impact():
+    """Bug #1 (raw_mae_noyat), Bug #2 (GÖP EA > %100), Bug #4 (dinamik eşik) ve EA doğrudan etki doğrulanmalı."""
+    import pandas as pd
+    from calculators.hourly_availability import decompose_gop_forecast_error
+
+    ts = pd.date_range("2026-10-01 00:00:00", periods=4, freq="h")
+    df_h = pd.DataFrame(
+        {
+            "Timestamp": ts,
+            "Toplam Türbin": [27, 27, 27, 27],
+            # Saat 0: normal; Saat 1: normal; Saat 2: YAT saati; Saat 3: bozuk GÖP (40 > 27 -> dışlanmalı!)
+            "GÖP Türbin Sayısı": [27.0, 27.0, 27.0, 40.0],
+            "Gerç. Emreamade Türbin": [20.0, 20.0, 27.0, 20.0],
+            "GÖP EA (%)": [100.0, 100.0, 100.0, 148.15],
+            "Gerç. EA (%)": [74.07, 74.07, 100.0, 74.07],
+            "Fark (EA Puan %)": [-25.93, -25.93, 0.0, -74.08],
+            "Duruşta Türbin Eşdeğeri": [7.0, 7.0, 0.0, 7.0],
+            "Majör Duruş Eşdeğeri": [0.0, 0.0, 0.0, 0.0],
+            "GÖP Tahmin (MWh)": [100.0, 100.0, 100.0, 100.0],
+            "GÖP Rüzgâr (m/s)": [8.0, 9.5, 8.0, 8.0],
+        }
+    )
+    df_ep = pd.DataFrame(
+        {
+            "Timestamp": ts,
+            "Gerç. Üretim (MWh)": [74.07, 74.07, 10.0, 74.07],  # Saat 2 YAT nedeniyle 10 MWh
+            "Gerç. Güneş (MWh)": [0.0, 0.0, 0.0, 0.0],
+        }
+    )
+    df_scw = pd.DataFrame(
+        {
+            "Timestamp": ts,
+            "SCADA Ort. Rüzgâr (m/s)": [7.5, 8.0, 8.0, 8.0],  # Saat 1 |ΔV| = 1.5 m/s
+        }
+    )
+    curt = [(pd.Timestamp("2026-10-01 02:00:00"), pd.Timestamp("2026-10-01 03:00:00"))]
+    _, _, summ = decompose_gop_forecast_error(
+        df_hourly=df_h,
+        df_epias=df_ep,
+        curt_intervals=curt,
+        rated_plant_mw=148.5,
+        df_scada_wind=df_scw,
+        wind_threshold_ms=2.0,
+    )
+    # Bug #2: Saat 3 (GÖP 40 > 27) dışlandı
+    assert summ["anomalous_gop_ea_hours"] == 1
+    assert summ["valid_hours"] == 3
+    # Bug #1: raw_mae_noyat_mwh ile ea_error_reduction_pct birebir tutmalı
+    expected_red = round(((summ["raw_mae_noyat_mwh"] - summ["model_only_mae_mwh"]) / summ["raw_mae_noyat_mwh"]) * 100.0, 1)
+    assert abs(summ["ea_error_reduction_pct"] - expected_red) <= 0.1
+    assert summ["raw_mae_mwh"] > summ["raw_mae_noyat_mwh"]  # YAT saati raw_mae_mwh'i büyütür
+    # Bug #4: wind_threshold_ms=2.0 -> 1.5 m/s sapmalı Saat 1 isabetli sayılmalı
+    assert summ["wind_threshold_ms"] == 2.0
+    assert summ["wind_acc_hours"] == 2
+    assert summ["wind_miss_hours"] == 0
+    # Madde 5: Doğrudan EA etkisi ve ilk 10 gün tablosu dolu
+    assert summ["ea_direct_impact_mwh"] > 20.0
+    assert len(summ["top_ea_impact_days_df"]) == 1

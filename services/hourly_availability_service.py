@@ -20,7 +20,7 @@ from calculators.hourly_availability import (
     decompose_gop_forecast_error,
     merge_hourly_with_gop,
 )
-from config.data_paths import oku_event, oku_ortak, oku_scada
+from config.data_paths import oku_daily, oku_event, oku_ortak, oku_scada
 from infrastructure.cache import safe_cache_data
 from loaders.metadata_loader import load_turbine_metadata
 
@@ -147,12 +147,21 @@ def build_hourly_availability_report(
         major_wal_mtime_ns=_file_mtime_ns(maj_db + "-wal"),
     )
     total_turbines = resolve_plant_turbine_count(plant_id, df_ev)
+    curt_intervals = []
+    if not include_yat_as_downtime:
+        try:
+            from loaders.metadata_loader import load_curtailment_intervals
+
+            curt_intervals = load_curtailment_intervals(plant_id)
+        except Exception:
+            curt_intervals = []
     df_act = compute_hourly_availability(
         df_event=df_ev,
         total_turbines=total_turbines,
         start_date=start_date,
         end_date=end_date,
         include_yat_as_downtime=include_yat_as_downtime,
+        curt_intervals=curt_intervals,
     )
     df_merged = merge_hourly_with_gop(
         df_actual=df_act,
@@ -369,6 +378,7 @@ def build_forecast_error_analysis(
     plant_id: str,
     df_hourly: pd.DataFrame,
     pure_wind_hours_only: bool = False,
+    wind_threshold_ms: float = 1.0,
 ) -> Tuple[pd.DataFrame, pd.DataFrame, Dict[str, object], Optional[datetime.date]]:
     """
     Saatlik EA DataFrame'i üzerine gerçek EPİAŞ üretimi + resmi YAT aralıkları +
@@ -422,6 +432,79 @@ def build_forecast_error_analysis(
         rated_plant_mw=rated_mw,
         df_scada_wind=df_scada_wind,
         pure_wind_hours_only=pure_wind_hours_only,
+        wind_threshold_ms=wind_threshold_ms,
     )
     summary["rated_mw"] = rated_mw
     return df_det, df_mon, summary, epias_max_date
+
+
+@safe_cache_data(max_entries=16, show_spinner=False)
+def _load_daily_losses_cached(
+    plant_id: str,
+    daily_path: str,
+    daily_mtime_ns: int,
+    daily_size: int,
+) -> pd.DataFrame:
+    """
+    Santralin `daily_summary.parquet` dosyasından yalnızca fizik tabanlı günlük kayıp
+    sütunlarını (`Date`, `Down_Loss_MWh_IEC`, `Down_Loss_MWh_Standart`, `Curtail_Loss_MWh_IEC`)
+    dar okur ve gün bazında toplar (ham OEM `Lost kWh` asla kullanılmaz).
+    """
+    _ = (plant_id, daily_mtime_ns, daily_size)
+    empty_cols = ["Date", "Down_Loss_MWh_IEC", "Down_Loss_MWh_Standart", "Curtail_Loss_MWh_IEC"]
+    if not daily_path or not os.path.exists(daily_path):
+        return pd.DataFrame(columns=empty_cols)
+    try:
+        import pyarrow.parquet as pq
+
+        schema_names = set(pq.ParquetFile(daily_path).schema_arrow.names)
+        want = [
+            c
+            for c in ("Date", "Down_Loss_MWh_IEC", "Down_Loss_MWh_Standart", "Curtail_Loss_MWh_IEC")
+            if c in schema_names
+        ]
+        if "Date" not in want:
+            return pd.DataFrame(columns=empty_cols)
+        df_d = pd.read_parquet(daily_path, columns=want, use_threads=False)
+    except Exception as exc:
+        logger.debug("Günlük kayıp özeti okunamadı (%s): %s", plant_id, exc)
+        return pd.DataFrame(columns=empty_cols)
+
+    if df_d.empty:
+        return pd.DataFrame(columns=empty_cols)
+
+    df_d["Date"] = pd.to_datetime(df_d["Date"], errors="coerce")
+    df_d = df_d.dropna(subset=["Date"])
+    if df_d.empty:
+        return pd.DataFrame(columns=empty_cols)
+
+    for col in ("Down_Loss_MWh_IEC", "Down_Loss_MWh_Standart", "Curtail_Loss_MWh_IEC"):
+        if col in df_d.columns:
+            df_d[col] = pd.to_numeric(df_d[col], errors="coerce").fillna(0.0)
+        else:
+            df_d[col] = 0.0
+
+    out = (
+        df_d.groupby(df_d["Date"].dt.date, as_index=False)[
+            ["Down_Loss_MWh_IEC", "Down_Loss_MWh_Standart", "Curtail_Loss_MWh_IEC"]
+        ]
+        .sum()
+        .rename(columns={"Date": "Date"})
+        .sort_values("Date")
+        .reset_index(drop=True)
+    )
+    return out
+
+
+def load_daily_losses_for_plant(plant_id: str) -> Tuple[pd.DataFrame, Optional[datetime.date]]:
+    """Seçili santralin günlük fizik tabanlı arıza ve YAT kayıplarını (MWh) döndürür."""
+    dp = str(oku_daily(plant_id))
+    try:
+        st_d = os.stat(dp) if os.path.exists(dp) else None
+        dm = int(st_d.st_mtime_ns) if st_d else 0
+        ds = int(st_d.st_size) if st_d else 0
+    except OSError:
+        dm, ds = 0, 0
+    df_loss = _load_daily_losses_cached(plant_id, dp, dm, ds)
+    max_d = pd.to_datetime(df_loss["Date"]).max().date() if (df_loss is not None and not df_loss.empty) else None
+    return df_loss, max_d

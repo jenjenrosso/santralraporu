@@ -104,12 +104,82 @@ def _accumulate_intervals_to_hours(
     return np.clip(acc_sec / 3600.0, 0.0, 1.0)
 
 
+def _subtract_intervals_sec(
+    starts: np.ndarray,
+    ends: np.ndarray,
+    cut_starts: np.ndarray,
+    cut_ends: np.ndarray,
+) -> Tuple[np.ndarray, np.ndarray]:
+    """Birleştirilmiş [starts, ends] aralıklarından [cut_starts, cut_ends] kesim pencerelerini çıkarır."""
+    if len(starts) == 0 or len(cut_starts) == 0:
+        return starts, ends
+    out_s: List[int] = []
+    out_e: List[int] = []
+    j = 0
+    m = len(cut_starts)
+    for s_raw, e_raw in zip(starts, ends):
+        cur_s = int(s_raw)
+        cur_e = int(e_raw)
+        while j < m and int(cut_ends[j]) <= cur_s:
+            j += 1
+        k = j
+        while k < m and int(cut_starts[k]) < cur_e:
+            cs = int(cut_starts[k])
+            ce = int(cut_ends[k])
+            if cs > cur_s:
+                out_s.append(cur_s)
+                out_e.append(cs)
+            cur_s = max(cur_s, ce)
+            if cur_s >= cur_e:
+                break
+            k += 1
+        if cur_s < cur_e:
+            out_s.append(cur_s)
+            out_e.append(cur_e)
+    return np.asarray(out_s, dtype=np.int64), np.asarray(out_e, dtype=np.int64)
+
+
+def _is_contextual_yat_candidate_mask(ev: pd.DataFrame) -> np.ndarray:
+    """
+    Resmi YAT zaman penceresi içindeyken YAT/kısıntı sayılması gereken, türbinin kendi teknik arızası
+    olmayan uzaktan/şebeke durdurma olaylarını (örn. Gamesa Stop by OPC, Vestas Pause over RCS 13,
+    Remote stop, Owner/Utility stop) işaretler. Teknik arıza ve majör duruşlar asla dahil edilmez.
+    """
+    n = len(ev)
+    if n == 0:
+        return np.zeros(0, dtype=bool)
+    txt_parts = []
+    for col in ("Category", "Event", "Event text"):
+        if col in ev.columns:
+            txt_parts.append(ev[col].fillna("").astype(str).str.lower())
+    if not txt_parts:
+        return np.zeros(n, dtype=bool)
+    combined = txt_parts[0]
+    for p in txt_parts[1:]:
+        combined = combined + " " + p
+
+    # Yalnızca uzaktan durdurma / harici kısıtlama / operasyonel durdurma imzaları
+    pat = (
+        r"stop by opc|pause over rcs|remote stop|remote pow|curtail|external|teias|teiaş|"
+        r"demand to stop|utility|owner|dispatch|power limit|setpoint|stop by operator"
+    )
+    cand = combined.str.contains(pat, regex=True, na=False).to_numpy(dtype=bool)
+    # Gerçek şebeke arızaları (voltaj/frekans hatası) veya yarasa/kuş hariç
+    veto = combined.str.contains(
+        r"volt|freq|bat shield|swds|gear|bearing|pitch|converter|generator|blade|temp|oil",
+        regex=True,
+        na=False,
+    ).to_numpy(dtype=bool)
+    return cand & (~veto)
+
+
 def compute_hourly_availability(
     df_event: Optional[pd.DataFrame],
     total_turbines: int,
     start_date: datetime.date,
     end_date: datetime.date,
     include_yat_as_downtime: bool = False,
+    curt_intervals: Optional[Iterable[Tuple[object, object]]] = None,
 ) -> pd.DataFrame:
     """
     Seçili tarih aralığındaki her saat (start_date 00:00 → end_date 23:00) için
@@ -193,9 +263,54 @@ def compute_hourly_availability(
                     else:
                         is_maj = np.zeros(len(ev), dtype=bool)
 
+                    # Resmi YAT pencerelerini (saniye) hazırla (Utility EA modunda bağlama bağlı YAT olaylarını temizlemek için)
+                    curt_ms = np.empty(0, dtype=np.int64)
+                    curt_me = np.empty(0, dtype=np.int64)
+                    if (not include_yat_as_downtime) and curt_intervals:
+                        cs_list: List[int] = []
+                        ce_list: List[int] = []
+                        for iv_s, iv_e in curt_intervals:
+                            try:
+                                ts_s = pd.Timestamp(iv_s)
+                                ts_e = pd.Timestamp(iv_e)
+                                if ts_s.tzinfo is not None:
+                                    ts_s = ts_s.tz_localize(None)
+                                if ts_e.tzinfo is not None:
+                                    ts_e = ts_e.tz_localize(None)
+                                si = int(ts_s.value // 1_000_000_000)
+                                ei = int(ts_e.value // 1_000_000_000)
+                                if ei > si:
+                                    cs_list.append(si)
+                                    ce_list.append(ei)
+                            except Exception:
+                                continue
+                        if cs_list:
+                            curt_ms, curt_me = _merge_intervals_sec(
+                                np.asarray(cs_list, dtype=np.int64),
+                                np.asarray(ce_list, dtype=np.int64),
+                            )
+
+                    is_ctx_yat = (
+                        _is_contextual_yat_candidate_mask(ev) & (~is_maj)
+                        if len(curt_ms) > 0
+                        else np.zeros(len(ev), dtype=bool)
+                    )
+
                     for turb in np.unique(turbs):
                         m_t = turbs == turb
-                        ms_all, me_all = _merge_intervals_sec(s_sec[m_t], e_sec[m_t])
+                        if len(curt_ms) > 0 and np.any(m_t & is_ctx_yat):
+                            m_non_ctx = m_t & (~is_ctx_yat)
+                            m_ctx = m_t & is_ctx_yat
+                            ms_c, me_c = _merge_intervals_sec(s_sec[m_ctx], e_sec[m_ctx])
+                            ms_c, me_c = _subtract_intervals_sec(ms_c, me_c, curt_ms, curt_me)
+                            if np.any(m_non_ctx):
+                                all_s = np.concatenate([s_sec[m_non_ctx], ms_c])
+                                all_e = np.concatenate([e_sec[m_non_ctx], me_c])
+                                ms_all, me_all = _merge_intervals_sec(all_s, all_e)
+                            else:
+                                ms_all, me_all = ms_c, me_c
+                        else:
+                            ms_all, me_all = _merge_intervals_sec(s_sec[m_t], e_sec[m_t])
                         down_h_all = _accumulate_intervals_to_hours(ms_all, me_all, grid_start_sec, n_hours)
                         total_down_turb_eq += down_h_all
 
@@ -464,7 +579,11 @@ def parse_gop_excel_dataframe(df_raw: pd.DataFrame) -> Tuple[pd.DataFrame, List[
         warnings_out.append("Geçerli saatlik GÖP satırı bulunamadı.")
         return pd.DataFrame(), warnings_out
 
-    out = pd.DataFrame(rows).drop_duplicates(subset=["Timestamp"], keep="last").sort_values("Timestamp").reset_index(drop=True)
+    raw_out = pd.DataFrame(rows)
+    dup_cnt = int(raw_out.duplicated(subset=["Timestamp"], keep="last").sum())
+    if dup_cnt > 0:
+        warnings_out.append(f"{dup_cnt} yinelenen saat satırı tespit edildi (son satır kullanıldı).")
+    out = raw_out.drop_duplicates(subset=["Timestamp"], keep="last").sort_values("Timestamp").reset_index(drop=True)
     return out, warnings_out
 
 
@@ -557,6 +676,7 @@ def decompose_gop_forecast_error(
     rated_plant_mw: Optional[float] = None,
     df_scada_wind: Optional[pd.DataFrame] = None,
     pure_wind_hours_only: bool = False,
+    wind_threshold_ms: float = 1.0,
 ) -> Tuple[pd.DataFrame, pd.DataFrame, Dict[str, object]]:
     """
     Saatlik GÖP Tahmini (`GÖP Tahmin (MWh)`), Gerçekleşen EPİAŞ/OSOS Üretimi,
@@ -637,7 +757,17 @@ def decompose_gop_forecast_error(
     gop_fc = pd.to_numeric(df["GÖP Tahmin (MWh)"], errors="coerce")
     act_gen = pd.to_numeric(df["Gerç. Üretim (MWh)"], errors="coerce")
 
-    valid_ea = gop_t.notna() & (gop_t > 0) & act_t.notna() & gop_fc.notna()
+    base_ea = gop_t.notna() & (gop_t > 0) & act_t.notna() & gop_fc.notna()
+    if "Toplam Türbin" in df.columns:
+        n_tot_s = pd.to_numeric(df["Toplam Türbin"], errors="coerce")
+        anom_gop_mask = base_ea & n_tot_s.notna() & (n_tot_s > 0) & (gop_t > n_tot_s * 1.005)
+    elif "GÖP EA (%)" in df.columns:
+        gop_ea_s = pd.to_numeric(df["GÖP EA (%)"], errors="coerce")
+        anom_gop_mask = base_ea & gop_ea_s.notna() & (gop_ea_s > 100.5)
+    else:
+        anom_gop_mask = pd.Series(False, index=df.index)
+    anomalous_gop_ea_hours = int(anom_gop_mask.sum())
+    valid_ea = base_ea & (~anom_gop_mask)
     ea_ratio = np.where(valid_ea, act_t / gop_t, np.nan)
     # Hibrit santrallerde (GES > 0.1 MWh) rüzgâr türbini EA ölçeklemesi yalnızca rüzgâr bileşenine uygulanır; GES korunur.
     solar_base = np.where(df["GES Aktif Saat"], np.minimum(gop_fc, solar_mwh), 0.0)
@@ -812,7 +942,8 @@ def decompose_gop_forecast_error(
                 slope = round(float(slope), 2)
                 intercept = round(float(intercept), 2)
 
-        acc_m = w_scope["|Rüzgâr Hatası| (m/s)"] <= 1.0
+        thr_ms = max(0.1, float(wind_threshold_ms or 1.0))
+        acc_m = w_scope["|Rüzgâr Hatası| (m/s)"] <= thr_ms
         w_acc = w_scope.loc[acc_m]
         w_miss = w_scope.loc[~acc_m]
         tot_scope_err = float(w_scope["|EA-Düz. Hata| (MWh)"].sum())
@@ -827,6 +958,7 @@ def decompose_gop_forecast_error(
             "wind_valid_hours": int(len(w_all)),
             "wind_scope_hours": int(len(w_scope)),
             "wind_r2_scope": w_scope_label,
+            "wind_threshold_ms": round(thr_ms, 2),
             "wind_mae_ms": round(wind_mae, 2),
             "wind_rmse_ms": round(wind_rmse, 2),
             "wind_bias_ms": round(wind_bias, 2),
@@ -841,8 +973,39 @@ def decompose_gop_forecast_error(
             "wind_miss_error_share_pct": miss_err_share,
         }
 
+    # Hava hatasından bağımsız: EA sapmasının doğrudan tahmine etkisi (MWh/sa) ve En Çok Etkileyen İlk 10 Gün
+    v_ea_scope = v_noyat if not v_noyat.empty else valid_df
+    ea_direct_mwh = float(v_ea_scope["EA Etki Farkı (MWh)"].abs().mean()) if not v_ea_scope.empty else 0.0
+    ea_direct_nmae = round((ea_direct_mwh / cap_mw) * 100.0, 2) if cap_mw else np.nan
+
+    top_ea_days_rows = []
+    if not v_ea_scope.empty:
+        for d_key, dg in v_ea_scope.groupby("Gün", sort=True):
+            top_ea_days_rows.append(
+                {
+                    "Gün": d_key,
+                    "Saat": int(len(dg)),
+                    "Ort. GÖP Türbin": round(float(dg["GÖP Türbin Sayısı"].mean()), 2),
+                    "Ort. Gerç. Türbin": round(float(dg["Gerç. Emreamade Türbin"].mean()), 2),
+                    "Türbin Sapması": round(float((dg["Gerç. Emreamade Türbin"] - dg["GÖP Türbin Sayısı"]).mean()), 2),
+                    "EA Doğrudan Etki (MWh/sa)": round(float(dg["EA Etki Farkı (MWh)"].abs().mean()), 2),
+                    "Ham Hata (MWh/sa)": round(float(dg["|Ham Hata| (MWh)"].mean()), 2),
+                    "EA-Düz. Hata (MWh/sa)": round(float(dg["|EA-Düz. Hata| (MWh)"].mean()), 2),
+                    "EA Kusursuz Olsaydı Kazanç (MWh/sa)": round(float(dg["EA Hata Kazancı (MWh)"].mean()), 2),
+                }
+            )
+    top_ea_days_df = (
+        pd.DataFrame(top_ea_days_rows)
+        .sort_values(["EA Kusursuz Olsaydı Kazanç (MWh/sa)", "EA Doğrudan Etki (MWh/sa)"], ascending=[False, False])
+        .head(10)
+        .reset_index(drop=True)
+        if top_ea_days_rows
+        else pd.DataFrame()
+    )
+
     summary = {
         "valid_hours": int(len(valid_df)),
+        "anomalous_gop_ea_hours": anomalous_gop_ea_hours,
         "yat_hours": int(valid_df["YAT Saati"].sum()),
         "is_hybrid_plant": is_hybrid_plant,
         "solar_active_hours": total_solar_active,
@@ -856,6 +1019,7 @@ def decompose_gop_forecast_error(
         "ea_gap_pp": round(float(valid_df["Fark (EA Puan %)"].mean()), 2),
         "major_downtime_share_pct": round((maj_down_all / tot_down_all) * 100.0, 1) if tot_down_all > 0 else 0.0,
         "raw_mae_mwh": round(raw_mae_all, 2),
+        "raw_mae_noyat_mwh": round(raw_mae_ny, 2),
         "adj_mae_mwh": round(adj_mae_all, 2),
         "model_only_mae_mwh": round(adj_mae_ny, 2),
         "raw_nmae_pct": round((raw_mae_all / cap_mw) * 100.0, 2) if cap_mw else np.nan,
@@ -864,9 +1028,520 @@ def decompose_gop_forecast_error(
         "ea_error_reduction_pct": (
             round(((raw_mae_ny - adj_mae_ny) / raw_mae_ny) * 100.0, 1) if raw_mae_ny > 1e-6 else 0.0
         ),
+        "ea_direct_impact_mwh": round(ea_direct_mwh, 2),
+        "ea_direct_impact_nmae_pct": ea_direct_nmae,
+        "top_ea_impact_days_df": top_ea_days_df,
         "yat_error_mwh": round(float(valid_df.loc[valid_df["YAT Saati"], "|EA-Düz. Hata| (MWh)"].sum()), 1),
         "total_abs_error_mwh": round(float(valid_df["|Ham Hata| (MWh)"].sum()), 1),
         "daily_df": daily_df,
         **wind_summary,
     }
     return df, monthly_df, summary
+
+
+def analyze_ea_schedule_profile(df_det: pd.DataFrame) -> Dict[str, object]:
+    """
+    Saatlik detay tablosundan Hafta İçi/Hafta Sonu ve Saat Blokları (Gece / Mesai / Akşam)
+    bazında gerçekçi EA profili ve istatistiksel olarak anlamlıysa öneriler üretir.
+    """
+    empty_res: Dict[str, object] = {
+        "weekday_df": pd.DataFrame(),
+        "block_df": pd.DataFrame(),
+        "insights": [],
+        "anomalous_gop_ea_hours": 0,
+        "valid_hours": 0,
+    }
+    if df_det is None or df_det.empty or "Timestamp" not in df_det.columns:
+        return empty_res
+
+    work = df_det.copy()
+    work["Timestamp"] = pd.to_datetime(work["Timestamp"], errors="coerce")
+    gop_ea = pd.to_numeric(work.get("GÖP EA (%)"), errors="coerce")
+    act_ea = pd.to_numeric(work.get("Gerç. EA (%)"), errors="coerce")
+    gop_t = pd.to_numeric(work.get("GÖP Türbin Sayısı"), errors="coerce")
+    act_t = pd.to_numeric(work.get("Gerç. Emreamade Türbin"), errors="coerce")
+    maj_d = pd.to_numeric(work.get("Majör Duruş Eşdeğeri"), errors="coerce").fillna(0.0)
+    oth_d = pd.to_numeric(work.get("Diğer Arıza/Bakım Eşdeğeri"), errors="coerce").fillna(0.0)
+
+    has_pair = work["Timestamp"].notna() & gop_ea.notna() & act_ea.notna() & gop_t.notna() & act_t.notna()
+    anom_mask = has_pair & ((gop_ea > 100.5) | (gop_ea < 0.0))
+    anom_hrs = int(anom_mask.sum())
+    keep = has_pair & (~anom_mask)
+    if not keep.any():
+        empty_res["anomalous_gop_ea_hours"] = anom_hrs
+        return empty_res
+
+    sub = pd.DataFrame(
+        {
+            "Timestamp": work.loc[keep, "Timestamp"],
+            "gop_ea": gop_ea.loc[keep].to_numpy(dtype=np.float64),
+            "act_ea": act_ea.loc[keep].to_numpy(dtype=np.float64),
+            "gop_t": gop_t.loc[keep].to_numpy(dtype=np.float64),
+            "act_t": act_t.loc[keep].to_numpy(dtype=np.float64),
+            "maj_d": maj_d.loc[keep].to_numpy(dtype=np.float64),
+            "oth_d": oth_d.loc[keep].to_numpy(dtype=np.float64),
+        }
+    )
+    sub["Gün Tipi"] = np.where(sub["Timestamp"].dt.dayofweek >= 5, "Hafta Sonu (Cmt–Paz)", "Hafta İçi (Pzt–Cum)")
+    hr = sub["Timestamp"].dt.hour
+    sub["Saat Dilimi"] = np.where(
+        (hr >= 8) & (hr <= 17),
+        "08:00–17:59 (Mesai)",
+        np.where(hr >= 18, "18:00–23:59 (Akşam)", "00:00–07:59 (Gece)"),
+    )
+
+    def _agg(col: str, order: list[str]) -> pd.DataFrame:
+        rows = []
+        for lbl in order:
+            g = sub.loc[sub[col] == lbl]
+            if g.empty:
+                continue
+            rows.append(
+                {
+                    col: lbl,
+                    "Saat": int(len(g)),
+                    "Ort. GÖP EA (%)": round(float(g["gop_ea"].mean()), 2),
+                    "Ort. Gerç. EA (%)": round(float(g["act_ea"].mean()), 2),
+                    "EA Farkı (Gerç.−GÖP)": round(float((g["act_ea"] - g["gop_ea"]).mean()), 2),
+                    "Ort. GÖP Türbin": round(float(g["gop_t"].mean()), 2),
+                    "Ort. Gerç. Türbin": round(float(g["act_t"].mean()), 2),
+                    "Türbin Sapması": round(float((g["act_t"] - g["gop_t"]).mean()), 2),
+                    "Majör Duruş (Adet)": round(float(g["maj_d"].mean()), 2),
+                    "Rutin Arıza/Bakım (Adet)": round(float(g["oth_d"].mean()), 2),
+                }
+            )
+        return pd.DataFrame(rows)
+
+    wk_df = _agg("Gün Tipi", ["Hafta İçi (Pzt–Cum)", "Hafta Sonu (Cmt–Paz)"])
+    blk_df = _agg("Saat Dilimi", ["00:00–07:59 (Gece)", "08:00–17:59 (Mesai)", "18:00–23:59 (Akşam)"])
+
+    insights: list[str] = []
+    if len(wk_df) == 2:
+        wi = wk_df.loc[wk_df["Gün Tipi"].str.startswith("Hafta İçi")].iloc[0]
+        ws = wk_df.loc[wk_df["Gün Tipi"].str.startswith("Hafta Sonu")].iloc[0]
+        diff_wk = float(ws["Ort. Gerç. Türbin"]) - float(wi["Ort. Gerç. Türbin"])
+        if abs(diff_wk) >= 0.30:
+            yön = "daha fazla duruyor" if diff_wk < 0 else "daha az duruyor"
+            insights.append(
+                f"Hafta sonu sahada ortalama **{abs(diff_wk):.2f} türbin** {yön} "
+                f"(Hafta içi `%{wi['Ort. Gerç. EA (%)']:.2f}` vs. Hafta sonu `%{ws['Ort. Gerç. EA (%)']:.2f}`)."
+            )
+        else:
+            insights.append(
+                f"Hafta içi (`%{wi['Ort. Gerç. EA (%)']:.2f}`) ile hafta sonu (`%{ws['Ort. Gerç. EA (%)']:.2f}`) "
+                f"arasında anlamlı bir fark yok ({abs(diff_wk):.2f} türbin); ayrı bir hafta sonu kuralı önerilmez."
+            )
+
+    if len(blk_df) >= 2:
+        worst_idx = blk_df["Rutin Arıza/Bakım (Adet)"].idxmax()
+        best_idx = blk_df["Rutin Arıza/Bakım (Adet)"].idxmin()
+        worst_row = blk_df.loc[worst_idx]
+        best_row = blk_df.loc[best_idx]
+        blk_diff = float(worst_row["Rutin Arıza/Bakım (Adet)"]) - float(best_row["Rutin Arıza/Bakım (Adet)"])
+        if blk_diff >= 0.30:
+            insights.append(
+                f"**{worst_row['Saat Dilimi']}** diliminde rutin arıza/bakım duruşları `{worst_row['Rutin Arıza/Bakım (Adet)']:.2f}` türbin ile "
+                f"en yüksek seviyede (**{best_row['Saat Dilimi']}** diliminden **`+{blk_diff:.2f}` türbin** daha fazla)."
+            )
+        else:
+            insights.append(
+                f"Gece, mesai ve akşam saatleri arasında rutin duruş farkı küçük (`{blk_diff:.2f}` türbin); "
+                f"saat dilimine özel agresif düşüm önerilmez."
+            )
+
+    mean_gap_t = float((sub["act_t"] - sub["gop_t"]).mean())
+    if mean_gap_t <= -0.30:
+        insights.append(
+            f"GÖP planı sahadaki gerçekleşmeye göre ortalama **`{abs(mean_gap_t):.2f}` türbin** iyimser kalmış. "
+            f"Aşağıdaki simülatörde önce **Majör Duruşları Yansıt** seçeneğini, ardından küçük düşümleri test edin."
+        )
+    elif mean_gap_t >= 0.30:
+        insights.append(
+            f"GÖP planı sahadaki gerçekleşmeye göre ortalama **`{mean_gap_t:.2f}` türbin** daha temkinli kalmış "
+            f"(sahada planlanandan fazla türbin çalışmış)."
+        )
+
+    return {
+        "weekday_df": wk_df,
+        "block_df": blk_df,
+        "insights": insights,
+        "anomalous_gop_ea_hours": anom_hrs,
+        "valid_hours": int(len(sub)),
+    }
+
+
+def simulate_gop_ea_strategy(
+    df_det: pd.DataFrame,
+    global_delta_turbines: float = 0.0,
+    workhours_delta_turbines: float = 0.0,
+    night_delta_turbines: float = 0.0,
+    weekend_delta_turbines: float = 0.0,
+    reflect_major_downtimes: bool = False,
+    rated_plant_mw: Optional[float] = None,
+    exclude_yat: bool = True,
+) -> Dict[str, object]:
+    """
+    Seçili GÖP EA kurallarını geçmiş saatlik veri üzerinde test eder (What-If Backtest).
+    İlk yarı (Eğitim) / İkinci yarı (Doğrulama) ayrımıyla aşırı uydurmayı (overfitting) denetler,
+    hem ortalama hatayı (MAE/NMAE) hem sapma yönünü (Bias) ve GÖP altı kalma oranını ölçer.
+    """
+    if df_det is None or df_det.empty:
+        return {"valid_hours": 0}
+
+    work = df_det.copy()
+    work["Timestamp"] = pd.to_datetime(work["Timestamp"], errors="coerce")
+    gop_t = pd.to_numeric(work.get("GÖP Türbin Sayısı"), errors="coerce")
+    act_t = pd.to_numeric(work.get("Gerç. Emreamade Türbin"), errors="coerce")
+    n_tot = pd.to_numeric(work.get("Toplam Türbin"), errors="coerce")
+    maj_d = pd.to_numeric(work.get("Majör Duruş Eşdeğeri"), errors="coerce").fillna(0.0)
+    gop_fc = pd.to_numeric(work.get("GÖP Tahmin (MWh)"), errors="coerce")
+    act_gen = pd.to_numeric(work.get("Gerç. Üretim (MWh)"), errors="coerce")
+    solar_mwh = pd.to_numeric(work.get("Gerç. Güneş (MWh)"), errors="coerce").fillna(0.0).clip(lower=0.0)
+    yat_flag = work["YAT Saati"].fillna(False).astype(bool) if "YAT Saati" in work.columns else pd.Series(False, index=work.index)
+
+    base_ok = (
+        work["Timestamp"].notna()
+        & gop_t.notna()
+        & (gop_t > 0.0)
+        & n_tot.notna()
+        & (n_tot > 0.0)
+        & gop_fc.notna()
+        & act_gen.notna()
+    )
+    if exclude_yat:
+        base_ok = base_ok & (~yat_flag)
+
+    anom_mask = base_ok & (gop_t > n_tot * 1.005)
+    anom_hrs = int(anom_mask.sum())
+    keep = base_ok & (~anom_mask)
+    if not keep.any():
+        return {"valid_hours": 0, "anomalous_gop_ea_hours": anom_hrs}
+
+    sub = work.loc[keep].sort_values("Timestamp").reset_index(drop=True)
+    ts = sub["Timestamp"]
+    g_t = pd.to_numeric(sub["GÖP Türbin Sayısı"], errors="coerce").to_numpy(dtype=np.float64)
+    a_t = pd.to_numeric(sub["Gerç. Emreamade Türbin"], errors="coerce").to_numpy(dtype=np.float64)
+    nt = pd.to_numeric(sub["Toplam Türbin"], errors="coerce").to_numpy(dtype=np.float64)
+    mj = pd.to_numeric(sub["Majör Duruş Eşdeğeri"], errors="coerce").fillna(0.0).to_numpy(dtype=np.float64)
+    fc = pd.to_numeric(sub["GÖP Tahmin (MWh)"], errors="coerce").to_numpy(dtype=np.float64)
+    gen = pd.to_numeric(sub["Gerç. Üretim (MWh)"], errors="coerce").to_numpy(dtype=np.float64)
+    sol = pd.to_numeric(sub.get("Gerç. Güneş (MWh)"), errors="coerce").fillna(0.0).clip(lower=0.0).to_numpy(dtype=np.float64)
+
+    sim_t = g_t.copy()
+    if reflect_major_downtimes:
+        # Majör arızalı türbinler GÖP'te tavan olarak düşülmüş olsaydı
+        max_avail_with_major = np.maximum(0.0, nt - mj)
+        sim_t = np.minimum(sim_t, max_avail_with_major)
+
+    hr = ts.dt.hour.to_numpy()
+    dow = ts.dt.dayofweek.to_numpy()
+    delta = np.full(len(sub), float(global_delta_turbines), dtype=np.float64)
+    if workhours_delta_turbines:
+        delta = delta + np.where((hr >= 8) & (hr <= 17), float(workhours_delta_turbines), 0.0)
+    if night_delta_turbines:
+        delta = delta + np.where(hr <= 7, float(night_delta_turbines), 0.0)
+    if weekend_delta_turbines:
+        delta = delta + np.where(dow >= 5, float(weekend_delta_turbines), 0.0)
+
+    sim_t = np.clip(sim_t + delta, 0.0, nt)
+
+    # Hibrit santral koruması: ölçekleme yalnızca rüzgâr bileşenine uygulanır
+    ges_active = sol > 0.1
+    solar_base = np.where(ges_active, np.minimum(fc, sol), 0.0)
+    wind_part = np.maximum(0.0, fc - solar_base)
+    ratio = sim_t / g_t
+    sim_fc = solar_base + wind_part * ratio
+
+    raw_err = fc - gen
+    sim_err = sim_fc - gen
+    raw_abs = np.abs(raw_err)
+    sim_abs = np.abs(sim_err)
+
+    cap_mw = float(rated_plant_mw) if (rated_plant_mw and rated_plant_mw > 0) else None
+
+    def _stats(r_e: np.ndarray, s_e: np.ndarray) -> Dict[str, float]:
+        r_mae = float(np.mean(np.abs(r_e))) if len(r_e) else np.nan
+        s_mae = float(np.mean(np.abs(s_e))) if len(s_e) else np.nan
+        r_bias = float(np.mean(r_e)) if len(r_e) else np.nan
+        s_bias = float(np.mean(s_e)) if len(s_e) else np.nan
+        # Tahmin > Gerçek (GÖP altı üretim / negatif dengesizlik riski)
+        r_under_pct = float(np.mean(r_e > 0.05) * 100.0) if len(r_e) else np.nan
+        s_under_pct = float(np.mean(s_e > 0.05) * 100.0) if len(s_e) else np.nan
+        red_pct = ((r_mae - s_mae) / r_mae * 100.0) if (pd.notna(r_mae) and r_mae > 1e-6) else 0.0
+        return {
+            "hours": int(len(r_e)),
+            "raw_mae_mwh": round(r_mae, 2) if pd.notna(r_mae) else np.nan,
+            "sim_mae_mwh": round(s_mae, 2) if pd.notna(s_mae) else np.nan,
+            "raw_nmae_pct": round((r_mae / cap_mw) * 100.0, 2) if (cap_mw and pd.notna(r_mae)) else np.nan,
+            "sim_nmae_pct": round((s_mae / cap_mw) * 100.0, 2) if (cap_mw and pd.notna(s_mae)) else np.nan,
+            "reduction_pct": round(red_pct, 2),
+            "raw_bias_mwh": round(r_bias, 2) if pd.notna(r_bias) else np.nan,
+            "sim_bias_mwh": round(s_bias, 2) if pd.notna(s_bias) else np.nan,
+            "raw_under_pct": round(r_under_pct, 1) if pd.notna(r_under_pct) else np.nan,
+            "sim_under_pct": round(s_under_pct, 1) if pd.notna(s_under_pct) else np.nan,
+        }
+
+    overall = _stats(raw_err, sim_err)
+    mid = len(sub) // 2
+    first_half = _stats(raw_err[:mid], sim_err[:mid]) if mid >= 12 else None
+    second_half = _stats(raw_err[mid:], sim_err[mid:]) if (len(sub) - mid) >= 12 else None
+
+    # Normal vs. Kriz (büyük duruş sapması) günleri ayrımı
+    ea_gap_pp = ((a_t - g_t) / nt) * 100.0
+    daily_tmp = pd.DataFrame(
+        {
+            "Gün": ts.dt.strftime("%Y-%m-%d"),
+            "raw_abs": raw_abs,
+            "sim_abs": sim_abs,
+            "raw_err": raw_err,
+            "sim_err": sim_err,
+            "ea_gap_pp": ea_gap_pp,
+            "g_t": g_t,
+            "sim_t": sim_t,
+            "a_t": a_t,
+        }
+    )
+    daily_agg = (
+        daily_tmp.groupby("Gün", as_index=False)
+        .agg(
+            Saat=("raw_abs", "size"),
+            Mevcut_MAE=("raw_abs", "mean"),
+            Simule_MAE=("sim_abs", "mean"),
+            Ort_GOP_Turbin=("g_t", "mean"),
+            Simule_GOP_Turbin=("sim_t", "mean"),
+            Ort_Gerc_Turbin=("a_t", "mean"),
+            Ort_EA_Fark=("ea_gap_pp", "mean"),
+        )
+        .sort_values("Gün")
+        .reset_index(drop=True)
+    )
+    daily_agg["Kazanç (MWh/sa)"] = (daily_agg["Mevcut_MAE"] - daily_agg["Simule_MAE"]).round(2)
+    daily_agg = daily_agg.rename(
+        columns={
+            "Mevcut_MAE": "Mevcut Hata (MWh)",
+            "Simule_MAE": "Simüle Hata (MWh)",
+            "Ort_GOP_Turbin": "Mevcut GÖP Türbin",
+            "Simule_GOP_Turbin": "Simüle GÖP Türbin",
+            "Ort_Gerc_Turbin": "Gerç. Türbin",
+            "Ort_EA_Fark": "EA Farkı (puan)",
+        }
+    )
+    for c in ("Mevcut Hata (MWh)", "Simüle Hata (MWh)", "Mevcut GÖP Türbin", "Simüle GÖP Türbin", "Gerç. Türbin", "EA Farkı (puan)"):
+        daily_agg[c] = daily_agg[c].round(2)
+
+    crisis_days = set(daily_agg.loc[daily_agg["EA Farkı (puan)"].abs() >= 5.0, "Gün"])
+    is_crisis_hr = daily_tmp["Gün"].isin(crisis_days).to_numpy()
+    crisis_stats = _stats(raw_err[is_crisis_hr], sim_err[is_crisis_hr]) if is_crisis_hr.any() else None
+    normal_stats = _stats(raw_err[~is_crisis_hr], sim_err[~is_crisis_hr]) if (~is_crisis_hr).any() else None
+
+    consistency = "Yetersiz veri"
+    if first_half and second_half:
+        r1 = float(first_half["reduction_pct"])
+        r2 = float(second_half["reduction_pct"])
+        if r1 > 0.3 and r2 > 0.3:
+            consistency = "Tutarlı İyileşme (Her iki dönemde de hatayı düşürdü)"
+        elif r1 < -0.3 and r2 < -0.3:
+            consistency = "Tutarlı Kötüleşme (Her iki dönemde de hatayı büyüttü)"
+        elif abs(r1) <= 0.3 and abs(r2) <= 0.3:
+            consistency = "Nötr (Anlamlı fark yaratmadı)"
+        else:
+            consistency = "Riskli / Döneme Özgü (Bir yarıda iyileştirirken diğerinde bozdu)"
+
+    return {
+        "valid_hours": int(len(sub)),
+        "anomalous_gop_ea_hours": anom_hrs,
+        "overall": overall,
+        "first_half": first_half,
+        "second_half": second_half,
+        "crisis_stats": crisis_stats,
+        "normal_stats": normal_stats,
+        "crisis_day_count": int(len(crisis_days)),
+        "consistency_label": consistency,
+        "avg_sim_gop_turbines": round(float(np.mean(sim_t)), 2),
+        "avg_raw_gop_turbines": round(float(np.mean(g_t)), 2),
+        "avg_act_turbines": round(float(np.mean(a_t)), 2),
+        "daily_df": daily_agg,
+    }
+
+
+def compute_daily_energy_balance(
+    df_det: pd.DataFrame,
+    df_daily_loss: pd.DataFrame,
+    rated_plant_mw: Optional[float] = None,
+    exclude_yat_days: bool = False,
+    exclude_ges: bool = False,
+    include_curtail_loss: bool = True,
+) -> Tuple[pd.DataFrame, Dict[str, object]]:
+    """
+    Yol 1 (%100 Çalışırlık / Sıfır Arıza Seviyesi) Günlük Enerji Bilançosu:
+      - Tümü (RES+GES):
+          Sol Taraf = GÖP %100 Potansiyel = GES_taban + RES_tahmin / GÖP_EA
+          Sağ Taraf = Gerç. Toplam Üretim (EPİAŞ RES+GES) + RES Arıza Kaybı (IEC) [+ YAT Kaybı (IEC)]
+      - GES Hariç (Yaklaşık RES Bilançosu):
+          Sol Taraf = max(0, GÖP_Tahmin - Gerç. GES) / GÖP_EA  (gündüz güneş bulutlanma sapması dahil!)
+          Sağ Taraf = Gerç. Rüzgâr Üretimi (EPİAŞ Wind) + RES Arıza Kaybı (IEC) [+ YAT Kaybı (IEC)]
+
+    Korumalar:
+      * Yalnızca `df_daily_loss` (Down_Loss_MWh_IEC) ile ortak eşleşen günler alınır; eksik günler asla 0 sayılmaz.
+      * `GÖP EA > %100.5` veya `< %10` olan bozuk saatler dışlanır ve raporlanır.
+      * Günlük `Down_Loss_MWh_IEC` 24 saatlik olduğu için yalnızca en az 22 geçerli saati olan tam günler kıyaslanır.
+    """
+    empty_meta: Dict[str, object] = {
+        "valid_days": 0,
+        "anomalous_ea_hours": 0,
+        "partial_days_excluded": 0,
+        "missing_loss_days": 0,
+        "loss_max_date": None,
+        "yat_days_excluded": 0,
+    }
+    if df_det is None or df_det.empty or df_daily_loss is None or df_daily_loss.empty:
+        return pd.DataFrame(), empty_meta
+
+    work = df_det.copy()
+    work["Timestamp"] = pd.to_datetime(work["Timestamp"], errors="coerce")
+    gop_t = pd.to_numeric(work.get("GÖP Türbin Sayısı"), errors="coerce")
+    n_tot = pd.to_numeric(work.get("Toplam Türbin"), errors="coerce")
+    gop_fc = pd.to_numeric(work.get("GÖP Tahmin (MWh)"), errors="coerce")
+    act_gen = pd.to_numeric(work.get("Gerç. Üretim (MWh)"), errors="coerce")
+    act_sol = pd.to_numeric(work.get("Gerç. Güneş (MWh)"), errors="coerce").fillna(0.0).clip(lower=0.0)
+    if "Gerç. Rüzgâr (MWh)" in work.columns:
+        act_wnd = pd.to_numeric(work["Gerç. Rüzgâr (MWh)"], errors="coerce").fillna(np.maximum(0.0, act_gen - act_sol))
+    else:
+        act_wnd = np.maximum(0.0, act_gen - act_sol)
+    yat_flag = work["YAT Saati"].fillna(False).astype(bool) if "YAT Saati" in work.columns else pd.Series(False, index=work.index)
+
+    has_core = work["Timestamp"].notna() & gop_t.notna() & n_tot.notna() & (n_tot > 0.0) & gop_fc.notna() & act_gen.notna()
+    ea_frac = np.where(has_core, gop_t / n_tot, np.nan)
+    anom_mask = has_core & ((ea_frac > 1.005) | (ea_frac < 0.10) | (~np.isfinite(ea_frac)))
+    anom_hrs = int(anom_mask.sum())
+    keep = has_core & (~anom_mask)
+    if not keep.any():
+        empty_meta["anomalous_ea_hours"] = anom_hrs
+        return pd.DataFrame(), empty_meta
+
+    sub = pd.DataFrame(
+        {
+            "Gün": work.loc[keep, "Timestamp"].dt.strftime("%Y-%m-%d"),
+            "gop_fc": gop_fc.loc[keep].to_numpy(dtype=np.float64),
+            "act_gen": act_gen.loc[keep].to_numpy(dtype=np.float64),
+            "act_wnd": act_wnd.loc[keep].to_numpy(dtype=np.float64),
+            "act_sol": act_sol.loc[keep].to_numpy(dtype=np.float64),
+            "ea_frac": ea_frac[keep],
+            "yat": yat_flag.loc[keep].to_numpy(dtype=bool),
+        }
+    )
+    ges_act = sub["act_sol"].to_numpy() > 0.1
+    solar_base = np.where(ges_act, np.minimum(sub["gop_fc"].to_numpy(), sub["act_sol"].to_numpy()), 0.0)
+    wind_fc_part = np.maximum(0.0, sub["gop_fc"].to_numpy() - solar_base)
+    res_pot_100 = wind_fc_part / sub["ea_frac"].to_numpy()
+
+    if exclude_ges:
+        sub["gop_pot_100"] = res_pot_100
+        sub["act_prod_scope"] = sub["act_wnd"]
+    else:
+        sub["gop_pot_100"] = solar_base + res_pot_100
+        sub["act_prod_scope"] = sub["act_gen"]
+
+    daily_h = (
+        sub.groupby("Gün", as_index=False)
+        .agg(
+            Saat=("gop_fc", "size"),
+            YAT_Saati=("yat", "sum"),
+            Ham_GOP_MWh=("gop_fc", "sum"),
+            GOP_100_Pot_MWh=("gop_pot_100", "sum"),
+            Gerc_Uretim_MWh=("act_prod_scope", "sum"),
+            Gerc_GES_MWh=("act_sol", "sum"),
+            Ort_GOP_EA_Pct=("ea_frac", lambda s: float(s.mean() * 100.0)),
+        )
+        .sort_values("Gün")
+        .reset_index(drop=True)
+    )
+
+    # Günlük kayıp tablosu (Down_Loss_MWh_IEC + Curtail_Loss_MWh_IEC)
+    dl = df_daily_loss.copy()
+    dl["Gün"] = pd.to_datetime(dl["Date"], errors="coerce").dt.strftime("%Y-%m-%d")
+    dl = dl.dropna(subset=["Gün"])
+    loss_max_date = pd.to_datetime(dl["Gün"]).max().date() if not dl.empty else None
+
+    down_col = "Down_Loss_MWh_IEC" if "Down_Loss_MWh_IEC" in dl.columns else "Down_Loss_MWh_Standart"
+    curt_col = "Curtail_Loss_MWh_IEC" if "Curtail_Loss_MWh_IEC" in dl.columns else None
+    dl_agg = pd.DataFrame({"Gün": dl["Gün"]})
+    dl_agg["RES_Ariza_Kaybi_MWh"] = pd.to_numeric(dl[down_col], errors="coerce").fillna(0.0) if down_col in dl.columns else 0.0
+    dl_agg["YAT_Kaybi_MWh"] = pd.to_numeric(dl[curt_col], errors="coerce").fillna(0.0) if (curt_col and curt_col in dl.columns) else 0.0
+    dl_agg = dl_agg.groupby("Gün", as_index=False)[["RES_Ariza_Kaybi_MWh", "YAT_Kaybi_MWh"]].sum()
+
+    # Eksik saatli günleri ayır (24 saatlik Down_Loss ile adil kıyas için >=22 saat)
+    full_mask = daily_h["Saat"] >= 22
+    partial_excluded = int((~full_mask).sum())
+    daily_full = daily_h.loc[full_mask].copy()
+
+    matched_keys = set(dl_agg["Gün"])
+    missing_loss_days = int((~daily_full["Gün"].isin(matched_keys)).sum())
+
+    merged = daily_full.merge(dl_agg, on="Gün", how="inner")
+    yat_days_excl = 0
+    if exclude_yat_days and not merged.empty:
+        ym = (merged["YAT_Saati"] > 0) | (merged["YAT_Kaybi_MWh"] > 0.5)
+        yat_days_excl = int(ym.sum())
+        merged = merged.loc[~ym].copy()
+
+    if merged.empty:
+        return pd.DataFrame(), {
+            "valid_days": 0,
+            "anomalous_ea_hours": anom_hrs,
+            "partial_days_excluded": partial_excluded,
+            "missing_loss_days": missing_loss_days,
+            "loss_max_date": loss_max_date,
+            "yat_days_excluded": yat_days_excl,
+        }
+
+    added_yat = merged["YAT_Kaybi_MWh"] if include_curtail_loss else 0.0
+    merged["Gerc_Pot_100_MWh"] = merged["Gerc_Uretim_MWh"] + merged["RES_Ariza_Kaybi_MWh"] + added_yat
+    merged["Fark_MWh"] = merged["GOP_100_Pot_MWh"] - merged["Gerc_Pot_100_MWh"]
+    merged["|Fark|_MWh"] = merged["Fark_MWh"].abs()
+
+    out_df = pd.DataFrame(
+        {
+            "Gün": merged["Gün"],
+            "Saat": merged["Saat"].astype(int),
+            "Ort. GÖP EA (%)": merged["Ort_GOP_EA_Pct"].round(2),
+            "GÖP %100 Potansiyel (MWh)": merged["GOP_100_Pot_MWh"].round(2),
+            "Gerç. Üretim (MWh)": merged["Gerc_Uretim_MWh"].round(2),
+            "RES Arıza Kaybı (MWh)": merged["RES_Ariza_Kaybi_MWh"].round(2),
+            "YAT Kaybı (MWh)": merged["YAT_Kaybi_MWh"].round(2),
+            "Gerç. + Kayıp Toplamı (MWh)": merged["Gerc_Pot_100_MWh"].round(2),
+            "Bilanço Farkı (MWh)": merged["Fark_MWh"].round(2),
+            "Mutlak Sapma (MWh)": merged["|Fark|_MWh"].round(2),
+        }
+    ).sort_values("Gün").reset_index(drop=True)
+
+    tot_gop_100 = float(out_df["GÖP %100 Potansiyel (MWh)"].sum())
+    tot_gerc_100 = float(out_df["Gerç. + Kayıp Toplamı (MWh)"].sum())
+    tot_ariza = float(out_df["RES Arıza Kaybı (MWh)"].sum())
+    tot_yat_loss = float(out_df["YAT Kaybı (MWh)"].sum())
+    tot_ges = float(merged["Gerc_GES_MWh"].sum())
+    net_diff = tot_gop_100 - tot_gerc_100
+    net_diff_pct = (net_diff / tot_gerc_100 * 100.0) if tot_gerc_100 > 1e-6 else np.nan
+    daily_mae = float(out_df["Mutlak Sapma (MWh)"].mean())
+    cap_mw = float(rated_plant_mw) if (rated_plant_mw and rated_plant_mw > 0) else None
+    daily_nmae_pct = (daily_mae / (cap_mw * 24.0) * 100.0) if cap_mw else np.nan
+
+    meta = {
+        "valid_days": int(len(out_df)),
+        "anomalous_ea_hours": anom_hrs,
+        "partial_days_excluded": partial_excluded,
+        "missing_loss_days": missing_loss_days,
+        "loss_max_date": loss_max_date,
+        "yat_days_excluded": yat_days_excl,
+        "total_gop_pot_100_mwh": round(tot_gop_100, 1),
+        "total_gerc_pot_100_mwh": round(tot_gerc_100, 1),
+        "total_res_ariza_mwh": round(tot_ariza, 1),
+        "total_yat_loss_mwh": round(tot_yat_loss, 1),
+        "total_ges_mwh": round(tot_ges, 1),
+        "net_diff_mwh": round(net_diff, 1),
+        "net_diff_pct": round(net_diff_pct, 2) if pd.notna(net_diff_pct) else np.nan,
+        "daily_mae_mwh": round(daily_mae, 1),
+        "daily_nmae_pct": round(daily_nmae_pct, 2) if pd.notna(daily_nmae_pct) else np.nan,
+        "has_ges_in_window": bool(tot_ges > 1.0),
+    }
+    return out_df, meta
