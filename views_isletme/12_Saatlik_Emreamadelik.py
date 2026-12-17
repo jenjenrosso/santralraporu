@@ -299,7 +299,7 @@ def main() -> None:
                     x=df_hourly["Timestamp"],
                     y=df_hourly["GÖP Türbin Sayısı"],
                     mode="lines",
-                    line=dict(color="#0284c7", width=2.5, dash="dash", shape="hv"),
+                    line=dict(color="#0284c7", width=2.5, shape="hv"),
                     name="GÖP Türbin Sayısı",
                     hovertemplate="<b>GÖP:</b> %{y:.2f} türbin<extra></extra>",
                 ),
@@ -454,11 +454,76 @@ def _render_error_decomposition_tab(
         return
 
     _safe_p2 = "".join(ch if (ch.isalnum() or ch in ("-", "_")) else "_" for ch in sel_plant).strip("_")
+    _excl_key = f"herr_excl_ranges_{_safe_p2}"
+    if _excl_key not in st.session_state:
+        st.session_state[_excl_key] = []
+    _excl_ranges = list(st.session_state[_excl_key])
+
+    # ── Hariç Tutulan Zaman Aralıklarını Uygula ──
+    df_hourly_work = df_hourly
+    if _excl_ranges and "Timestamp" in df_hourly_work.columns:
+        _ts_s = pd.to_datetime(df_hourly_work["Timestamp"], errors="coerce")
+        _keep_mask = pd.Series(True, index=df_hourly_work.index)
+        for _s_iso, _e_iso in _excl_ranges:
+            _s_dt = pd.to_datetime(_s_iso, errors="coerce")
+            _e_dt = pd.to_datetime(_e_iso, errors="coerce")
+            if pd.notna(_s_dt) and pd.notna(_e_dt):
+                _keep_mask &= ~((_ts_s >= _s_dt) & (_ts_s <= _e_dt))
+        df_hourly_work = df_hourly_work.loc[_keep_mask].copy()
+
+    # ── Rüzgâr Sapma Filtresi UI ──
+    fc1, fc2 = st.columns([1.6, 1.0])
+    with fc1:
+        _wind_mode = st.radio(
+            "🌬️ Rüzgâr Sapma Filtresi",
+            ["Tümü", "Rüzgâr İsabetli (|ΔV| ≤ Eşik)", "Rüzgâr Sapmalı (|ΔV| > Eşik)"],
+            horizontal=True,
+            key=f"herr_wmode_{_safe_p2}",
+        )
+    with fc2:
+        _wind_thr = st.number_input(
+            "Rüzgâr Sapma Eşiği (m/s)",
+            min_value=0.1,
+            max_value=10.0,
+            value=1.0,
+            step=0.5,
+            key=f"herr_wthr_{_safe_p2}",
+            disabled=(_wind_mode == "Tümü"),
+        )
+
+    if _excl_ranges:
+        st.caption("🚫 **Hariç Tutulan Zaman Aralıkları:**")
+        _chip_cols = st.columns(min(len(_excl_ranges) + 1, 6))
+        for _idx, (_s_iso, _e_iso) in enumerate(_excl_ranges):
+            _lbl = f"❌ {pd.to_datetime(_s_iso).strftime('%d.%m')}–{pd.to_datetime(_e_iso).strftime('%d.%m')}"
+            with _chip_cols[_idx % len(_chip_cols)]:
+                if st.button(_lbl, key=f"herr_del_{_safe_p2}_{_idx}"):
+                    st.session_state[_excl_key].pop(_idx)
+                    st.rerun()
+        with _chip_cols[min(len(_excl_ranges), len(_chip_cols) - 1)]:
+            if st.button("🗑️ Tümünü Temizle", key=f"herr_clr_{_safe_p2}"):
+                st.session_state[_excl_key] = []
+                st.rerun()
+
     df_det, df_mon, summary, epias_max = build_forecast_error_analysis(
         sel_plant,
-        df_hourly,
+        df_hourly_work,
         pure_wind_hours_only=False,
     )
+
+    if _wind_mode != "Tümü" and not df_det.empty and "Rüzgâr Hatası (GÖP − SCADA, m/s)" in df_det.columns:
+        _w_err = pd.to_numeric(df_det["Rüzgâr Hatası (GÖP − SCADA, m/s)"], errors="coerce").abs()
+        if _wind_mode.startswith("Rüzgâr İsabetli"):
+            _w_ts = set(pd.to_datetime(df_det.loc[_w_err <= float(_wind_thr), "Timestamp"], errors="coerce").dropna())
+        else:
+            _w_ts = set(pd.to_datetime(df_det.loc[_w_err > float(_wind_thr), "Timestamp"], errors="coerce").dropna())
+        _hw_ts = pd.to_datetime(df_hourly_work["Timestamp"], errors="coerce")
+        df_hourly_work = df_hourly_work.loc[_hw_ts.isin(_w_ts)].copy()
+        df_det, df_mon, summary, epias_max = build_forecast_error_analysis(
+            sel_plant,
+            df_hourly_work,
+            pure_wind_hours_only=False,
+        )
 
     if epias_max is not None and end_d > epias_max:
         st.warning(
@@ -485,7 +550,7 @@ def _render_error_decomposition_tab(
         if pure_wind_only:
             df_det, df_mon, summary, epias_max = build_forecast_error_analysis(
                 sel_plant,
-                df_hourly,
+                df_hourly_work,
                 pure_wind_hours_only=True,
             )
 
@@ -771,7 +836,29 @@ def _render_error_decomposition_tab(
             col=1,
         )
         fig_e.update_yaxes(title_text=f"NMAE ({metric_suffix})" if use_nmae else "MAE (MWh)", row=2, col=1)
-        st.plotly_chart(fig_e, width="stretch")
+        _ev = st.plotly_chart(
+            fig_e,
+            width="stretch",
+            on_select="rerun",
+            selection_mode="box",
+            key=f"herr_fig_e_{_safe_p2}",
+        )
+        _sel_pts = (_ev.get("selection") or {}).get("points") or [] if isinstance(_ev, dict) else getattr(getattr(_ev, "selection", None), "points", []) or []
+        _xs = [p.get("x") for p in _sel_pts if isinstance(p, dict) and p.get("x") is not None]
+        if _xs:
+            _parsed = pd.to_datetime(_xs, errors="coerce").dropna()
+            if not _parsed.empty:
+                _s_dt = _parsed.min().normalize()
+                _e_dt = (_parsed.max() + pd.offsets.MonthEnd(0)).normalize() + pd.Timedelta(hours=23, minutes=59, seconds=59) if use_monthly else _parsed.max().normalize() + pd.Timedelta(hours=23, minutes=59, seconds=59)
+                if st.button(
+                    f"➕ Seçili Aralığı Hariç Tut ({_s_dt.strftime('%d.%m.%Y')} – {_e_dt.strftime('%d.%m.%Y')})",
+                    key=f"herr_add_excl_{_safe_p2}",
+                    type="primary",
+                ):
+                    _pair = (_s_dt.isoformat(), _e_dt.isoformat())
+                    if _pair not in st.session_state[_excl_key]:
+                        st.session_state[_excl_key].append(_pair)
+                    st.rerun()
 
         # ── GRAFİK 2: HUB-HEIGHT RÜZGÂR FORENSİKS (ZAMAN SERİSİ + R² SCATTER) ──
         if has_wind and "Ort. GÖP Rüzgâr (m/s)" in plot_df.columns:
