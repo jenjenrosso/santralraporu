@@ -13,6 +13,7 @@ import logging
 import os
 from typing import Dict, Optional, Tuple
 
+import numpy as np
 import pandas as pd
 
 from calculators.hourly_availability import (
@@ -226,6 +227,243 @@ def load_curtailment_intervals_for_window(
         else:
             merged.append((s_cur, e_cur))
     return merged
+
+
+def build_hourly_gantt_events_for_window(
+    plant_id: str,
+    start_date: datetime.date,
+    end_date: datetime.date,
+    include_yat_as_downtime: bool = False,
+    min_duration_min: float = 15.0,
+    max_events: int = 800,
+    excl_ranges: Optional[list[tuple[str, str]]] = None,
+) -> Tuple[pd.DataFrame, Dict[str, object]]:
+    """Seçili santral ve pencere için türbin bazlı arıza/duruş Gantt verisini üretir.
+
+    - Mevcut önbellekli `_load_plant_events_for_hourly_cached` çıktısını yeniden kullanır (sıfır ek disk I/O).
+    - Saatlik EA grafiğiyle birebir aynı YAT koruması ve hariç tutma aralıklarını uygular.
+    - Tarayıcı RAM koruması için `min_duration_min` (Majör hariç) ve `max_events` tavanı uygular.
+    """
+    empty_cols = [
+        "Türbin",
+        "Start_DT",
+        "End_DT",
+        "Süre (dk)",
+        "Süre (sa)",
+        "Grup",
+        "Olay Kodu",
+        "Açıklama",
+    ]
+    meta: Dict[str, object] = {
+        "total_matched": 0,
+        "shown": 0,
+        "truncated": False,
+        "t0": pd.Timestamp(datetime.datetime.combine(start_date, datetime.time(0, 0, 0))),
+        "t1": pd.Timestamp(datetime.datetime.combine(end_date, datetime.time(0, 0, 0))) + pd.Timedelta(days=1),
+    }
+
+    ev_path = str(oku_event(plant_id))
+    maj_db = str(oku_ortak("major_downtimes.db"))
+    df_ev = _load_plant_events_for_hourly_cached(
+        plant_id=plant_id,
+        event_path=ev_path,
+        event_mtime_ns=_file_mtime_ns(ev_path),
+        major_db_mtime_ns=_file_mtime_ns(maj_db),
+        major_wal_mtime_ns=_file_mtime_ns(maj_db + "-wal"),
+    )
+    if df_ev is None or df_ev.empty:
+        return pd.DataFrame(columns=empty_cols), meta
+
+    s_col = next((c for c in ("Time from", "Start_Time", "start_dt") if c in df_ev.columns), None)
+    e_col = next((c for c in ("Time to", "End_Time", "end_dt") if c in df_ev.columns), None)
+    t_col = next((c for c in ("Turbine", "turbine") if c in df_ev.columns), None)
+    if not (s_col and e_col and t_col):
+        return pd.DataFrame(columns=empty_cols), meta
+
+    t0: pd.Timestamp = meta["t0"]  # type: ignore[assignment]
+    t1: pd.Timestamp = meta["t1"]  # type: ignore[assignment]
+
+    ev = df_ev.copy()
+    s_dt = pd.to_datetime(ev[s_col], errors="coerce")
+    e_dt = pd.to_datetime(ev[e_col], errors="coerce")
+    valid = s_dt.notna() & e_dt.notna() & (e_dt > s_dt) & (s_dt < t1) & (e_dt > t0)
+    ev = ev.loc[valid].copy()
+    if ev.empty:
+        return pd.DataFrame(columns=empty_cols), meta
+
+    s_dt = pd.to_datetime(ev[s_col])
+    e_dt = pd.to_datetime(ev[e_col])
+    if s_dt.dt.tz is not None:
+        s_dt = s_dt.dt.tz_localize(None)
+    if e_dt.dt.tz is not None:
+        e_dt = e_dt.dt.tz_localize(None)
+
+    # Majör duruş maskesi
+    if "Is_Major_Override" in ev.columns:
+        is_maj = ev["Is_Major_Override"].fillna(False).astype(bool).to_numpy()
+    elif "Category" in ev.columns:
+        is_maj = ev["Category"].fillna("").astype(str).str.lower().str.contains("majör|major", regex=True).to_numpy()
+    else:
+        is_maj = np.zeros(len(ev), dtype=bool)
+
+    # YAT maskesi (explicit + resmi YAT penceresi içi bağlamsal)
+    try:
+        from domain.enums import is_yat_dispatch_event_mask
+
+        is_yat = is_yat_dispatch_event_mask(ev)
+    except Exception:
+        is_yat = np.zeros(len(ev), dtype=bool)
+
+    if not include_yat_as_downtime:
+        from calculators.hourly_availability import _is_contextual_yat_candidate_mask
+
+        keep = ~is_yat
+        curt_ivs = load_curtailment_intervals_for_window(plant_id, start_date, end_date)
+        if curt_ivs and keep.any():
+            ctx_cand = _is_contextual_yat_candidate_mask(ev) & (~is_maj) & keep
+            if ctx_cand.any():
+                s_np = s_dt.to_numpy()
+                e_np = e_dt.to_numpy()
+                in_curt = np.zeros(len(ev), dtype=bool)
+                for cs, ce in curt_ivs:
+                    in_curt |= (s_np < ce.to_datetime64()) & (e_np > cs.to_datetime64())
+                keep &= ~(ctx_cand & in_curt)
+        ev = ev.loc[keep].copy()
+        s_dt = s_dt.loc[keep]
+        e_dt = e_dt.loc[keep]
+        is_maj = is_maj[keep]
+        is_yat = is_yat[keep]
+
+    if ev.empty:
+        return pd.DataFrame(columns=empty_cols), meta
+
+    # Pencere sınırlarına kırp
+    s_clip = s_dt.clip(lower=t0)
+    e_clip = e_dt.clip(upper=t1)
+    ok_span = e_clip > s_clip
+    if not ok_span.any():
+        return pd.DataFrame(columns=empty_cols), meta
+
+    ev = ev.loc[ok_span].copy()
+    s_clip = s_clip.loc[ok_span]
+    e_clip = e_clip.loc[ok_span]
+    is_maj = is_maj[ok_span.to_numpy()]
+    is_yat = is_yat[ok_span.to_numpy()]
+
+    # Kullanıcının hariç tuttuğu aralıklara tamamen düşen olayları gizle
+    if excl_ranges:
+        s_np = s_clip.to_numpy()
+        e_np = e_clip.to_numpy()
+        drop_ex = np.zeros(len(ev), dtype=bool)
+        for ex_s_iso, ex_e_iso in excl_ranges:
+            ex_s = pd.to_datetime(ex_s_iso, errors="coerce")
+            ex_e = pd.to_datetime(ex_e_iso, errors="coerce")
+            if pd.notna(ex_s) and pd.notna(ex_e):
+                drop_ex |= (s_np >= ex_s.to_datetime64()) & (e_np <= ex_e.to_datetime64()) & (~is_maj)
+        if drop_ex.any():
+            keep_ex = ~drop_ex
+            ev = ev.loc[keep_ex].copy()
+            s_clip = s_clip.loc[keep_ex]
+            e_clip = e_clip.loc[keep_ex]
+            is_maj = is_maj[keep_ex]
+            is_yat = is_yat[keep_ex]
+
+    if ev.empty:
+        return pd.DataFrame(columns=empty_cols), meta
+
+    dur_min = (e_clip - s_clip).dt.total_seconds().to_numpy(dtype=float) / 60.0
+    min_thr = max(0.0, float(min_duration_min or 0.0))
+    keep_dur = is_maj | (dur_min >= min_thr)
+    if not keep_dur.any():
+        return pd.DataFrame(columns=empty_cols), meta
+
+    ev = ev.loc[keep_dur].copy()
+    s_clip = s_clip.loc[keep_dur]
+    e_clip = e_clip.loc[keep_dur]
+    dur_min = dur_min[keep_dur]
+    is_maj = is_maj[keep_dur]
+    is_yat = is_yat[keep_dur]
+
+    cat_low = (
+        ev["Category"].fillna("").astype(str).str.lower()
+        if "Category" in ev.columns
+        else pd.Series("", index=ev.index)
+    )
+    txt_low = (
+        ev["Event text"].fillna("").astype(str).str.lower()
+        if "Event text" in ev.columns
+        else pd.Series("", index=ev.index)
+    )
+    comb = (cat_low + " " + txt_low).to_numpy()
+
+    is_env = pd.Series(comb).str.contains(
+        r"çevresel|cevresel|environ|storm|fırtına|firtina|high wind|ice|icing|buz|bat shield|swds",
+        regex=True,
+        na=False,
+    ).to_numpy()
+    is_maint = pd.Series(comb).str.contains(
+        r"bakım|bakim|maint|servis|service|information|bilgi|manuel|manual|operasyonel|repair|inspection",
+        regex=True,
+        na=False,
+    ).to_numpy()
+
+    grup = np.where(
+        is_maj,
+        "Majör Duruş",
+        np.where(
+            is_yat,
+            "YAT / Kısıntı",
+            np.where(
+                is_env,
+                "Çevresel / Hava",
+                np.where(is_maint, "Bakım / Operasyonel", "Arıza (Fault)"),
+            ),
+        ),
+    )
+
+    ev_code = (
+        ev["Event"].fillna("").astype(str).str.strip().to_numpy()
+        if "Event" in ev.columns
+        else np.full(len(ev), "", dtype=object)
+    )
+    ev_desc = (
+        ev["Event text"].fillna("").astype(str).str.strip().to_numpy()
+        if "Event text" in ev.columns
+        else (
+            ev["Category"].fillna("").astype(str).str.strip().to_numpy()
+            if "Category" in ev.columns
+            else np.full(len(ev), "", dtype=object)
+        )
+    )
+
+    out = pd.DataFrame(
+        {
+            "Türbin": ev[t_col].astype(str).str.strip().to_numpy(),
+            "Start_DT": s_clip.to_numpy(),
+            "End_DT": e_clip.to_numpy(),
+            "Süre (dk)": np.round(dur_min, 1),
+            "Süre (sa)": np.round(dur_min / 60.0, 2),
+            "Grup": grup,
+            "Olay Kodu": ev_code,
+            "Açıklama": ev_desc,
+        }
+    )
+
+    total_matched = int(len(out))
+    truncated = False
+    cap = max(50, int(max_events))
+    if total_matched > cap:
+        maj_df = out.loc[out["Grup"] == "Majör Duruş"]
+        rem_cap = max(0, cap - len(maj_df))
+        oth_df = out.loc[out["Grup"] != "Majör Duruş"].nlargest(rem_cap, "Süre (dk)")
+        out = pd.concat([maj_df, oth_df], ignore_index=True)
+        truncated = True
+
+    out = out.sort_values(["Türbin", "Start_DT"]).reset_index(drop=True)
+    meta["total_matched"] = total_matched
+    meta["shown"] = int(len(out))
+    meta["truncated"] = truncated
+    return out, meta
 
 
 def build_hourly_availability_excel_bytes(df_hourly: pd.DataFrame) -> bytes:

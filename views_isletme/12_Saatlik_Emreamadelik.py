@@ -40,6 +40,11 @@ from theme import (
     render_section_header,
 )
 
+from views_isletme.components.hourly_ea_gantt import (
+    extract_box_selection_range as _extract_box_selection_range,
+    render_turbine_downtime_gantt,
+)
+
 logger = logging.getLogger(__name__)
 
 
@@ -406,8 +411,9 @@ def main() -> None:
             go.Scatter(
                 x=df_hourly["Timestamp"],
                 y=df_hourly["Gerç. Emreamade Türbin"],
-                mode="lines",
+                mode="lines+markers",
                 line=dict(color="#F47B20", width=2.8, shape="hv"),
+                marker=dict(size=3, color="#F47B20", opacity=0.01),
                 name="Gerç. Emreamade Türbin (Event+Majör)",
                 hovertemplate="<b>Gerç.:</b> %{y:.2f} türbin<extra></extra>",
             ),
@@ -491,6 +497,7 @@ def main() -> None:
         fig.update_layout(
             height=580,
             barmode="stack",
+            dragmode="zoom",
             hovermode="x unified",
             legend=dict(orientation="h", yanchor="bottom", y=1.03, xanchor="center", x=0.5),
             margin=dict(l=40, r=20, t=55, b=35),
@@ -498,47 +505,56 @@ def main() -> None:
         )
         fig.update_yaxes(title_text="Türbin Sayısı", range=[0, n_tot * 1.08], row=1, col=1)
         fig.update_yaxes(title_text="Duruş (Türbin)", row=2, col=1)
+        _zoom_hint = (
+            "💡 Varsayılan fare aracı **Zoom**'dur. Bir aralığı hesaplamalardan hariç tutmak için "
+            "grafiğin sağ üstündeki **Box Select (kesikli kare)** simgesine tıklayıp kutu çizin."
+        )
         if show_yat_bands:
             if yat_bands:
                 _yat_tot_h = sum((e - s).total_seconds() / 3600.0 for s, e in yat_bands)
                 st.caption(
-                    f"🟣 Seçili aralıkta **{len(yat_bands)} YAT/kısıntı bloğu (~{_yat_tot_h:.1f} saat)** mor bantla işaretlendi · "
-                    f"💡 Grafikte fareyle kutu (Box Select) çizerek belirli bir tarih/saat aralığını hesaplamalardan hariç tutabilirsiniz."
+                    f"🟣 Seçili aralıkta **{len(yat_bands)} YAT/kısıntı bloğu (~{_yat_tot_h:.1f} saat)** mor bantla işaretlendi · {_zoom_hint}"
                 )
             else:
                 st.caption(
-                    "🟣 Seçili tarih aralığında resmi YAT/kısıntı kaydı bulunmuyor · "
-                    "💡 Grafikte fareyle kutu (Box Select) çizerek belirli bir tarih/saat aralığını hesaplamalardan hariç tutabilirsiniz."
+                    f"🟣 Seçili tarih aralığında resmi YAT/kısıntı kaydı bulunmuyor · {_zoom_hint}"
                 )
         else:
-            st.caption("💡 Grafikte fareyle kutu (Box Select) çizerek belirli bir tarih/saat aralığını hesaplamalardan hariç tutabilirsiniz.")
+            st.caption(_zoom_hint)
         _ev_main = st.plotly_chart(
             fig,
             width="stretch",
             on_select="rerun",
-            selection_mode="box",
+            selection_mode=("box",),
             key=f"hea_fig_main_{_safe_p}",
         )
-        _sel_pts_m = (
-            (_ev_main.get("selection") or {}).get("points") or []
-            if isinstance(_ev_main, dict)
-            else getattr(getattr(_ev_main, "selection", None), "points", []) or []
+        _s_raw_m, _e_raw_m = _extract_box_selection_range(_ev_main)
+        if _s_raw_m is not None and _e_raw_m is not None:
+            _s_dt_m = _s_raw_m.floor("h")
+            _e_dt_m = _e_raw_m.floor("h")
+            if st.button(
+                f"➕ Seçili Aralığı Hariç Tut ({_s_dt_m.strftime('%d.%m.%Y %H:%M')} – {_e_dt_m.strftime('%d.%m.%Y %H:%M')})",
+                key=f"hea_add_excl_main_{_safe_p}",
+                type="primary",
+            ):
+                _pair_m = (_s_dt_m.isoformat(), _e_dt_m.isoformat())
+                if _pair_m not in st.session_state[_excl_key]:
+                    st.session_state[_excl_key].append(_pair_m)
+                st.rerun()
+
+        # ── 5B. TÜRBİN BAZLI ARIZA / DURUŞ GANTT ÇİZELGESİ (MODÜLER BİLEŞEN) ──
+        from views_isletme.components.hourly_ea_gantt import render_turbine_downtime_gantt
+
+        render_turbine_downtime_gantt(
+            sel_plant=sel_plant,
+            start_d=start_d,
+            end_d=end_d,
+            include_yat=include_yat,
+            yat_bands=yat_bands,
+            show_yat_bands=show_yat_bands,
+            excl_ranges=_excl_ranges,
+            safe_key=_safe_p,
         )
-        _xs_m = [p.get("x") for p in _sel_pts_m if isinstance(p, dict) and p.get("x") is not None]
-        if _xs_m:
-            _parsed_m = pd.to_datetime(_xs_m, errors="coerce").dropna()
-            if not _parsed_m.empty:
-                _s_dt_m = _parsed_m.min()
-                _e_dt_m = _parsed_m.max()
-                if st.button(
-                    f"➕ Seçili Aralığı Hariç Tut ({_s_dt_m.strftime('%d.%m.%Y %H:%M')} – {_e_dt_m.strftime('%d.%m.%Y %H:%M')})",
-                    key=f"hea_add_excl_main_{_safe_p}",
-                    type="primary",
-                ):
-                    _pair_m = (_s_dt_m.isoformat(), _e_dt_m.isoformat())
-                    if _pair_m not in st.session_state[_excl_key]:
-                        st.session_state[_excl_key].append(_pair_m)
-                    st.rerun()
 
         # ── 6. SAATLİK TABLO & LAZY EXCEL İNDİRME ──
         render_section_header("📋 Saatlik Emre Amadelik Tablosu")
@@ -983,6 +999,7 @@ def _render_error_decomposition_tab(
 
         fig_e.update_layout(
             height=580,
+            dragmode="zoom",
             hovermode="x unified",
             legend=dict(orientation="h", yanchor="bottom", y=1.03, xanchor="center", x=0.5),
             margin=dict(l=40, r=20, t=55, b=35),
@@ -997,25 +1014,26 @@ def _render_error_decomposition_tab(
             fig_e,
             width="stretch",
             on_select="rerun",
-            selection_mode="box",
+            selection_mode=("box",),
             key=f"herr_fig_e_{_safe_p2}",
         )
-        _sel_pts = (_ev.get("selection") or {}).get("points") or [] if isinstance(_ev, dict) else getattr(getattr(_ev, "selection", None), "points", []) or []
-        _xs = [p.get("x") for p in _sel_pts if isinstance(p, dict) and p.get("x") is not None]
-        if _xs:
-            _parsed = pd.to_datetime(_xs, errors="coerce").dropna()
-            if not _parsed.empty:
-                _s_dt = _parsed.min().normalize()
-                _e_dt = (_parsed.max() + pd.offsets.MonthEnd(0)).normalize() + pd.Timedelta(hours=23, minutes=59, seconds=59) if use_monthly else _parsed.max().normalize() + pd.Timedelta(hours=23, minutes=59, seconds=59)
-                if st.button(
-                    f"➕ Seçili Aralığı Hariç Tut ({_s_dt.strftime('%d.%m.%Y')} – {_e_dt.strftime('%d.%m.%Y')})",
-                    key=f"herr_add_excl_{_safe_p2}",
-                    type="primary",
-                ):
-                    _pair = (_s_dt.isoformat(), _e_dt.isoformat())
-                    if _pair not in st.session_state[_excl_key]:
-                        st.session_state[_excl_key].append(_pair)
-                    st.rerun()
+        _s_raw_e, _e_raw_e = _extract_box_selection_range(_ev)
+        if _s_raw_e is not None and _e_raw_e is not None:
+            _s_dt = _s_raw_e.normalize()
+            _e_dt = (
+                (_e_raw_e + pd.offsets.MonthEnd(0)).normalize() + pd.Timedelta(hours=23, minutes=59, seconds=59)
+                if use_monthly
+                else _e_raw_e.normalize() + pd.Timedelta(hours=23, minutes=59, seconds=59)
+            )
+            if st.button(
+                f"➕ Seçili Aralığı Hariç Tut ({_s_dt.strftime('%d.%m.%Y')} – {_e_dt.strftime('%d.%m.%Y')})",
+                key=f"herr_add_excl_{_safe_p2}",
+                type="primary",
+            ):
+                _pair = (_s_dt.isoformat(), _e_dt.isoformat())
+                if _pair not in st.session_state[_excl_key]:
+                    st.session_state[_excl_key].append(_pair)
+                st.rerun()
 
         # ── GRAFİK 2: HUB-HEIGHT RÜZGÂR FORENSİKS (ZAMAN SERİSİ + R² SCATTER) ──
         if has_wind and "Ort. GÖP Rüzgâr (m/s)" in plot_df.columns:

@@ -765,3 +765,88 @@ def test_load_curtailment_intervals_for_window_merges_hh59_and_clips(monkeypatch
     assert bands[1] == (pd.Timestamp("2026-10-02 12:00:00"), pd.Timestamp("2026-10-02 14:00:00"))
 
 
+def test_gantt_builder_respects_yat_min_duration_major_and_box_extract(monkeypatch):
+    """Gantt veri hazırlayıcı YAT dışlama + min süre (Majör hariç) uygular; box seçimi noktasız çizgide de çalışır."""
+    import datetime
+    import importlib.util
+    import pandas as pd
+    import services.hourly_availability_service as hasvc
+
+    fake_ev = pd.DataFrame(
+        [
+            # Kısa 3 dk arıza -> min_duration=15 dk altında elenmeli
+            {
+                "Turbine": "WTG01",
+                "Time from": pd.Timestamp("2026-11-10 10:00:00"),
+                "Time to": pd.Timestamp("2026-11-10 10:03:00"),
+                "Category": "Fault",
+                "Event": "EVENT_100",
+                "Event text": "Short glitch",
+                "Is_Major_Override": False,
+            },
+            # 45 dk arıza -> görünmeli
+            {
+                "Turbine": "WTG02",
+                "Time from": pd.Timestamp("2026-11-10 11:00:00"),
+                "Time to": pd.Timestamp("2026-11-10 11:45:00"),
+                "Category": "Fault",
+                "Event": "EVENT_201",
+                "Event text": "IO Card fault",
+                "Is_Major_Override": False,
+            },
+            # 5 dk ama Majör -> min_duration'dan muaf tutulmalı
+            {
+                "Turbine": "WTG03",
+                "Time from": pd.Timestamp("2026-11-10 12:00:00"),
+                "Time to": pd.Timestamp("2026-11-10 12:05:00"),
+                "Category": "Majör Komponent Hasarı",
+                "Event": "MAJÖR-1",
+                "Event text": "Gearbox",
+                "Is_Major_Override": True,
+            },
+            # YAT duruşu -> include_yat=False iken gizlenmeli
+            {
+                "Turbine": "WTG04",
+                "Time from": pd.Timestamp("2026-11-10 13:00:00"),
+                "Time to": pd.Timestamp("2026-11-10 14:00:00"),
+                "Category": "Demand / Harici Kısıtlama (TEİAŞ/YAT)",
+                "Event": "EVENT_965",
+                "Event text": "Demand to stop by an external device",
+                "Is_Major_Override": False,
+            },
+        ]
+    )
+    monkeypatch.setattr(hasvc, "_load_plant_events_for_hourly_cached", lambda **kw: fake_ev)
+    monkeypatch.setattr(hasvc, "load_curtailment_intervals_for_window", lambda *a, **kw: [])
+
+    df_ex, meta_ex = hasvc.build_hourly_gantt_events_for_window(
+        "9 - Saros WPP", datetime.date(2026, 11, 10), datetime.date(2026, 11, 10),
+        include_yat_as_downtime=False, min_duration_min=15.0,
+    )
+    assert set(df_ex["Türbin"]) == {"WTG02", "WTG03"}
+    assert df_ex.loc[df_ex["Türbin"] == "WTG03", "Grup"].iloc[0] == "Majör Duruş"
+    assert meta_ex["truncated"] is False
+
+    df_in, _ = hasvc.build_hourly_gantt_events_for_window(
+        "9 - Saros WPP", datetime.date(2026, 11, 10), datetime.date(2026, 11, 10),
+        include_yat_as_downtime=True, min_duration_min=15.0,
+    )
+    assert "WTG04" in set(df_in["Türbin"])
+
+    # Box Select yardımcısı: points boşken bile box tarih koordinatlarını yakalar; sayısal kategori indeksini 1970 yapmaz
+    from views_isletme.components.hourly_ea_gantt import extract_box_selection_range
+
+    s_b, e_b = extract_box_selection_range(
+        {"selection": {"points": [], "box": [{"x": ["2026-10-23 14:30:00", "2026-10-23 15:45:00"]}]}}
+    )
+    assert s_b == pd.Timestamp("2026-10-23 14:30:00")
+    assert e_b == pd.Timestamp("2026-10-23 15:45:00")
+
+    s_c, e_c = extract_box_selection_range(
+        {"selection": {"points": [{"x": "2026-10"}, {"x": "2026-11"}], "box": [{"x": [-0.2, 1.3]}]}}
+    )
+    assert s_c == pd.Timestamp("2026-10-01")
+    assert e_c == pd.Timestamp("2026-11-01")
+
+
+
