@@ -701,74 +701,7 @@ def _render_error_decomposition_tab(
             ),
         )
 
-    # ── 2. SATIR KPI KARTLARI (RÜZGAR KARŞILAŞTIRMASI — GÖP WindSpeed VARSA) ──
     has_wind = bool(summary.get("has_wind_comparison"))
-    if has_wind:
-        w_mae = float(summary.get("wind_mae_ms") or 0.0)
-        w_rmse = float(summary.get("wind_rmse_ms") or 0.0)
-        w_bias = float(summary.get("wind_bias_ms") or 0.0)
-        w_hrs = int(summary.get("wind_valid_hours") or 0)
-        w_r2 = summary.get("wind_err_r2_pct")
-        w_corr = summary.get("wind_err_corr")
-        w_scope = str(summary.get("wind_r2_scope") or "YAT Hariç")
-        w_acc_mae = summary.get("wind_acc_adj_mae_mwh")
-        w_miss_mae = summary.get("wind_miss_adj_mae_mwh")
-        w_miss_share = float(summary.get("wind_miss_error_share_pct") or 0.0)
-        w_acc_hrs = int(summary.get("wind_acc_hours") or 0)
-        w_miss_hrs = int(summary.get("wind_miss_hours") or 0)
-
-        w1, w2, w3, w4 = st.columns(4)
-        with w1:
-            render_metric_card(
-                "Ortalama Rüzgar Hızı Hatası",
-                f"{w_mae:.2f} m/s",
-                f"Tahmin ile saha rüzgarı farkı ({w_hrs:,} saat)",
-                "orange" if w_mae >= 1.5 else ("blue" if w_mae >= 1.0 else "green"),
-                info_text=(
-                    "Tahmin modelinin beklediği rüzgar hızı ile santraldeki türbinlerin ölçtüğü gerçek rüzgar hızı "
-                    "arasındaki ortalama farktır (m/s). 1 m/s altı genelde iyi tahmin sayılır."
-                ),
-            )
-        with w2:
-            _bias_lbl = "Tahmin rüzgarı yüksek görmüş" if w_bias > 0.15 else ("Tahmin rüzgarı düşük görmüş" if w_bias < -0.15 else "Tahmin dengeli (sağa sola çekmiyor)")
-            render_metric_card(
-                "Rüzgar Tahmin Yönü",
-                f"{w_bias:+.2f} m/s",
-                _bias_lbl,
-                "orange" if abs(w_bias) >= 0.5 else "green",
-                info_text=(
-                    "Tahmin, rüzgarı gerçekte esenden genelde daha mı hızlı (+) yoksa daha mı yavaş (-) görmüş? "
-                    "Sıfıra yakınsa tahmin bir tarafa çekmiyor, dengeli demektir."
-                ),
-            )
-        with w3:
-            _r2_val = f"%{w_r2:.1f}" if pd.notna(w_r2) else "—"
-            _r_sub = f"Üretim hatasının bu kadarı rüzgardan ({w_scope})" if pd.notna(w_corr) else f"Yetersiz veri ({w_scope})"
-            render_metric_card(
-                "Hatanın Ne Kadarı Rüzgardan?",
-                _r2_val,
-                _r_sub,
-                "purple",
-                info_text=(
-                    "Üretimdeki tahmin hatasının yüzde kaçı doğrudan rüzgar hızını yanlış bilmekten kaynaklanıyor? "
-                    "Oran yüksekse sorun hava tahminindedir; düşükse rüzgar doğru bilinse bile güç hesabında sapma var demektir."
-                ),
-            )
-        with w4:
-            _w_thr = float(summary.get("wind_threshold_ms") or _wind_thr or 1.0)
-            _thr_s = f"{_w_thr:g}"
-            _acc_s = f"{w_acc_mae:.1f}" if pd.notna(w_acc_mae) else "—"
-            _miss_s = f"{w_miss_mae:.1f}" if pd.notna(w_miss_mae) else "—"
-            render_metric_card(
-                "Rüzgar Tutturduğunda vs. Şaştığında",
-                f"{_acc_s} vs {_miss_s} MWh",
-                f"Rüzgar >{_thr_s} m/s şaştığında ({w_miss_hrs:,} sa) hatanın %{w_miss_share:.0f}'i",
-                "red" if w_miss_share >= 65.0 else "blue",
-                info_text=(
-                    f"Sol sayı: Rüzgar tahmininin doğru çıktığı ({_thr_s} m/s'den az saptığı) saatlerdeki ortalama üretim hatası. "
-                    f"Sağ sayı: Rüzgar tahmininin {_thr_s} m/s'den fazla şaştığı saatlerdeki hata. İkincisi çok büyükse asıl sorun rüzgarı tutturamamaktır."
-                ),
-            )
 
     # ── SADE ÖZET DEĞERLENDİRME ──
     _w_thr_v = float(summary.get("wind_threshold_ms") or _wind_thr or 1.0)
