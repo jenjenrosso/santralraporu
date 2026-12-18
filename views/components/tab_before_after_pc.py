@@ -412,10 +412,12 @@ def render(**ctx):
             d_pc = _curves[m_pc].copy()
             has_theo = True
 
-    # session_state fallback
+    # session_state + merkezi PowerCurveMaster fallback
     if not has_theo:
-        _ss_map = st.session_state.get('pc_mapping', {})
-        _ss_cur = st.session_state.get('pc_curves', {})
+        from services.plant_data_service import ensure_plant_power_curve_state
+
+        _ba_plant = active_plant or st.session_state.get('selected_plant', '')
+        _ss_map, _ss_cur = ensure_plant_power_curve_state(_ba_plant, st.session_state)
         m_pc = _ss_map.get(selected_turbine, 'Teorik') if isinstance(_ss_map, dict) else 'Teorik'
         if m_pc and isinstance(_ss_cur, dict) and m_pc in _ss_cur:
             d_pc = _ss_cur[m_pc].copy()

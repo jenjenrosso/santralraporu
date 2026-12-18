@@ -50,6 +50,41 @@ def get_power_curve_metadata() -> Tuple[Dict[str, Any], Dict[str, Any], List[str
     return mapping_dict_all, curves_dict, sort_plant_names(site_list)
 
 
+def ensure_plant_power_curve_state(
+    plant_id: str,
+    session_state: Optional[Dict[str, Any]] = None,
+) -> Tuple[Dict[str, Any], Dict[str, Any]]:
+    """
+    Seçili santral için garanti güç eğrisi eşlemesi (`pc_mapping`) ve eğrileri (`pc_curves`)
+    garanti altına alır. Oturumda varsa sıfır disk I/O ile döner; boş veya başka santrale aitse
+    `get_power_curve_metadata()` üzerinden yükleyip `session_state` içine yazar.
+    """
+    ss = session_state if session_state is not None else {}
+    mapping_all = ss.get("pc_mapping_all")
+    curves = ss.get("pc_curves")
+    cur_map = ss.get("pc_mapping")
+
+    if isinstance(mapping_all, dict) and plant_id in mapping_all and isinstance(curves, dict) and curves:
+        plant_map = mapping_all[plant_id] or {}
+        if cur_map is not plant_map:
+            ss["pc_mapping"] = plant_map
+        return plant_map, curves
+
+    if isinstance(cur_map, dict) and cur_map and isinstance(curves, dict) and curves and not isinstance(mapping_all, dict):
+        return cur_map, curves
+
+    mapping_all, curves, site_list = get_power_curve_metadata()
+    if mapping_all:
+        ss["pc_mapping_all"] = mapping_all
+    if curves:
+        ss["pc_curves"] = curves
+    if site_list:
+        ss["pc_site_list"] = site_list
+    plant_map = (mapping_all or {}).get(plant_id, {}) if isinstance(mapping_all, dict) else {}
+    ss["pc_mapping"] = plant_map
+    return plant_map, (curves or {})
+
+
 def compute_recent_scada(df_scada: pd.DataFrame, days: int = 30) -> Optional[pd.DataFrame]:
     """
     SCADA verisinden son `days` güne ait hızlı bellek görünümünü üretir.

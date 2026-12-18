@@ -227,3 +227,29 @@ def test_ui_contract_and_card_renderer_with_coverage_note():
     )
     assert len(img_bytes) > 500
     assert mime in ("image/jpeg", "image/png")
+
+
+def test_ensure_plant_power_curve_state_recovers_empty_session_and_plant_switch(monkeypatch):
+    """Oturumda pc_mapping/pc_curves boşken veya santral değiştiğinde merkezi eğriler yüklenmeli."""
+    import services.plant_data_service as pds
+
+    calls = {"n": 0}
+    fake_all = {"1 - Balabanli WPP": {"WTG09": "PC16"}, "2 - Bandirma WPP": {"WTG09": "PC18"}}
+    fake_curves = {"PC16": pd.DataFrame({"w": [3.0], "p": [32.0]}), "PC18": pd.DataFrame({"w": [3.0], "p": [45.0]})}
+
+    def _fake_meta():
+        calls["n"] += 1
+        return fake_all, fake_curves, ["1 - Balabanli WPP", "2 - Bandirma WPP"]
+
+    monkeypatch.setattr(pds, "get_power_curve_metadata", _fake_meta)
+    ss = {}
+    m1, c1 = pds.ensure_plant_power_curve_state("1 - Balabanli WPP", ss)
+    assert m1["WTG09"] == "PC16"
+    assert "PC16" in c1
+    assert calls["n"] == 1
+
+    # İkinci santrale geçişte disk okuması tekrarlanmaz (pc_mapping_all üzerinden güncellenir)
+    m2, c2 = pds.ensure_plant_power_curve_state("2 - Bandirma WPP", ss)
+    assert m2["WTG09"] == "PC18"
+    assert ss["pc_mapping"] == {"WTG09": "PC18"}
+    assert calls["n"] == 1

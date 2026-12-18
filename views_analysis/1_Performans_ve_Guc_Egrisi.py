@@ -143,10 +143,10 @@ _is_self_windowed_pc_view = (
 _is_perf_grid_tab = (active_perf_tab == "📊 Türbin Bazlı Performans Tablosu")
 
 # Hava Yoğunluğu, Meta Veri ve Temel Sabitler
+from services.plant_data_service import ensure_plant_power_curve_state
 meta_all = st.session_state.get('turbine_metadata', {})
 plant_meta = meta_all.get(active_plant, {})
-_mapping = st.session_state.get('pc_mapping', {})
-_curves = st.session_state.get('pc_curves', {})
+_mapping, _curves = ensure_plant_power_curve_state(active_plant, st.session_state)
 
 p_col = power_col[0]
 w_col = wind_col[0]
