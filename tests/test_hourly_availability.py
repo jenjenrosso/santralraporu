@@ -948,5 +948,23 @@ def test_low_wind_exemption_preserves_major_and_monthly_kpi_table_math():
     assert e_y == datetime.date(2026, 11, 30)
 
 
+def test_build_daily_cutoff_timestamps_1030_and_span_guard():
+    """Her gün 10:30 GÖP giriş çizgisi üretir; >62 günlük uzun aralıklarda ekranı boğmamak için atlar."""
+    import datetime
+    import pandas as pd
+    from views_isletme.components.hourly_ea_gantt import build_daily_cutoff_timestamps
+
+    ts_30, skip_30 = build_daily_cutoff_timestamps(datetime.date(2026, 11, 1), datetime.date(2026, 11, 30))
+    assert skip_30 is False
+    assert len(ts_30) == 30
+    assert ts_30[0] == pd.Timestamp("2026-11-01 10:30:00")
+    assert ts_30[-1] == pd.Timestamp("2026-11-30 10:30:00")
+
+    ts_long, skip_long = build_daily_cutoff_timestamps(datetime.date(2026, 1, 1), datetime.date(2026, 11, 30))
+    assert skip_long is True
+    assert ts_long == []
+
+
+
 
 

@@ -69,6 +69,31 @@ def _natural_turbine_key(label: str) -> list:
     return [int(tok) if tok.isdigit() else tok.lower() for tok in re.split(r"(\d+)", str(label))]
 
 
+def build_daily_cutoff_timestamps(
+    start_date: datetime.date,
+    end_date: datetime.date,
+    hour: int = 10,
+    minute: int = 30,
+    max_days: int = 62,
+) -> tuple[list[pd.Timestamp], bool]:
+    """Seçili tarih aralığındaki her gün için `HH:MM` (varsayılan 10:30 GÖP giriş saati) listesi üretir.
+
+    Tarayıcı performansı ve grafik okunabilirliği için `max_days` (62 gün) üzerindeki aralıklarda
+    çizgi üretmez ve `( [], True )` döner.
+    """
+    if end_date < start_date:
+        return [], False
+    span_days = (end_date - start_date).days + 1
+    if span_days > int(max_days):
+        return [], True
+    days = pd.date_range(start=start_date, end=end_date, freq="D")
+    ts_list = [
+        pd.Timestamp(datetime.datetime.combine(d.date(), datetime.time(hour, minute, 0)))
+        for d in days
+    ]
+    return ts_list, False
+
+
 def render_turbine_downtime_gantt(
     sel_plant: str,
     start_d: datetime.date,
@@ -76,6 +101,7 @@ def render_turbine_downtime_gantt(
     include_yat: bool,
     yat_bands: Optional[list[tuple[pd.Timestamp, pd.Timestamp]]] = None,
     show_yat_bands: bool = True,
+    cutoff_lines: Optional[list[pd.Timestamp]] = None,
     excl_ranges: Optional[list[tuple[str, str]]] = None,
     safe_key: str = "plant",
 ) -> None:
@@ -174,6 +200,22 @@ def render_turbine_downtime_gantt(
                     y1=1.0,
                     fillcolor="rgba(124, 58, 237, 0.14)",
                     line=dict(color="rgba(124, 58, 237, 0.40)", width=1),
+                    layer="below",
+                )
+            )
+
+    if cutoff_lines:
+        for _ct in cutoff_lines:
+            yat_shapes.append(
+                dict(
+                    type="line",
+                    xref="x",
+                    yref="y domain",
+                    x0=_ct,
+                    x1=_ct,
+                    y0=0.0,
+                    y1=1.0,
+                    line=dict(color="rgba(15, 118, 110, 0.55)", width=1.2, dash="dot"),
                     layer="below",
                 )
             )

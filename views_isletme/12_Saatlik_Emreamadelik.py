@@ -46,6 +46,7 @@ from theme import (
 )
 
 from views_isletme.components.hourly_ea_gantt import (
+    build_daily_cutoff_timestamps,
     extract_box_selection_range as _extract_box_selection_range,
     render_turbine_downtime_gantt,
 )
@@ -434,15 +435,25 @@ def main() -> None:
                 "Utility EA (YAT Hariç)" if st.session_state.get("hea_excl_yat_cb", True) else "Tüm Duruşlar (YAT Dahil)"
             )
 
-        c_yat1, c_yat2 = st.columns([1.15, 1.35])
+        c_yat1, c_yat2, c_yat3 = st.columns([1.05, 1.05, 1.15])
         with c_yat1:
             show_yat_bands = st.checkbox(
-                "🟣 YAT / Kısıntı saatlerini grafikte bant olarak göster",
+                "🟣 YAT / Kısıntı bantlarını göster",
                 value=True,
                 key=f"hea_show_yat_bands_{_safe_p}",
                 help="Resmi talimat kayıtlarındaki YAT/kısıntı aralıklarını grafikte mor dikey şerit olarak işaretler.",
             )
         with c_yat2:
+            show_gop_cutoff = st.checkbox(
+                "🕙 Her gün 10:30 GÖP giriş çizgisini göster",
+                value=True,
+                key=f"hea_show_cutoff1030_{_safe_p}",
+                help=(
+                    "Ertesi günün GÖP emreamadelik girişlerinin yapıldığı her gün saat 10:30'a "
+                    "dikey kesikli çizgi koyar (hem üst grafikte hem alttaki Gantt grafiğinde; ≤ 62 günlük aralıklarda)."
+                ),
+            )
+        with c_yat3:
             st.checkbox(
                 "🛡️ YAT kaynaklı türbin duruşlarını EA'dan düşme",
                 key="hea_excl_yat_cb",
@@ -454,6 +465,11 @@ def main() -> None:
             )
 
         yat_bands = load_curtailment_intervals_for_window(sel_plant, start_d, end_d) if show_yat_bands else []
+        cutoff_lines, cutoff_skipped = (
+            build_daily_cutoff_timestamps(start_d, end_d, hour=10, minute=30, max_days=62)
+            if show_gop_cutoff
+            else ([], False)
+        )
         fig = make_subplots(
             rows=2,
             cols=1,
@@ -567,6 +583,35 @@ def main() -> None:
                 col=1,
             )
 
+        if cutoff_lines:
+            for _ct in cutoff_lines:
+                for _xref, _yref in (("x", "y domain"), ("x2", "y2 domain")):
+                    yat_shapes.append(
+                        dict(
+                            type="line",
+                            xref=_xref,
+                            yref=_yref,
+                            x0=_ct,
+                            x1=_ct,
+                            y0=0.0,
+                            y1=1.0,
+                            line=dict(color="rgba(15, 118, 110, 0.58)", width=1.3, dash="dot"),
+                            layer="below",
+                        )
+                    )
+            fig.add_trace(
+                go.Scatter(
+                    x=[None],
+                    y=[None],
+                    mode="lines",
+                    line=dict(color="#0f766e", width=1.6, dash="dot"),
+                    name="10:30 GÖP Giriş Saati",
+                    hoverinfo="skip",
+                ),
+                row=1,
+                col=1,
+            )
+
         fig.update_layout(
             height=580,
             barmode="stack",
@@ -578,22 +623,22 @@ def main() -> None:
         )
         fig.update_yaxes(title_text="Türbin Sayısı", range=[0, n_tot * 1.08], row=1, col=1)
         fig.update_yaxes(title_text="Duruş (Türbin)", row=2, col=1)
-        _zoom_hint = (
-            "💡 Varsayılan fare aracı **Zoom**'dur. Bir aralığı hesaplamalardan hariç tutmak için "
-            "grafiğin sağ üstündeki **Box Select (kesikli kare)** simgesine tıklayıp kutu çizin."
-        )
+        _cap_parts = []
         if show_yat_bands:
             if yat_bands:
                 _yat_tot_h = sum((e - s).total_seconds() / 3600.0 for s, e in yat_bands)
-                st.caption(
-                    f"🟣 Seçili aralıkta **{len(yat_bands)} YAT/kısıntı bloğu (~{_yat_tot_h:.1f} saat)** mor bantla işaretlendi · {_zoom_hint}"
-                )
+                _cap_parts.append(f"🟣 **{len(yat_bands)} YAT/kısıntı bloğu (~{_yat_tot_h:.1f} sa)**")
             else:
-                st.caption(
-                    f"🟣 Seçili tarih aralığında resmi YAT/kısıntı kaydı bulunmuyor · {_zoom_hint}"
-                )
-        else:
-            st.caption(_zoom_hint)
+                _cap_parts.append("🟣 Resmi YAT/kısıntı kaydı yok")
+        if show_gop_cutoff:
+            if cutoff_skipped:
+                _cap_parts.append("🕙 10:30 çizgisi okunabilirlik için ≤ 62 günlük aralıklarda çizilir (tek ay seçin)")
+            elif cutoff_lines:
+                _cap_parts.append(f"🕙 **{len(cutoff_lines)} gün** için 10:30 GÖP giriş çizgisi aktif")
+        _cap_parts.append(
+            "💡 Varsayılan fare aracı **Zoom**'dur; hariç tutmak için sağ üstten **Box Select (kesikli kare)** seçip kutu çizin."
+        )
+        st.caption(" · ".join(_cap_parts))
         _ev_main = st.plotly_chart(
             fig,
             width="stretch",
@@ -625,6 +670,7 @@ def main() -> None:
             include_yat=include_yat,
             yat_bands=yat_bands,
             show_yat_bands=show_yat_bands,
+            cutoff_lines=cutoff_lines,
             excl_ranges=_excl_ranges,
             safe_key=_safe_p,
         )
