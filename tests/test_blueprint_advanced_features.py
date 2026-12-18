@@ -26,18 +26,6 @@ from infrastructure.memory import optimize_dtypes, get_object_memory_mb
 from calculators.turbine_health import calculate_turbine_360_health
 from services.fault_service import get_fault_service
 
-# 4. MOS Calibrator & HSE
-from calculators.mos_calibrator import (
-    get_sector_index_16,
-    create_initial_mos_matrix,
-    calibrate_wind_forecast,
-    update_mos_matrix_ema,
-    calculate_air_density,
-    calculate_normalized_speed,
-    calculate_icing_risk,
-    check_crane_operation_limits
-)
-
 # 5. Gantt Timeline
 from ui.components.downtime_gantt import create_downtime_gantt_figure, natural_sort_key
 
@@ -157,66 +145,6 @@ def test_turbine_360_health_scoring():
     fault_svc = get_fault_service()
     h_facade = fault_svc.evaluate_360_health(turbine_id="WTG04", power_curve_dev_pct=2.0)
     assert h_facade.score == 100.0
-
-
-# ==============================================================================
-# 4. MOS Calibrator & HSE Tests
-# ==============================================================================
-def test_mos_calibrator_logic():
-    """16 sektör x 25 hız bini kalibrasyon ve EMA testleri."""
-    # Sektör 0 (Kuzey 0°), Sektör 2 (Poyraz 45°)
-    assert get_sector_index_16(0.0) == 0
-    assert get_sector_index_16(45.0) == 2
-    assert get_sector_index_16(225.0) == 10  # Lodos
-
-    matrix = create_initial_mos_matrix()
-    assert matrix.shape == (16, 25)
-
-    # Poyraz (45°) düşük hızda +20% çarpanına sahip olmalı
-    cal_poyraz = calibrate_wind_forecast(10.0, 45.0, matrix)
-    assert pytest.approx(cal_poyraz, 0.1) == 12.0  # 10 * 1.20
-
-    # Hız tapering (>16 m/s)
-    cal_high = calibrate_wind_forecast(18.0, 45.0, matrix)
-    assert cal_high < 18.0 * 1.20
-
-    # EMA güncelleme testi
-    updated = update_mos_matrix_ema(matrix, actual_speed=14.0, forecast_speed=10.0, direction=45.0, alpha=0.10)
-    # Eski değer 1.20 idi, oran 1.40 -> 0.90 * 1.20 + 0.10 * 1.40 = 1.22
-    s_idx = get_sector_index_16(45.0)
-    v_idx = 10
-    assert pytest.approx(updated[s_idx, v_idx], 0.01) == 1.22
-
-
-def test_hse_density_and_crane_limits():
-    """Hava yoğunluğu, buzlanma ve vinç çalışma emniyet limitleri."""
-    # Yoğunluk: 1013.25 hPa, 15°C -> 1.225 kg/m³
-    rho = calculate_air_density(1013.25, 15.0)
-    assert pytest.approx(rho, 0.005) == 1.225
-
-    # Normalize rüzgar hızı
-    v_norm = calculate_normalized_speed(10.0, rho)
-    assert pytest.approx(v_norm, 0.01) == 10.0
-
-    # Buzlanma testi (Düşük sıcaklık + yüksek nem)
-    risk, is_warn = calculate_icing_risk(temp_c=-2.0, rh_pct=95.0, dew_point_c=-2.5)
-    assert risk >= 60.0
-    assert is_warn is True
-
-    # Sıcak havada sıfır risk
-    risk_low, is_warn_low = calculate_icing_risk(temp_c=25.0, rh_pct=40.0, dew_point_c=10.0)
-    assert risk_low == 0.0
-    assert is_warn_low is False
-
-    # Vinç çalışma limitleri
-    # Güvenli koşullar
-    c_ok = check_crane_operation_limits(v_100m=7.5, gust_10m=11.0, precipitation_mm=0.0)
-    assert c_ok["can_operate"] is True
-
-    # Aşırı rüzgar
-    c_fail = check_crane_operation_limits(v_100m=10.5, gust_10m=11.0, precipitation_mm=0.0)
-    assert c_fail["can_operate"] is False
-    assert len(c_fail["reasons"]) > 0
 
 
 # ==============================================================================

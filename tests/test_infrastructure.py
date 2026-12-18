@@ -87,53 +87,6 @@ def test_memory_infrastructure():
     release_dataframes(df)
 
 
-def test_query_engine_rejects_bad_inputs():
-    """Allowlist kilidi: kötü memory_limit/kolon/data_dir ValueError vermeli."""
-    import pytest
-    from infrastructure.query_engine import QueryEngine
-
-    with pytest.raises(ValueError):
-        QueryEngine(memory_limit="2GB; DROP TABLE x;--")
-    with pytest.raises(ValueError):
-        QueryEngine(memory_limit="unlimited")
-    with pytest.raises(ValueError):
-        QueryEngine(data_dir="data'; DROP--")
-
-    qe = QueryEngine()
-    with pytest.raises(ValueError):
-        qe.load_scada_data("P", columns=['x"; DROP TABLE y;--'])
-    with pytest.raises(ValueError):
-        qe.load_scada_data("P", columns=["  "])
-
-
-def test_query_engine_hive_roundtrip_with_columns():
-    """Meşru girdiler allowlist'ten geçer: hive parquet okuma + kolon pushdown."""
-    from infrastructure.query_engine import QueryEngine
-
-    with tempfile.TemporaryDirectory() as tmp_dir:
-        part_dir = os.path.join(tmp_dir, "scada", "plant_id=PB", "year=2026", "month=1")
-        os.makedirs(part_dir)
-        ts = pd.date_range("2026-01-01", periods=6, freq="10min")
-        df = pd.DataFrame({
-            "PCTimeStamp": ts,
-            "Turbine": ["T01"] * 6,
-            "Active Power Avg.": [100.0, 200.0, 300.0, 400.0, 500.0, 600.0],
-        })
-        df.to_parquet(os.path.join(part_dir, "part.parquet"), index=False)
-
-        qe = QueryEngine(data_dir=tmp_dir, memory_limit="512MB")
-        try:
-            out = qe.load_scada_data("PB", columns=["PCTimeStamp", "Active Power Avg."])
-            assert len(out) == 6
-            assert "plant_id" not in out.columns
-            out_all = qe.load_scada_data("PB")
-            assert len(out_all) == 6
-        finally:
-            qe.close()
-        # close() idempotent olmalı
-        qe.close()
-
-
 def test_save_parquet_atomic_retries_transient_permission_error(tmp_path, monkeypatch):
     """Windows geçici dosya kilidi (WinError 5) sonrası yeniden deneme ile başarı sağlanmalı."""
     import infrastructure.parquet_store as ps

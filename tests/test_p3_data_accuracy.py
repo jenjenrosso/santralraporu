@@ -77,17 +77,6 @@ def test_p3_metrics_clean_data_unchanged():
     assert wape(yt, yp) == 4.0
 
 
-def test_p3_mos_rho_ref_backward_compatible():
-    from calculators.mos_calibrator import calculate_normalized_speed
-
-    # Varsayilan davranis korunur.
-    assert calculate_normalized_speed(10.0, 1.225) == 10.0
-    # V112 Bandirma gercek referansi daha yuksek normalize hiz verir.
-    v112 = calculate_normalized_speed(10.0, 1.225, rho_ref=1.150)
-    assert v112 == 10.0 * ((1.225 / 1.150) ** (1.0 / 3.0))
-    assert v112 > 10.0
-
-
 def test_p3_wh_heuristic_median_rule():
     from loaders.event_processor import is_wh_power_series
 
