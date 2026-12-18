@@ -60,8 +60,20 @@ def render_saros_ges_forecast_tab(
         df_ges, cal_info = fetch_saros_ges_forecast(days=int(forecast_days), tilt_deg=tilt_deg)
 
     if df_ges is None or df_ges.empty:
-        st.warning("⚠️ Open-Meteo güneş ışınımı verisi alınamadı. İnternet bağlantısını kontrol edip tekrar deneyin.")
+        st.warning(
+            "⚠️ Open-Meteo güneş ışınımı verisi alınamadı ve diskte kayıtlı önbellek bulunamadı. "
+            "İnternet bağlantısını kontrol edip tekrar deneyin."
+        )
         return
+
+    if cal_info.get("cache_fallback"):
+        _c_ts = cal_info.get("cache_ts") or "—"
+        _c_age = cal_info.get("cache_age_min")
+        _age_txt = f" (~{int(_c_age)} dk önce)" if _c_age is not None else ""
+        st.warning(
+            f"⚠️ Canlı güneş ışınımı servisi geçici olarak yanıt vermedi; "
+            f"grafikler **diskteki son kayıtlı tahminden** gösterilmektedir (Son kayıt: **{_c_ts}**{_age_txt})."
+        )
 
     _mos_note = str(cal_info.get("mos_note") or "")
     _mos_part = f" · **Katman 2:** {_mos_note}." if _mos_note else ""

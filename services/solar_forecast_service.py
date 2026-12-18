@@ -24,6 +24,7 @@ from __future__ import annotations
 import datetime
 import logging
 import os
+import time as _time
 from typing import Dict, List, Optional, Tuple
 
 import numpy as np
@@ -718,13 +719,71 @@ def calibrate_saros_ges_pr_cached(tilt_deg: float = DEFAULT_TILT_DEG) -> Dict[st
         return fallback
 
 
-@safe_cache_data(ttl=1800, max_entries=8, show_spinner=False)
+def _saros_ges_cache_path(
+    days: int,
+    tilt_deg: float,
+    apply_snapshot_mos: bool,
+) -> str:
+    """Saros GES saatlik tahmininin kalıcı disk önbellek yolunu döner."""
+    fname = f"saros_ges_forecast_cache_d{int(days)}_t{int(round(float(tilt_deg)))}_mos{int(bool(apply_snapshot_mos))}.parquet"
+    try:
+        from config.data_paths import oku_ortak
+
+        return str(oku_ortak(fname))
+    except Exception:
+        return os.path.join(os.path.dirname(os.path.dirname(__file__)), "data", "ortak", fname)
+
+
+def _read_ges_disk_cache(
+    days: int,
+    tilt_deg: float,
+    apply_snapshot_mos: bool,
+) -> Tuple[pd.DataFrame, Optional[str], Optional[float]]:
+    """Diskteki kayıtlı Saros GES önbelleğini okur; (df, 'GG.AA.YYYY SS:DD', yas_dk) döner."""
+    cand_paths = [_saros_ges_cache_path(days, tilt_deg, apply_snapshot_mos)]
+    if int(days) < 7:
+        cand_paths.append(_saros_ges_cache_path(7, tilt_deg, apply_snapshot_mos))
+    for path in cand_paths:
+        if not path or not os.path.exists(path):
+            continue
+        try:
+            df_c = pd.read_parquet(path)
+            if df_c is not None and not df_c.empty and "Timestamp" in df_c.columns:
+                df_c["Timestamp"] = pd.to_datetime(df_c["Timestamp"], errors="coerce")
+                mtime = os.path.getmtime(path)
+                ts_str = pd.Timestamp.fromtimestamp(mtime).strftime("%d.%m.%Y %H:%M")
+                age_min = max(0.0, (_time.time() - mtime) / 60.0)
+                return df_c, ts_str, round(age_min, 0)
+        except Exception as ex_c:
+            logger.debug("Saros GES disk önbelleği okunamadı (%s): %s", path, ex_c)
+    return pd.DataFrame(), None, None
+
+
+def _write_ges_disk_cache(df_out: pd.DataFrame, path: str) -> None:
+    """Geçerli Saros GES tahminini atomik olarak diske kaydeder."""
+    if df_out is None or df_out.empty or not path:
+        return
+    try:
+        from infrastructure.parquet_store import save_parquet_atomic
+
+        save_parquet_atomic(df_out, path)
+    except Exception as ex_w:
+        logger.debug("Saros GES disk önbelleği yazılamadı (%s): %s", path, ex_w)
+
+
 def fetch_saros_ges_forecast(
     days: int = 7,
     tilt_deg: float = DEFAULT_TILT_DEG,
     apply_snapshot_mos: bool = True,
 ) -> Tuple[pd.DataFrame, Dict[str, object]]:
-    """DM-1 (Tali TM) + DM-2..5 (Ana Trafo) için 1–7 günlük saatlik GES potansiyel tahminini döner."""
+    """DM-1 (Tali TM) + DM-2..5 (Ana Trafo) için 1–7 günlük saatlik GES potansiyel tahminini döner.
+
+    RES tahminiyle aynı kalıcı mimari:
+    - 30 dk içindeki taze disk önbelleğini Open-Meteo'ya gitmeden döner.
+    - Canlı çekim başarılıysa diske atomik kaydeder.
+    - Open-Meteo geçici hata/kota verirse boş dönmek yerine diskteki son kayıtlı tahmini döner.
+    - Boş/hatalı yanıtları önbelleğe kilitlemez.
+    """
     cal = dict(calibrate_saros_ges_pr_cached(tilt_deg=tilt_deg))
     pr = float(cal.get("pr") or DEFAULT_PR)
     mos_df = pd.DataFrame()
@@ -734,6 +793,30 @@ def fetch_saros_ges_forecast(
     cal["mos_active_cells"] = int(mos_meta.get("active_cells") or 0)
     cal["mos_clean_hours"] = int(mos_meta.get("clean_hours") or 0)
     cal["mos_note"] = str(mos_meta.get("note") or "")
+    cal["from_cache"] = False
+    cal["cache_fallback"] = False
+    cal["cache_ts"] = None
+    cal["cache_age_min"] = None
+    cal["error_reason"] = None
+
+    cache_path = _saros_ges_cache_path(days, tilt_deg, apply_snapshot_mos)
+
+    # 1) Taze disk önbelleği (< 30 dk) varsa API kotasını harcamadan döndür
+    if os.path.exists(cache_path):
+        try:
+            age_sec = _time.time() - os.path.getmtime(cache_path)
+            if age_sec < 1800:
+                df_fresh, ts_str, age_min = _read_ges_disk_cache(days, tilt_deg, apply_snapshot_mos)
+                if not df_fresh.empty:
+                    cal["from_cache"] = True
+                    cal["cache_ts"] = ts_str
+                    cal["cache_age_min"] = age_min
+                    return df_fresh, cal
+        except Exception:
+            pass
+
+    # 2) Canlı Open-Meteo çekimi
+    err_reason: Optional[str] = None
     try:
         df_1 = _fetch_open_meteo_gti_single(
             float(SAROS_GES_SITES[0]["lat"]), float(SAROS_GES_SITES[0]["lon"]),
@@ -746,10 +829,27 @@ def fetch_saros_ges_forecast(
         df_out = _combine_saros_dm_gti(df_1, df_2, pr=pr)
         if apply_snapshot_mos and not df_out.empty:
             df_out = apply_solar_mos_correction(df_out, mos_df)
-        return df_out, cal
+        if df_out is not None and not df_out.empty:
+            _write_ges_disk_cache(df_out, cache_path)
+            cal["cache_ts"] = datetime.datetime.now().strftime("%d.%m.%Y %H:%M")
+            cal["cache_age_min"] = 0.0
+            return df_out, cal
+        err_reason = "Open-Meteo boş saatlik ışınım yanıtı döndürdü"
     except Exception as exc:
-        logger.warning("Saros GES Open-Meteo tahmini çekilemedi: %s", exc)
-        return pd.DataFrame(), cal
+        err_reason = str(exc)
+        logger.warning("Saros GES Open-Meteo tahmini çekilemedi, disk önbelleği deneniyor: %s", exc)
+
+    # 3) Canlı çekim başarısızsa kalıcı disk önbelleğinden kurtar
+    df_fb, ts_str, age_min = _read_ges_disk_cache(days, tilt_deg, apply_snapshot_mos)
+    cal["error_reason"] = err_reason
+    if not df_fb.empty:
+        cal["from_cache"] = True
+        cal["cache_fallback"] = True
+        cal["cache_ts"] = ts_str
+        cal["cache_age_min"] = age_min
+        return df_fb, cal
+
+    return pd.DataFrame(), cal
 
 
 @safe_cache_data(ttl=3600, max_entries=32, show_spinner=False)

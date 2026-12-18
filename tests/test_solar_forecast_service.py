@@ -52,3 +52,56 @@ def test_combine_saros_ab_gti_weights_74_and_20_mwp():
     assert out.loc[0, "ges_ana_mw"] > out.loc[0, "ges_dm1_mw"] * 4.0
     assert abs(out.loc[0, "ges_pot_mw"] - (out.loc[0, "ges_ana_mw"] + out.loc[0, "ges_dm1_mw"])) < 0.05
     assert out.loc[1, "ges_pot_mw"] == 0.0
+
+
+def test_fetch_saros_ges_forecast_persists_disk_cache_and_recovers_on_api_error(tmp_path, monkeypatch):
+    """Canlı GES verisi diske kaydedilmeli; API çökerse boş dönmek yerine disk önbelleğini kurtarmalı;
+    ilk hata boş döndüyse bir sonraki canlı deneme kilitlenmemeli."""
+    import os
+    import time
+    import services.solar_forecast_service as sfs
+
+    cache_p = tmp_path / "ges_cache.parquet"
+    monkeypatch.setattr(sfs, "_saros_ges_cache_path", lambda d, t, m: str(cache_p))
+    monkeypatch.setattr(
+        sfs,
+        "calibrate_saros_ges_pr_cached",
+        lambda tilt_deg=30.0: {"pr": 0.84, "calibrated": False, "note": "test"},
+    )
+    monkeypatch.setattr(sfs, "get_saros_solar_mos_calibration", lambda: (pd.DataFrame(), {}))
+
+    call_cnt = {"n": 0}
+    ts = pd.date_range("2026-12-18 10:00:00", periods=4, freq="h")
+
+    def _mock_fetch(lat, lon, tilt_deg, azimuth_deg, forecast_days=None, **kw):
+        call_cnt["n"] += 1
+        if call_cnt["n"] == 1:
+            raise RuntimeError("Simulated Open-Meteo 429")
+        if call_cnt["n"] >= 4:
+            raise RuntimeError("Simulated Open-Meteo outage")
+        return pd.DataFrame(
+            {"Timestamp": ts, "gti_wm2": [0.0, 500.0, 600.0, 400.0], "ghi_wm2": [0.0, 450.0, 550.0, 350.0], "temp_c": [15.0] * 4, "cloud_pct": [10.0] * 4}
+        )
+
+    monkeypatch.setattr(sfs, "_fetch_open_meteo_gti_single", _mock_fetch)
+
+    # 1) İlk hata + disk yok -> boş döner ama kilitlenmez
+    df0, c0 = sfs.fetch_saros_ges_forecast(days=7, tilt_deg=30.0, apply_snapshot_mos=True)
+    assert df0.empty and c0["cache_fallback"] is False
+
+    # 2) İkinci deneme -> canlı başarı + diske yazar
+    df1, c1 = sfs.fetch_saros_ges_forecast(days=7, tilt_deg=30.0, apply_snapshot_mos=True)
+    assert len(df1) == 4 and cache_p.exists()
+    assert c1["from_cache"] is False and c1["cache_fallback"] is False
+
+    # 3) Taze (<30 dk) çağrıda Open-Meteo hiç çağrılmaz
+    n_before = call_cnt["n"]
+    df2, c2 = sfs.fetch_saros_ges_forecast(days=7, tilt_deg=30.0, apply_snapshot_mos=True)
+    assert len(df2) == 4 and call_cnt["n"] == n_before and c2["from_cache"] is True and c2["cache_fallback"] is False
+
+    # 4) Cache 30 dk eskisin + API çöksün -> disk yedeğinden kurtarır (boş ekrana düşmez!)
+    old_t = time.time() - 3600
+    os.utime(cache_p, (old_t, old_t))
+    df3, c3 = sfs.fetch_saros_ges_forecast(days=7, tilt_deg=30.0, apply_snapshot_mos=True)
+    assert len(df3) == 4 and c3["cache_fallback"] is True and c3["cache_ts"] is not None
+
