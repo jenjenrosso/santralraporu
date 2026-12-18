@@ -135,30 +135,16 @@ def main() -> None:
     # ── 1. SANTRAL, TARİH & GÖP EXCEL YÜKLEME (KOMPAKT 2-SÜTUN DÜZEN) ──
     col_left, col_right = st.columns([1.85, 1.35])
     with col_left:
-        r1_c1, r1_c2 = st.columns([1.15, 1.0])
-        with r1_c1:
-            if len(auth_plants) == 1:
-                sel_plant = auth_plants[0]
-                st.selectbox("🏭 Santral:", options=auth_plants, index=0, disabled=True, key="hea_plant_locked")
-            else:
-                sel_plant = st.selectbox("🏭 Santral:", options=auth_plants, index=0, key="hea_plant_sel")
-        with r1_c2:
-            if "hea_mode_sel" not in st.session_state:
-                st.session_state["hea_mode_sel"] = "Utility EA (YAT Hariç)"
-            if "hea_excl_yat_cb" not in st.session_state:
-                st.session_state["hea_excl_yat_cb"] = st.session_state["hea_mode_sel"] == "Utility EA (YAT Hariç)"
+        if len(auth_plants) == 1:
+            sel_plant = auth_plants[0]
+            st.selectbox("🏭 Santral:", options=auth_plants, index=0, disabled=True, key="hea_plant_locked")
+        else:
+            sel_plant = st.selectbox("🏭 Santral:", options=auth_plants, index=0, key="hea_plant_sel")
 
-            def _sync_mode_to_cb() -> None:
-                st.session_state["hea_excl_yat_cb"] = st.session_state.get("hea_mode_sel") == "Utility EA (YAT Hariç)"
-
-            ea_mode = st.selectbox(
-                "📐 Hesap Modu:",
-                ["Utility EA (YAT Hariç)", "Tüm Duruşlar (YAT Dahil)"],
-                key="hea_mode_sel",
-                on_change=_sync_mode_to_cb,
-                help="Utility EA yalnızca gerçek arıza/bakım/majör/çevresel duruşları düşer; harici YAT/TEİAŞ talimatlarını düşmez.",
-            )
-            include_yat = ea_mode == "Tüm Duruşlar (YAT Dahil)"
+    # Tek kaynak YAT EA koruması (sekmeler arası kalıcı; grafik üstündeki checkbox ile yönetilir)
+    _yat_persist_key = "_persist_excl_yat"
+    exclude_yat_from_ea = bool(st.session_state.get(_yat_persist_key, True))
+    include_yat = not exclude_yat_from_ea
 
     total_turbs = resolve_plant_turbine_count(sel_plant)
     ev_min, ev_max = get_plant_event_date_bounds(sel_plant)
@@ -449,10 +435,8 @@ def main() -> None:
         # ── 5. SAATLİK GRAFİK (GÖP vs GERÇEKLEŞEN + DURUŞ KIRILIMI) ──
         render_section_header("📈 Saatlik GÖP vs. Gerçekleşen Emreamade Türbin Sayısı")
 
-        def _sync_cb_to_mode() -> None:
-            st.session_state["hea_mode_sel"] = (
-                "Utility EA (YAT Hariç)" if st.session_state.get("hea_excl_yat_cb", True) else "Tüm Duruşlar (YAT Dahil)"
-            )
+        def _sync_yat_excl() -> None:
+            st.session_state[_yat_persist_key] = bool(st.session_state.get("hea_excl_yat_cb", True))
 
         def _sync_lw5() -> None:
             st.session_state[_lw5_persist_key] = bool(st.session_state.get(_lw5_widget_key, False))
@@ -476,15 +460,14 @@ def main() -> None:
                 ),
             )
         with c_yat3:
-            if "hea_excl_yat_cb" not in st.session_state:
-                st.session_state["hea_excl_yat_cb"] = not include_yat
             st.checkbox(
                 "🛡️ YAT kaynaklı türbin duruşlarını EA'dan düşme",
+                value=exclude_yat_from_ea,
                 key="hea_excl_yat_cb",
-                on_change=_sync_cb_to_mode,
+                on_change=_sync_yat_excl,
                 help=(
                     "İşaretliyken TEİAŞ/YAT talimatı nedeniyle duran türbinler arıza sayılmaz ve "
-                    "Gerçekleşen Emreamadelikten düşülmez (yukarıdaki 'Utility EA (YAT Hariç)' moduyla senkron çalışır)."
+                    "Gerçekleşen Emreamadelikten düşülmez (KPI kartları, tüm sekmeler ve aylık tabloya uygulanır)."
                 ),
             )
         with c_yat4:
