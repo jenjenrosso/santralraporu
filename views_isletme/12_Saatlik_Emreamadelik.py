@@ -445,14 +445,14 @@ def main() -> None:
         with c_yat1:
             show_yat_bands = st.checkbox(
                 "🟣 YAT / Kısıntı bantlarını göster",
-                value=True,
+                value=False,
                 key=f"hea_show_yat_bands_{_safe_p}",
                 help="Resmi talimat kayıtlarındaki YAT/kısıntı aralıklarını grafikte mor dikey şerit olarak işaretler.",
             )
         with c_yat2:
             show_gop_cutoff = st.checkbox(
                 "🕙 Her gün 10:30 GÖP giriş çizgisini göster",
-                value=True,
+                value=False,
                 key=f"hea_show_cutoff1030_{_safe_p}",
                 help=(
                     "Ertesi günün GÖP emreamadelik girişlerinin yapıldığı her gün saat 10:30'a "
