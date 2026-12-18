@@ -102,6 +102,7 @@ def render_turbine_downtime_gantt(
     yat_bands: Optional[list[tuple[pd.Timestamp, pd.Timestamp]]] = None,
     show_yat_bands: bool = True,
     cutoff_lines: Optional[list[pd.Timestamp]] = None,
+    selected_months: Optional[list[int]] = None,
     excl_ranges: Optional[list[tuple[str, str]]] = None,
     safe_key: str = "plant",
 ) -> None:
@@ -134,6 +135,14 @@ def render_turbine_downtime_gantt(
             f"ℹ️ Seçili tarih aralığında (≥ {min_dur} dk) görüntülenecek türbin arıza veya duruş kaydı bulunmuyor."
         )
         return
+
+    if selected_months:
+        _gm_s = pd.to_datetime(df_gantt["Start_DT"], errors="coerce").dt.month
+        _gm_e = pd.to_datetime(df_gantt["End_DT"], errors="coerce").dt.month
+        df_gantt = df_gantt.loc[_gm_s.isin(selected_months) | _gm_e.isin(selected_months)].copy()
+        if df_gantt.empty:
+            st.info("ℹ️ Seçili aylarda görüntülenecek türbin arıza veya duruş kaydı bulunmuyor.")
+            return
 
     all_turbs = sorted(df_gantt["Türbin"].unique().tolist(), key=_natural_turbine_key)
     all_groups = [g for g in GANTT_GROUP_COLORS if g in set(df_gantt["Grup"].unique())]

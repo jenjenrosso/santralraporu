@@ -192,12 +192,29 @@ def main() -> None:
     _sig_date_key = f"{sel_plant}_{getattr(gop_file, 'name', 'none')}_{len(df_gop) if df_gop is not None else 0}"
     _s_date_key = f"hea_s_{_sig_date_key}"
     _e_date_key = f"hea_e_{_sig_date_key}"
+    _pills_key = f"hea_mpills_{_sig_date_key}"
+
+    def _on_manual_date_change(pk: str) -> None:
+        st.session_state[pk] = []
+
     with col_left:
         r2_c1, r2_c2 = st.columns(2)
         with r2_c1:
-            start_d = st.date_input("📅 Başlangıç Tarihi", value=def_start, key=_s_date_key)
+            start_d = st.date_input(
+                "📅 Başlangıç Tarihi",
+                value=def_start,
+                key=_s_date_key,
+                on_change=_on_manual_date_change,
+                args=(_pills_key,),
+            )
         with r2_c2:
-            end_d = st.date_input("📅 Bitiş Tarihi", value=def_end, key=_e_date_key)
+            end_d = st.date_input(
+                "📅 Bitiş Tarihi",
+                value=def_end,
+                key=_e_date_key,
+                on_change=_on_manual_date_change,
+                args=(_pills_key,),
+            )
 
     for _w in gop_warns:
         st.warning(f"⚠️ {_w}")
@@ -223,38 +240,51 @@ def main() -> None:
                 f"2. ve 3. sekmedeki EA ölçeklemesini bozmasın diye otomatik dışlanır."
             )
 
-    # ── 2B. OCAK–ARALIK HIZLI AY BUTONLARI ──
+    # ── 2B. OCAK–ARALIK ÇOKLU SEÇİM AY FİLTRESİ (st.pills multi) ──
     _active_year = start_d.year
 
-    def _apply_date_window(sk: str, ek: str, ds: datetime.date, de: datetime.date) -> None:
+    def _reset_all_months(pk: str, sk: str, ek: str, ds: datetime.date, de: datetime.date) -> None:
+        st.session_state[pk] = []
         st.session_state[sk] = ds
         st.session_state[ek] = de
 
+    def _on_months_pill_change(
+        pk: str, sk: str, ek: str, yr: int, ds_def: datetime.date, de_def: datetime.date
+    ) -> None:
+        chosen = sorted(int(m) for m in (st.session_state.get(pk) or []))
+        if not chosen:
+            st.session_state[sk] = ds_def
+            st.session_state[ek] = de_def
+        else:
+            m_first, m_last = chosen[0], chosen[-1]
+            st.session_state[sk] = datetime.date(yr, m_first, 1)
+            st.session_state[ek] = datetime.date(yr, m_last, calendar.monthrange(yr, m_last)[1])
+
     _m_short = ["Oca", "Şub", "Mar", "Nis", "May", "Haz", "Tem", "Ağu", "Eyl", "Eki", "Kas", "Ara"]
-    _m_cols = st.columns([1.25] + [1.0] * 12)
-    with _m_cols[0]:
-        _is_all = (start_d == def_start) and (end_d == def_end)
+    _mc_all, _mc_pills = st.columns([1.0, 11.5])
+    with _mc_all:
+        _cur_pills = list(st.session_state.get(_pills_key) or [])
+        _is_all = (not _cur_pills) and (start_d == def_start) and (end_d == def_end)
         st.button(
             "Tümü",
             key=f"hea_mbtn_all_{_sig_date_key}",
             type="primary" if _is_all else "secondary",
             width="stretch",
-            on_click=_apply_date_window,
-            args=(_s_date_key, _e_date_key, def_start, def_end),
+            on_click=_reset_all_months,
+            args=(_pills_key, _s_date_key, _e_date_key, def_start, def_end),
         )
-    for _mi, _mlbl in enumerate(_m_short, start=1):
-        _ms = datetime.date(_active_year, _mi, 1)
-        _me = datetime.date(_active_year, _mi, calendar.monthrange(_active_year, _mi)[1])
-        _is_sel_m = (start_d == _ms) and (end_d == _me)
-        with _m_cols[_mi]:
-            st.button(
-                _mlbl,
-                key=f"hea_mbtn_{_mi}_{_sig_date_key}",
-                type="primary" if _is_sel_m else "secondary",
-                width="stretch",
-                on_click=_apply_date_window,
-                args=(_s_date_key, _e_date_key, _ms, _me),
-            )
+    with _mc_pills:
+        _sel_months_raw = st.pills(
+            "Aylar",
+            options=list(range(1, 13)),
+            selection_mode="multi",
+            format_func=lambda m: _m_short[m - 1],
+            key=_pills_key,
+            label_visibility="collapsed",
+            on_change=_on_months_pill_change,
+            args=(_pills_key, _s_date_key, _e_date_key, _active_year, def_start, def_end),
+        )
+    sel_months: list[int] = sorted(int(m) for m in (_sel_months_raw or []))
 
     _safe_p = "".join(ch if (ch.isalnum() or ch in ("-", "_")) else "_" for ch in sel_plant).strip("_")
     _lw5_persist_key = f"_persist_lw5_{_safe_p}"
@@ -287,6 +317,14 @@ def main() -> None:
     if df_hourly.empty:
         st.info("Seçili tarih aralığında saatlik veri üretilemedi.")
         return
+
+    # Çoklu ay seçiminde (bitişik olmayan aylar dahil, örn. Oca + Kas) yalnızca seçili ayları tut
+    if sel_months and "Timestamp" in df_hourly.columns:
+        _ts_mon = pd.to_datetime(df_hourly["Timestamp"], errors="coerce")
+        df_hourly = df_hourly.loc[_ts_mon.dt.month.isin(sel_months)].copy()
+        if df_hourly.empty:
+            st.info("Seçili aylarda saatlik veri bulunamadı.")
+            return
 
     if exclude_low_wind_lt5:
         _df_sc_wind = load_scada_hourly_wind_for_plant(sel_plant)
@@ -669,6 +707,7 @@ def main() -> None:
             yat_bands=yat_bands,
             show_yat_bands=show_yat_bands,
             cutoff_lines=cutoff_lines,
+            selected_months=sel_months or None,
             excl_ranges=_excl_ranges,
             safe_key=_safe_p,
         )
