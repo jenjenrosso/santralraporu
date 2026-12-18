@@ -10,7 +10,6 @@ REAL_PAGES = [
     "❄️ Buzlanma & İSG Emniyeti [Deneysel Model]",
     "🎯 Tahmin vs. Gerçekleşen Doğrulama",
 ]
-ERA5 = "🗺️ ERA5 İklim & Rüzgar Sapma Haritası"
 
 
 def test_forecast_menu_visible_for_manager_chief_operator():
@@ -24,10 +23,9 @@ def test_forecast_menu_visible_for_manager_chief_operator():
         assert "Yetkisiz" not in got
 
 
-def test_era5_stays_owner_only():
-    assert rm.can_access_page("Enerji Santralleri Genel Müdür Yardımcısı", "forecast", ERA5, username="evren.aktas") is False
-    assert rm.can_access_page("Şef Teknisyen", "forecast", ERA5, username="saros_sef") is False
-    assert rm.can_access_page("Enerji Santralleri Genel Müdür Yardımcısı", "forecast", ERA5, username="mskaraoglu") is True
+def test_sentetik_era5_sayfasi_kaldirildi():
+    assert rm.OWNER_ONLY_PAGES == ()
+    assert rm.can_access_page("Operatör", "forecast", "ERA5 İklim & Rüzgar Sapma Haritası", username="operator1") is False
 
 
 def test_legacy_forecast_pages_normalized():

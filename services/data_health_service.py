@@ -445,7 +445,6 @@ def build_system_data_health_report() -> Dict[str, Any]:
     # Ortak / Sistem-geneli kaynaklar
     global_sources: List[Dict[str, Any]] = []
     global_specs = [
-        ("ERA5 Rüzgar Sapma", str(oku_ortak("era5_turkey_wind_anomalies.parquet")), "parquet"),
         ("EPİAŞ Merkezi Gerçekleşen", str(oku_ortak("epias_realtime_generation.parquet")), "parquet"),
         ("Open-Meteo Merkezi DB", str(oku_ortak("open_meteo_cache.parquet")), "parquet"),
         ("Tahmin Doğrulama Logları", str(oku_ortak("forecast_logs.parquet")), "parquet"),

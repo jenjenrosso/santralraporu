@@ -394,9 +394,7 @@ def can_access_module(role, module_id, username=None):
 
 # Yalnızca mskaraoglu kullanıcısına özel sayfalar ve bileşenler
 OWNER_USERNAME = "mskaraoglu"
-OWNER_ONLY_PAGES = (
-    "🗺️ ERA5 İklim & Rüzgar Sapma Haritası",
-)
+OWNER_ONLY_PAGES = ()
 
 
 def is_owner_user(username=None) -> bool:

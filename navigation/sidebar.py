@@ -458,16 +458,11 @@ def render_sidebar_forecast() -> str:
 
         user_role = st.session_state.user.get('role', '')
         curr_username = st.session_state.get('username') or st.session_state.user.get('username')
-        _is_msk = (str(curr_username or '').strip().lower() == "mskaraoglu")
         fc_menu_items = [
             "⚡ Türbin Mikro-Üretim Tahmini",
             "❄️ Buzlanma & İSG Emniyeti [Deneysel Model]",
             "🎯 Tahmin vs. Gerçekleşen Doğrulama",
         ]
-        if _is_msk:
-            fc_menu_items.extend([
-                "🗺️ ERA5 İklim & Rüzgar Sapma Haritası",
-            ])
 
         fc_menu_items = filter_menu_items(user_role, 'forecast', fc_menu_items, username=curr_username)
         if not fc_menu_items:
@@ -480,7 +475,6 @@ def render_sidebar_forecast() -> str:
                 "⚡ Türbin Mikro-Üretim Tahmini",
                 "❄️ Buzlanma & İSG Emniyeti [Deneysel Model]",
                 "🎯 Tahmin vs. Gerçekleşen Doğrulama",
-                "🗺️ ERA5 İklim & Rüzgar Sapma Haritası"
             ])
         ]
 

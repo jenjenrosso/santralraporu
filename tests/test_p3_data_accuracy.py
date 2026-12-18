@@ -120,8 +120,6 @@ def test_p3_capacity_ssot_parity():
         _ssot_fallback_capacities,
         resolve_plant_identity,
     )
-    from services import era5_service as era5
-
     # Merkezi sozluk degerleri birebir kilitli.
     assert dict(KNOWN_CAPACITIES_MW) == _EXPECTED_MW
     # Reconciler yedegi merkezin aynisi.
@@ -130,16 +128,6 @@ def test_p3_capacity_ssot_parity():
     for slug, mw in _EXPECTED_MW.items():
         _pid, cap = resolve_plant_identity(slug)
         assert cap == mw, (slug, cap)
-    # ERA5 zengin haritasi mw degerleri merkezle esit.
-    slug_of = {
-        "1 - Balabanli WPP": "balabanli", "2 - Bandirma WPP": "bandirma",
-        "3 - Fuat WPP": "fuat", "4 - Harmanlik WPP": "harmanlik",
-        "5 - Kartaldagi WPP": "kartaldagi", "6 - Kiyikoy WPP": "kiyikoy",
-        "7 - Koru WPP": "koru", "8 - Mut WPP": "mut",
-        "9 - Saros WPP": "saros", "10 - Pelit WPP": "pelit",
-    }
-    for pname, slug in slug_of.items():
-        assert era5.PLANT_PROVINCE_MAPPING[pname]["mw"] == _EXPECTED_MW[slug]
 
 
 def test_p3_curtailment_uses_ssot_in_source():

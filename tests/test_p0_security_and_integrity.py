@@ -369,39 +369,8 @@ def test_p0_7_iki_dosyada_da_merkezi_fonksiyon():
 
 
 # ================================================================ P0-9
-def test_p0_9_crc32_deterministik():
-    import zlib
-    from services.era5_service import _crc32
-    assert _crc32("w_2026_9_İzmir") == zlib.crc32("w_2026_9_İzmir".encode("utf-8"))
-    assert _crc32("w_2026_9_İzmir") == _crc32("w_2026_9_İzmir")
-    assert _crc32("a") != _crc32("b")
-
-
-def test_p0_9_builtin_hash_kullanilmiyor():
-    import re
-    src = (KOK / "services" / "era5_service.py").read_text(encoding="utf-8")
-    for i, satir in enumerate(src.splitlines(), 1):
-        s = satir.strip()
-        if s.startswith("#") or s.startswith('"""') or "_crc32" in s or "zlib" in s or "hashlib" in s:
-            continue
-        assert not re.search(r"(?<![\w_.])hash\s*\(", s), \
-            f"Satır {i}: built-in hash() kalmış: {s[:100]}"
-
-
-def test_p0_9_kaynak_etiketi_durust_ve_uretim_deterministik(monkeypatch, tmp_path):
-    import services.era5_service as era
-    monkeypatch.setattr(era, "PARQUET_FILE", "era5_test_demo.parquet")
-    monkeypatch.setattr(era, "get_parquet_path", lambda: str(tmp_path / "era5_test_demo.parquet"))
-    df1 = era._generate_realistic_era5_anomalies()
-    df2 = era._generate_realistic_era5_anomalies()
-    assert set(df1["kaynak"].unique()) == {"Sentetik İklim Profili (Demo — Gerçek ERA5 Değil)"}
-    assert "ECMWF" not in " ".join(df1["kaynak"].unique())
-    pd.testing.assert_frame_equal(df1.reset_index(drop=True), df2.reset_index(drop=True))
-
-
-def test_p0_9_ekranda_demo_uyarisi_var():
-    src = (KOK / "views_forecast" / "5_ERA5_Ruzgar_Sapma_Haritasi.py").read_text(encoding="utf-8")
-    assert "Demo Verisi" in src and "gerçek ERA5" in src
+# Sentetik ERA5 iklim sapma haritası ve servisi (Faz 1) kaldırıldı;
+# gerçek Open-Meteo ERA5 verisi kullanan senkron/termal/majör modülleri korunur.
 
 
 # ================================================================ P0-10

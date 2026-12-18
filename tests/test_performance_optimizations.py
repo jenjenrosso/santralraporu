@@ -163,7 +163,6 @@ def test_perf_source_contracts():
         "views_isletme/10_Major_Durus_Listesi.py",
         "views_isletme/11_Salt_Ariza_Bakim.py",
         "views_isletme/3_Islem_Kaydi.py",
-        "views_forecast/5_ERA5_Ruzgar_Sapma_Haritasi.py",
         "views_assets/2_Santral_ve_Turbinler.py",
         "views_assets/3_Trafo_ve_Salt_Ekipmanlari.py",
         "views_assets/6_Varlik_Agaci_ve_Alt_Ekipmanlar.py",
