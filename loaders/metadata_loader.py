@@ -19,7 +19,7 @@ def _norm_turb_alias(val):
 
 
 def _enrich_mapping_with_aliases(mapping_dict):
-    """Seri numaralı mapping anahtarlarına (örn. 53197363 -> T01) WTGxx takma adları ekler."""
+    """Seri numaralı mapping anahtarlarına (örn. 2307378 / 53197363 -> WTG01) WTGxx takma adları ekler."""
     if not isinstance(mapping_dict, dict):
         return mapping_dict
     meta_all = load_turbine_metadata()
@@ -27,13 +27,34 @@ def _enrich_mapping_with_aliases(mapping_dict):
         if not isinstance(site_map, dict):
             continue
         p_meta = meta_all.get(plant_name, {}) if isinstance(meta_all, dict) else {}
+
+        # Ters seri-numara indeksi kur: turbine_metadata'da anahtar WTG01.. olsa bile
+        # serial_number ('2307378.0' -> '2307378') üzerinden WTGxx / designation eşleşsin.
+        serial_to_entry = {}
+        if isinstance(p_meta, dict):
+            for meta_k, meta_v in p_meta.items():
+                if not isinstance(meta_v, dict):
+                    continue
+                for sf in ("serial_number", "serial_no"):
+                    sv = meta_v.get(sf)
+                    if sv:
+                        sk = _norm_turb_alias(sv)
+                        if sk:
+                            serial_to_entry[sk] = (meta_k, meta_v)
+
         for raw_key, pc_name in list(site_map.items()):
             norm_k = _norm_turb_alias(raw_key)
             if norm_k:
                 site_map.setdefault(norm_k, pc_name)
             entry = p_meta.get(raw_key) if isinstance(p_meta, dict) else None
+            if entry is None and norm_k in serial_to_entry:
+                meta_k, entry = serial_to_entry[norm_k]
+                mk_norm = _norm_turb_alias(meta_k)
+                if mk_norm:
+                    site_map.setdefault(mk_norm, pc_name)
+                site_map.setdefault(str(meta_k), pc_name)
             if isinstance(entry, dict):
-                for field in ('designation', 'turbine'):
+                for field in ("designation", "turbine"):
                     alias_raw = entry.get(field)
                     if alias_raw:
                         alias_k = _norm_turb_alias(alias_raw)

@@ -253,3 +253,14 @@ def test_ensure_plant_power_curve_state_recovers_empty_session_and_plant_switch(
     assert m2["WTG09"] == "PC18"
     assert ss["pc_mapping"] == {"WTG09": "PC18"}
     assert calls["n"] == 1
+
+
+def test_enrich_mapping_resolves_balabanli_serial_numbers_to_wtg():
+    """pc_mapping seri no (örn. 2307378) taşısa bile turbine_metadata.serial_number üzerinden WTG01/WTG09 çözülmeli."""
+    from loaders.metadata_loader import _enrich_mapping_with_aliases
+
+    # 2307386 -> Balabanlı WTG09 seri numarasıdır (turbine_metadata.json'da '2307386.0')
+    enriched = _enrich_mapping_with_aliases({"1 - Balabanli WPP": {"2307378": "PC16", "2307386": "PC16"}})
+    b_map = enriched["1 - Balabanli WPP"]
+    assert b_map.get("WTG01") == "PC16"
+    assert b_map.get("WTG09") == "PC16"
