@@ -491,6 +491,7 @@ def evaluate_6slot_snapshots(
     )
     empty_res: Dict[str, Any] = {
         "snapshots": df_snaps,
+        "hourly_all": pd.DataFrame(),
         "runs": df_runs,
         "point_24h": pd.DataFrame(),
         "window_24h": pd.DataFrame(),
@@ -522,6 +523,37 @@ def evaluate_6slot_snapshots(
         df_snaps["YAT_Saati"] = _yat_hour_flags(df_snaps["target_dt"], curt_ivs) if curt_ivs else False
     except Exception:
         df_snaps["YAT_Saati"] = False
+
+    # 0) Tüm saatlik ufuk detayı (horizon 0..24 — koşu bazlı saat saat inceleme için)
+    df_all = df_snaps.copy()
+    if not df_act.empty and not df_all.empty:
+        df_all = pd.merge(df_all, df_act, left_on="target_dt", right_on="Hourly_Time", how="left")
+    else:
+        df_all["Actual_MWh"] = np.nan
+        df_all["Actual_Wind_ms"] = np.nan
+
+    if not df_ep.empty and not df_all.empty:
+        df_all = pd.merge(
+            df_all,
+            df_ep[["Hourly_Time", "EPIAS_Wind_MWh", "EPIAS_Solar_MWh", "EPIAS_Total_MWh"]],
+            left_on="target_dt",
+            right_on="Hourly_Time",
+            how="left",
+            suffixes=("", "_ep"),
+        )
+        df_all["Actual_MWh"] = df_all["Actual_MWh"].where(df_all["Actual_MWh"].notna(), df_all["EPIAS_Wind_MWh"])
+    elif not df_all.empty:
+        df_all["EPIAS_Wind_MWh"] = np.nan
+        df_all["EPIAS_Solar_MWh"] = np.nan
+        df_all["EPIAS_Total_MWh"] = np.nan
+
+    if not df_all.empty:
+        df_all["Diff_RES_MWh"] = df_all["pred_v2_mwh"] - df_all["Actual_MWh"]
+        if "pred_hybrid_mwh" in df_all.columns:
+            df_all["Diff_Hybrid_MWh"] = pd.to_numeric(df_all["pred_hybrid_mwh"], errors="coerce") - df_all["EPIAS_Total_MWh"]
+        else:
+            df_all["Diff_Hybrid_MWh"] = np.nan
+        df_all = df_all.sort_values(["run_date", "run_slot", "horizon_hours"], ascending=[False, False, True]).reset_index(drop=True)
 
     # 1) Tam 24 saat öncesi nokta doğrulaması (horizon_hours == 24)
     df_24 = df_snaps[df_snaps["horizon_hours"] == 24].copy()
@@ -581,15 +613,37 @@ def evaluate_6slot_snapshots(
     if not df_w.empty:
         _dfw = df_w.copy()
         _dfw["_pred_m"] = _dfw["pred_v2_mwh"].where(_dfw["Actual_MWh"].notna(), 0.0)
-        win_summary = (
-            _dfw.groupby(["run_date", "run_slot", "run_ts"], as_index=False)
-            .agg(
-                Pred_24h_MWh=("_pred_m", "sum"),
-                Actual_24h_MWh=("Actual_MWh", lambda s: float(s.sum()) if s.notna().sum() >= 12 else np.nan),
-                Matched_Hours=("Actual_MWh", lambda s: int(s.notna().sum())),
+        _has_ges_w = "pred_ges_export_mwh" in _dfw.columns and _dfw["pred_ges_export_mwh"].notna().any()
+        if _has_ges_w:
+            _dfw["_pred_ges_exp"] = pd.to_numeric(_dfw["pred_ges_export_mwh"], errors="coerce")
+            _dfw["_pred_ges_pot"] = pd.to_numeric(_dfw.get("pred_ges_pot_mwh"), errors="coerce")
+            _dfw["_pred_hyb"] = pd.to_numeric(_dfw.get("pred_hybrid_mwh"), errors="coerce")
+            win_summary = (
+                _dfw.groupby(["run_date", "run_slot", "run_ts"], as_index=False)
+                .agg(
+                    Pred_24h_MWh=("_pred_m", "sum"),
+                    Pred_24h_RES_All_MWh=("pred_v2_mwh", "sum"),
+                    Pred_24h_GES_Exp_MWh=("_pred_ges_exp", lambda s: float(s.sum()) if s.notna().any() else np.nan),
+                    Pred_24h_GES_Pot_MWh=("_pred_ges_pot", lambda s: float(s.sum()) if s.notna().any() else np.nan),
+                    Pred_24h_Hybrid_MWh=("_pred_hyb", lambda s: float(s.sum()) if s.notna().any() else np.nan),
+                    Actual_24h_MWh=("Actual_MWh", lambda s: float(s.sum()) if s.notna().sum() >= 12 else np.nan),
+                    Actual_24h_GES_MWh=("EPIAS_Solar_MWh", lambda s: float(s.sum()) if s.notna().sum() >= 12 else np.nan),
+                    Actual_24h_Total_MWh=("EPIAS_Total_MWh", lambda s: float(s.sum()) if s.notna().sum() >= 12 else np.nan),
+                    Matched_Hours=("Actual_MWh", lambda s: int(s.notna().sum())),
+                )
+                .sort_values(["run_date", "run_slot"], ascending=[False, False])
             )
-            .sort_values(["run_date", "run_slot"], ascending=[False, False])
-        )
+        else:
+            win_summary = (
+                _dfw.groupby(["run_date", "run_slot", "run_ts"], as_index=False)
+                .agg(
+                    Pred_24h_MWh=("_pred_m", "sum"),
+                    Pred_24h_RES_All_MWh=("pred_v2_mwh", "sum"),
+                    Actual_24h_MWh=("Actual_MWh", lambda s: float(s.sum()) if s.notna().sum() >= 12 else np.nan),
+                    Matched_Hours=("Actual_MWh", lambda s: int(s.notna().sum())),
+                )
+                .sort_values(["run_date", "run_slot"], ascending=[False, False])
+            )
         win_summary["Diff_24h_MWh"] = win_summary["Pred_24h_MWh"] - win_summary["Actual_24h_MWh"]
         win_summary["Accuracy_24h_Pct"] = np.where(
             win_summary["Actual_24h_MWh"] > 0.1,
@@ -741,6 +795,7 @@ def evaluate_6slot_snapshots(
 
     return {
         "snapshots": df_snaps,
+        "hourly_all": df_all,
         "runs": df_runs,
         "point_24h": df_24.sort_values(["run_date", "run_slot"], ascending=[False, False]) if not df_24.empty else df_24,
         "window_24h": win_summary,
