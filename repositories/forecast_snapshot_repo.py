@@ -37,6 +37,39 @@ def get_connection(db_path: Optional[Path] = None) -> sqlite3.Connection:
     return conn
 
 
+_SNAPSHOT_EXTRA_COLUMNS = (
+    ("pred_ges_pot_mwh", "REAL DEFAULT NULL"),
+    ("pred_ges_export_mwh", "REAL DEFAULT NULL"),
+    ("pred_ges_clipped_mwh", "REAL DEFAULT NULL"),
+    ("pred_hybrid_mwh", "REAL DEFAULT NULL"),
+    ("gti_wm2", "REAL DEFAULT NULL"),
+    ("cloud_pct", "REAL DEFAULT NULL"),
+    ("temp_c", "REAL DEFAULT NULL"),
+    ("ges_pr_used", "REAL DEFAULT NULL"),
+    ("model_source", "TEXT DEFAULT 'open_meteo_default'"),
+)
+
+
+def _opt_float(val: Any) -> Optional[float]:
+    if val is None:
+        return None
+    try:
+        f = float(val)
+        return None if pd.isna(f) else f
+    except (TypeError, ValueError):
+        return None
+
+
+def _migrate_snapshot_columns(conn: sqlite3.Connection) -> None:
+    existing = {
+        str(row["name"])
+        for row in conn.execute("PRAGMA table_info(forecast_snapshots)").fetchall()
+    }
+    for col_name, col_ddl in _SNAPSHOT_EXTRA_COLUMNS:
+        if col_name not in existing:
+            conn.execute(f"ALTER TABLE forecast_snapshots ADD COLUMN {col_name} {col_ddl};")
+
+
 def init_snapshot_db(db_path: Optional[Path] = None) -> None:
     global _SCHEMA_READY
     if _SCHEMA_READY and db_path is None:
@@ -75,10 +108,20 @@ def init_snapshot_db(db_path: Optional[Path] = None) -> None:
                     wind_speed_100m REAL,
                     calibrated_wind_ms REAL,
                     icing_risk_pct REAL DEFAULT 0.0,
+                    pred_ges_pot_mwh REAL DEFAULT NULL,
+                    pred_ges_export_mwh REAL DEFAULT NULL,
+                    pred_ges_clipped_mwh REAL DEFAULT NULL,
+                    pred_hybrid_mwh REAL DEFAULT NULL,
+                    gti_wm2 REAL DEFAULT NULL,
+                    cloud_pct REAL DEFAULT NULL,
+                    temp_c REAL DEFAULT NULL,
+                    ges_pr_used REAL DEFAULT NULL,
+                    model_source TEXT DEFAULT 'open_meteo_default',
                     UNIQUE(run_date, run_slot, plant_id, target_ts)
                 );
                 """
             )
+            _migrate_snapshot_columns(conn)
             conn.execute(
                 "CREATE INDEX IF NOT EXISTS idx_fs_plant_target ON forecast_snapshots(plant_id, target_ts);"
             )
@@ -130,6 +173,15 @@ def save_plant_snapshot_rows(
             float(r.get("wind_speed_100m") or 0.0),
             float(r.get("calibrated_wind_ms") or 0.0),
             float(r.get("icing_risk_pct") or 0.0),
+            _opt_float(r.get("pred_ges_pot_mwh")),
+            _opt_float(r.get("pred_ges_export_mwh")),
+            _opt_float(r.get("pred_ges_clipped_mwh")),
+            _opt_float(r.get("pred_hybrid_mwh")),
+            _opt_float(r.get("gti_wm2")),
+            _opt_float(r.get("cloud_pct")),
+            _opt_float(r.get("temp_c")),
+            _opt_float(r.get("ges_pr_used")),
+            str(r.get("model_source") or "open_meteo_default"),
         )
         for r in rows
     ]
@@ -139,8 +191,10 @@ def save_plant_snapshot_rows(
             INSERT INTO forecast_snapshots (
                 run_date, run_slot, run_ts, plant_id, target_ts,
                 horizon_hours, pred_v2_mwh, pred_v1_mwh,
-                wind_speed_100m, calibrated_wind_ms, icing_risk_pct
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                wind_speed_100m, calibrated_wind_ms, icing_risk_pct,
+                pred_ges_pot_mwh, pred_ges_export_mwh, pred_ges_clipped_mwh,
+                pred_hybrid_mwh, gti_wm2, cloud_pct, temp_c, ges_pr_used, model_source
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             ON CONFLICT(run_date, run_slot, plant_id, target_ts) DO UPDATE SET
                 run_ts = excluded.run_ts,
                 horizon_hours = excluded.horizon_hours,
@@ -148,7 +202,16 @@ def save_plant_snapshot_rows(
                 pred_v1_mwh = excluded.pred_v1_mwh,
                 wind_speed_100m = excluded.wind_speed_100m,
                 calibrated_wind_ms = excluded.calibrated_wind_ms,
-                icing_risk_pct = excluded.icing_risk_pct
+                icing_risk_pct = excluded.icing_risk_pct,
+                pred_ges_pot_mwh = COALESCE(excluded.pred_ges_pot_mwh, forecast_snapshots.pred_ges_pot_mwh),
+                pred_ges_export_mwh = COALESCE(excluded.pred_ges_export_mwh, forecast_snapshots.pred_ges_export_mwh),
+                pred_ges_clipped_mwh = COALESCE(excluded.pred_ges_clipped_mwh, forecast_snapshots.pred_ges_clipped_mwh),
+                pred_hybrid_mwh = COALESCE(excluded.pred_hybrid_mwh, forecast_snapshots.pred_hybrid_mwh),
+                gti_wm2 = COALESCE(excluded.gti_wm2, forecast_snapshots.gti_wm2),
+                cloud_pct = COALESCE(excluded.cloud_pct, forecast_snapshots.cloud_pct),
+                temp_c = COALESCE(excluded.temp_c, forecast_snapshots.temp_c),
+                ges_pr_used = COALESCE(excluded.ges_pr_used, forecast_snapshots.ges_pr_used),
+                model_source = COALESCE(excluded.model_source, forecast_snapshots.model_source)
             """,
             payload,
         )
@@ -210,10 +273,40 @@ def list_plant_snapshots(
         df = pd.read_sql_query(
             """
             SELECT run_date, run_slot, run_ts, plant_id, target_ts, horizon_hours,
-                   pred_v2_mwh, pred_v1_mwh, wind_speed_100m, calibrated_wind_ms, icing_risk_pct
+                   pred_v2_mwh, pred_v1_mwh, wind_speed_100m, calibrated_wind_ms, icing_risk_pct,
+                   pred_ges_pot_mwh, pred_ges_export_mwh, pred_ges_clipped_mwh, pred_hybrid_mwh,
+                   gti_wm2, cloud_pct, temp_c, ges_pr_used, model_source
             FROM forecast_snapshots
             WHERE plant_id = ? AND run_date >= ?
             ORDER BY run_date ASC, run_slot ASC, target_ts ASC
+            """,
+            conn,
+            params=(str(plant_id), cutoff),
+        )
+    return df
+
+
+def list_solar_calibration_snapshots(
+    plant_id: str,
+    days_back: int = 120,
+    db_path: Optional[Path] = None,
+) -> pd.DataFrame:
+    """GES kalibrasyonu için yalnızca gündüz (`pred_ges_pot_mwh >= 5.0`) snapshot satırlarını dar okur."""
+    init_snapshot_db(db_path)
+    cutoff = (datetime.datetime.now() - datetime.timedelta(days=int(days_back))).strftime("%Y-%m-%d")
+    with _DB_LOCK, get_connection(db_path) as conn:
+        df = pd.read_sql_query(
+            """
+            SELECT run_date, run_slot, run_ts, target_ts, horizon_hours,
+                   pred_v2_mwh, pred_ges_pot_mwh, pred_ges_export_mwh, pred_ges_clipped_mwh,
+                   pred_hybrid_mwh, gti_wm2, cloud_pct, temp_c, ges_pr_used
+            FROM forecast_snapshots
+            WHERE plant_id = ?
+              AND run_date >= ?
+              AND pred_ges_pot_mwh IS NOT NULL
+              AND pred_ges_pot_mwh >= 5.0
+              AND horizon_hours BETWEEN 1 AND 24
+            ORDER BY target_ts ASC, horizon_hours ASC
             """,
             conn,
             params=(str(plant_id), cutoff),

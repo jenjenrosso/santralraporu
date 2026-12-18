@@ -76,6 +76,359 @@ DEFAULT_TILT_DEG: float = 30.0
 DEFAULT_AZIMUTH_DEG: float = 0.0  # Open-Meteo: 0 = Güney
 DEFAULT_PR: float = 0.84
 
+# Kısıntısız düşük-RES GES kalibrasyon ve Solar MOS sabitleri (SSOT)
+UNCLIPPED_MAX_RES_MW: float = 55.0        # 143.5 - 55 = 88.5 MW > 84.76 MW AC (lisans kırpılması fiziksel olarak imkânsız)
+UNCLIPPED_MAX_TOTAL_MW: float = 115.0     # Lisans tavanından >= 28.5 MW güvenlik payı
+UNCLIPPED_MAX_SUM_POT_MW: float = 130.0   # Gerçek RES + GES Potansiyel toplamı güvenli sınır
+SOLAR_MOS_MIN_SAMPLES: int = 15           # Hücre başına asgari temiz saat (overfitting koruması)
+SOLAR_MOS_FACTOR_BOUNDS: Tuple[float, float] = (0.70, 1.25)
+
+CLOUD_BAND_LABELS: Tuple[str, str, str] = (
+    "Açık (0–25%)",
+    "Parçalı (25–65%)",
+    "Kapalı (65–100%)",
+)
+DAY_PERIOD_LABELS: Tuple[str, str, str] = (
+    "Sabah (<11)",
+    "Öğle (11–14)",
+    "Akşam (≥15)",
+)
+
+
+def _cloud_band_index(cloud_pct: np.ndarray) -> np.ndarray:
+    c = np.where(np.isfinite(cloud_pct), cloud_pct, 50.0)
+    return np.where(c <= 25.0, 0, np.where(c <= 65.0, 1, 2)).astype(int)
+
+
+def _day_period_index(hours: np.ndarray) -> np.ndarray:
+    h = np.asarray(hours, dtype=int)
+    return np.where(h < 11, 0, np.where(h <= 14, 1, 2)).astype(int)
+
+
+def classify_unclipped_ges_hours(
+    actual_res_mw: np.ndarray,
+    actual_ges_mw: np.ndarray,
+    actual_total_mw: np.ndarray,
+    pred_ges_pot_mw: np.ndarray,
+    is_yat: Optional[np.ndarray] = None,
+    gti_wm2: Optional[np.ndarray] = None,
+) -> Dict[str, np.ndarray]:
+    """
+    GES kalibrasyonu ve doğrulaması için tek kaynak (SSOT) kısıntısız düşük-RES filtresi.
+
+    Bir saatin GES tahmin kalibrasyonuna girebilmesi için 4 şart birlikte sağlanmalıdır:
+      1) RES kaynaklı lisans kırpılması riski YOK:
+         `Actual_RES <= 55 MW` VEYA (`Actual_Total < 115 MW` VE `Actual_RES + Pred_GES_Pot < 130 MW`)
+      2) Resmi YAT / Enerji Ticaret / SKA kısıntısı YOK (`~is_yat`),
+      3) Anlamlı gündüz güneş üretimi (`Pred_GES_Pot >= 5 MW`, `Actual_GES >= 1 MW`, varsa `GTI >= 120`),
+      4) Ölçüm/kesinti aykırılığı YOK (`0.35 <= Actual_GES / Pred_GES_Pot <= 1.45`).
+    """
+    res = np.asarray(actual_res_mw, dtype=np.float64)
+    ges = np.asarray(actual_ges_mw, dtype=np.float64)
+    tot = np.asarray(actual_total_mw, dtype=np.float64)
+    pred = np.asarray(pred_ges_pot_mw, dtype=np.float64)
+    n = len(pred)
+
+    yat_arr = np.asarray(is_yat, dtype=bool) if is_yat is not None else np.zeros(n, dtype=bool)
+    if gti_wm2 is not None:
+        gti_arr = np.asarray(gti_wm2, dtype=np.float64)
+        gti_ok = (~np.isfinite(gti_arr)) | (gti_arr >= 120.0)
+    else:
+        gti_ok = np.ones(n, dtype=bool)
+
+    has_data = np.isfinite(res) & np.isfinite(ges) & np.isfinite(tot) & np.isfinite(pred)
+    daylight_ok = has_data & (pred >= 5.0) & (ges >= 1.0) & gti_ok
+    low_res_ok = (res <= UNCLIPPED_MAX_RES_MW) | (
+        (tot < UNCLIPPED_MAX_TOTAL_MW) & ((res + pred) < UNCLIPPED_MAX_SUM_POT_MW)
+    )
+    with np.errstate(divide="ignore", invalid="ignore"):
+        ratio = np.where(pred > 1e-6, ges / pred, np.nan)
+    ratio_ok = np.isfinite(ratio) & (ratio >= 0.35) & (ratio <= 1.45)
+
+    is_unclipped = daylight_ok & (~yat_arr) & low_res_ok & ratio_ok
+
+    reason = np.full(n, "Temiz (Kalibrasyon)", dtype=object)
+    reason[~ratio_ok] = "Anormal Oran / Kesinti"
+    reason[~low_res_ok] = "RES Kırpılma Riski"
+    reason[yat_arr] = "Resmi YAT / Kısıntı"
+    reason[~daylight_ok] = "Düşük Işınım / Gece"
+    reason[~has_data] = "Veri Eksik"
+
+    return {
+        "is_unclipped_ges": is_unclipped,
+        "low_res_ok": low_res_ok & has_data,
+        "ratio": ratio,
+        "exclusion_reason": reason,
+    }
+
+
+def compute_solar_snapshot_mos_matrix(
+    df_matched: pd.DataFrame,
+    min_samples_per_cell: int = SOLAR_MOS_MIN_SAMPLES,
+) -> Tuple[pd.DataFrame, Dict[str, object]]:
+    """
+    Biriken doğrulanmış snapshot'lardan yalnızca düşük-RES, kırpılmasız ve YAT dışı
+    (`is_unclipped_ges == True`) saatlerle `[3 Bulut Bandı × 3 Gün Dilimi]` GES düzeltme
+    matrisi (Solar MOS) hesaplar.
+
+    Salınım (feedback oscillation) koruması: `phys_base_mw` kolonu varsa (GTI+PR Katman 1
+    bazı) oran bunun üzerinden hesaplanır; yoksa `pred_ges_pot_mwh` kullanılır.
+    """
+    rows_grid = []
+    for cb_i, cb_lbl in enumerate(CLOUD_BAND_LABELS):
+        for dp_i, dp_lbl in enumerate(DAY_PERIOD_LABELS):
+            rows_grid.append(
+                {
+                    "cloud_band": cb_i,
+                    "cloud_label": cb_lbl,
+                    "day_period": dp_i,
+                    "period_label": dp_lbl,
+                    "sample_count": 0,
+                    "median_ratio": np.nan,
+                    "factor": 1.0,
+                    "is_empirical": False,
+                }
+            )
+    empty_df = pd.DataFrame(rows_grid)
+    empty_meta: Dict[str, object] = {
+        "active_cells": 0,
+        "total_cells": 9,
+        "clean_hours": 0,
+        "min_samples": int(min_samples_per_cell),
+        "overall_realization_pct": np.nan,
+        "mae_mw": np.nan,
+        "note": f"Biriken temiz GES snapshot saati henüz yetersiz (hücre eşiği ≥ {int(min_samples_per_cell)} sa)",
+    }
+    if df_matched is None or df_matched.empty or "is_unclipped_ges" not in df_matched.columns:
+        return empty_df, empty_meta
+
+    clean = df_matched.loc[df_matched["is_unclipped_ges"].fillna(False).astype(bool)].copy()
+    if clean.empty:
+        return empty_df, empty_meta
+
+    ts_col = "target_dt" if "target_dt" in clean.columns else ("Timestamp" if "Timestamp" in clean.columns else "target_ts")
+    ts_s = pd.to_datetime(clean[ts_col], errors="coerce")
+    clean = clean.loc[ts_s.notna()].copy()
+    if clean.empty:
+        return empty_df, empty_meta
+
+    base_col = "phys_base_mw" if ("phys_base_mw" in clean.columns and clean["phys_base_mw"].notna().any()) else "pred_ges_pot_mwh"
+    pred_base = pd.to_numeric(clean[base_col], errors="coerce").to_numpy(dtype=float)
+    act_ges = pd.to_numeric(clean["actual_ges_mwh"], errors="coerce").to_numpy(dtype=float)
+    cloud = pd.to_numeric(clean.get("cloud_pct", pd.Series(50.0, index=clean.index)), errors="coerce").to_numpy(dtype=float)
+    hours = pd.to_datetime(clean[ts_col], errors="coerce").dt.hour.to_numpy(dtype=int)
+
+    valid = np.isfinite(pred_base) & (pred_base >= 5.0) & np.isfinite(act_ges) & (act_ges >= 1.0)
+    if not valid.any():
+        return empty_df, empty_meta
+
+    pred_base = pred_base[valid]
+    act_ges = act_ges[valid]
+    ratios = act_ges / pred_base
+    cb_arr = _cloud_band_index(cloud[valid])
+    dp_arr = _day_period_index(hours[valid])
+
+    lo_b, hi_b = SOLAR_MOS_FACTOR_BOUNDS
+    active_cells = 0
+    out_rows = []
+    for cb_i, cb_lbl in enumerate(CLOUD_BAND_LABELS):
+        for dp_i, dp_lbl in enumerate(DAY_PERIOD_LABELS):
+            m = (cb_arr == cb_i) & (dp_arr == dp_i)
+            cnt = int(m.sum())
+            if cnt >= int(min_samples_per_cell):
+                med_r = float(np.median(ratios[m]))
+                fac = round(float(np.clip(med_r, lo_b, hi_b)), 3)
+                is_emp = True
+                active_cells += 1
+            else:
+                med_r = round(float(np.median(ratios[m])), 3) if cnt > 0 else np.nan
+                fac = 1.0
+                is_emp = False
+            out_rows.append(
+                {
+                    "cloud_band": cb_i,
+                    "cloud_label": cb_lbl,
+                    "day_period": dp_i,
+                    "period_label": dp_lbl,
+                    "sample_count": cnt,
+                    "median_ratio": round(med_r, 3) if pd.notna(med_r) else np.nan,
+                    "factor": fac,
+                    "is_empirical": is_emp,
+                }
+            )
+
+    # Enerji-ağırlıklı gerçekleşme oranı (Σ Gerçek / Σ Tahmin)
+    sum_pred = float(np.sum(pred_base))
+    sum_act = float(np.sum(act_ges))
+    real_pct = round((sum_act / sum_pred) * 100.0, 1) if sum_pred > 1e-6 else np.nan
+    mae_mw = round(float(np.mean(np.abs(pred_base - act_ges))), 2)
+
+    meta: Dict[str, object] = {
+        "active_cells": active_cells,
+        "total_cells": 9,
+        "clean_hours": int(len(pred_base)),
+        "min_samples": int(min_samples_per_cell),
+        "overall_realization_pct": real_pct,
+        "mae_mw": mae_mw,
+        "note": (
+            f"Snapshot Solar MOS: {active_cells}/9 hücre aktif ({len(pred_base)} kısıntısız temiz saat · "
+            f"enerji-ağırlıklı gerçekleşme %{real_pct:.1f})"
+            if active_cells > 0
+            else f"Snapshot Solar MOS birikiyor ({len(pred_base)} temiz saat · hücre eşiği ≥ {int(min_samples_per_cell)} sa)"
+        ),
+    }
+    return pd.DataFrame(out_rows), meta
+
+
+def apply_solar_mos_correction(
+    df_ges: pd.DataFrame,
+    mos_matrix_df: Optional[pd.DataFrame],
+) -> pd.DataFrame:
+    """Empirik Solar MOS matrisini (`is_empirical == True` hücreler) saatlik GES potansiyeline uygular."""
+    if df_ges is None or df_ges.empty:
+        return df_ges
+    out = df_ges.copy()
+    out["ges_pot_raw_mw"] = out["ges_pot_mw"].astype(float)
+    out["mos_factor"] = 1.0
+    if mos_matrix_df is None or mos_matrix_df.empty or not mos_matrix_df["is_empirical"].any():
+        return out
+
+    fac_map = {
+        (int(r["cloud_band"]), int(r["day_period"])): float(r["factor"])
+        for _, r in mos_matrix_df.iterrows()
+        if bool(r.get("is_empirical"))
+    }
+    if not fac_map:
+        return out
+
+    ts_s = pd.to_datetime(out["Timestamp"], errors="coerce")
+    hours = ts_s.dt.hour.fillna(12).to_numpy(dtype=int)
+    clouds = pd.to_numeric(out.get("cloud_pct", pd.Series(50.0, index=out.index)), errors="coerce").to_numpy(dtype=float)
+    cb = _cloud_band_index(clouds)
+    dp = _day_period_index(hours)
+
+    factors = np.array([fac_map.get((int(c), int(d)), 1.0) for c, d in zip(cb, dp)], dtype=float)
+    out["mos_factor"] = np.round(factors, 3)
+    out["ges_pot_mw"] = np.round(np.clip(out["ges_pot_raw_mw"].to_numpy(dtype=float) * factors, 0.0, SAROS_GES_AC_LIMIT_MW), 2)
+    if "ges_dm1_mw" in out.columns and "ges_ana_mw" in out.columns:
+        raw_sum = np.maximum(1e-6, out["ges_pot_raw_mw"].to_numpy(dtype=float))
+        scale = np.where(out["ges_pot_raw_mw"].to_numpy(dtype=float) > 0.01, out["ges_pot_mw"].to_numpy(dtype=float) / raw_sum, 1.0)
+        out["ges_dm1_mw"] = np.round(out["ges_dm1_mw"].to_numpy(dtype=float) * scale, 2)
+        out["ges_ana_mw"] = np.round(out["ges_ana_mw"].to_numpy(dtype=float) * scale, 2)
+    return out
+
+
+def _file_sig_ns(path: str) -> Tuple[int, int]:
+    try:
+        st = os.stat(path) if path and os.path.exists(path) else None
+        return (int(st.st_mtime_ns), int(st.st_size)) if st else (0, 0)
+    except OSError:
+        return (0, 0)
+
+
+@safe_cache_data(max_entries=8, show_spinner=False)
+def _get_saros_solar_mos_cached(
+    db_path_str: str,
+    db_sig: Tuple[int, int],
+    wal_sig: Tuple[int, int],
+    epias_sig: Tuple[int, int],
+    curt_sig: Tuple[int, int],
+    days_back: int = 120,
+    min_samples_per_cell: int = SOLAR_MOS_MIN_SAMPLES,
+) -> Tuple[pd.DataFrame, Dict[str, object]]:
+    _ = (db_sig, wal_sig, epias_sig, curt_sig)
+    from pathlib import Path
+    from config.data_paths import oku_ortak
+    from calculators.hourly_availability import _yat_hour_flags
+    from loaders.metadata_loader import load_curtailment_intervals
+    from repositories.forecast_snapshot_repo import list_solar_calibration_snapshots
+    from services.hourly_availability_service import _load_epias_hourly_for_plant_cached
+
+    db_arg = Path(db_path_str) if db_path_str else None
+    df_snaps = list_solar_calibration_snapshots("9 - Saros WPP", days_back=days_back, db_path=db_arg)
+    if df_snaps is None or df_snaps.empty:
+        return compute_solar_snapshot_mos_matrix(pd.DataFrame(), min_samples_per_cell=min_samples_per_cell)
+
+    ep_path = str(oku_ortak("epias_realtime_generation.parquet"))
+    if not os.path.exists(ep_path):
+        return compute_solar_snapshot_mos_matrix(pd.DataFrame(), min_samples_per_cell=min_samples_per_cell)
+    st_ep = os.stat(ep_path)
+    df_ep = _load_epias_hourly_for_plant_cached("9 - Saros WPP", ep_path, int(st_ep.st_mtime_ns), int(st_ep.st_size))
+    if df_ep is None or df_ep.empty or "Gerç. Güneş (MWh)" not in df_ep.columns:
+        return compute_solar_snapshot_mos_matrix(pd.DataFrame(), min_samples_per_cell=min_samples_per_cell)
+
+    sn = df_snaps.copy()
+    sn["target_dt"] = pd.to_datetime(sn["target_ts"], errors="coerce").dt.floor("h")
+    sn = sn.dropna(subset=["target_dt"])
+    # Aynı hedef saatin 6 kez sayılmaması için 24 saate en yakın (GÖP ufkuna uygun) tek snapshot tutulur
+    sn["_h_dist"] = (pd.to_numeric(sn["horizon_hours"], errors="coerce").fillna(24) - 24).abs()
+    sn = sn.sort_values(["target_dt", "_h_dist", "run_ts"]).drop_duplicates(subset=["target_dt"], keep="first")
+
+    ep = df_ep.copy()
+    ep["Timestamp"] = pd.to_datetime(ep["Timestamp"], errors="coerce").dt.floor("h")
+    m = sn.merge(ep, left_on="target_dt", right_on="Timestamp", how="inner")
+    if m.empty:
+        return compute_solar_snapshot_mos_matrix(pd.DataFrame(), min_samples_per_cell=min_samples_per_cell)
+
+    try:
+        curt_ivs = load_curtailment_intervals("9 - Saros WPP")
+        is_yat = _yat_hour_flags(m["target_dt"], curt_ivs) if curt_ivs else np.zeros(len(m), dtype=bool)
+    except Exception:
+        is_yat = np.zeros(len(m), dtype=bool)
+
+    # Salınım koruması: GTI + sıcaklık + kaydedilen PR üzerinden Katman-1 fiziksel tabanı yeniden üret
+    gti_v = pd.to_numeric(m["gti_wm2"], errors="coerce").to_numpy(dtype=float)
+    tmp_v = pd.to_numeric(m["temp_c"], errors="coerce").fillna(20.0).to_numpy(dtype=float)
+    pr_v = pd.to_numeric(m["ges_pr_used"], errors="coerce").fillna(DEFAULT_PR).to_numpy(dtype=float)
+    pred_v = pd.to_numeric(m["pred_ges_pot_mwh"], errors="coerce").to_numpy(dtype=float)
+    has_gti = np.isfinite(gti_v) & (gti_v >= 5.0)
+    phys_base = np.where(
+        has_gti,
+        compute_pv_ac_power_mw(gti_v, tmp_v, dc_mwp=SAROS_GES_TOTAL_DC_MWP, ac_limit_mw=SAROS_GES_AC_LIMIT_MW, pr=1.0) * pr_v,
+        pred_v,
+    )
+    phys_base = np.clip(phys_base, 0.0, SAROS_GES_AC_LIMIT_MW)
+    m["phys_base_mw"] = phys_base
+    m["actual_ges_mwh"] = pd.to_numeric(m["Gerç. Güneş (MWh)"], errors="coerce")
+
+    cls = classify_unclipped_ges_hours(
+        actual_res_mw=pd.to_numeric(m["Gerç. Rüzgâr (MWh)"], errors="coerce").to_numpy(dtype=float),
+        actual_ges_mw=m["actual_ges_mwh"].to_numpy(dtype=float),
+        actual_total_mw=pd.to_numeric(m["Gerç. Üretim (MWh)"], errors="coerce").to_numpy(dtype=float),
+        pred_ges_pot_mw=phys_base,
+        is_yat=is_yat,
+        gti_wm2=gti_v,
+    )
+    m["is_unclipped_ges"] = cls["is_unclipped_ges"]
+    return compute_solar_snapshot_mos_matrix(m, min_samples_per_cell=min_samples_per_cell)
+
+
+def get_saros_solar_mos_calibration(
+    days_back: int = 120,
+    db_path=None,
+    min_samples_per_cell: int = SOLAR_MOS_MIN_SAMPLES,
+) -> Tuple[pd.DataFrame, Dict[str, object]]:
+    """Biriken snapshot verisinden düşük-RES kısıntısız GES Solar MOS matrisini (mtime önbellekli) döner."""
+    try:
+        from config.data_paths import oku_ortak
+        from repositories.forecast_snapshot_repo import SNAPSHOT_DB_PATH
+
+        target_db = str(db_path) if db_path is not None else str(SNAPSHOT_DB_PATH)
+        ep_path = str(oku_ortak("epias_realtime_generation.parquet"))
+        curt_path = str(oku_ortak("curtailment_intervals.parquet"))
+        return _get_saros_solar_mos_cached(
+            db_path_str=target_db,
+            db_sig=_file_sig_ns(target_db),
+            wal_sig=_file_sig_ns(target_db + "-wal"),
+            epias_sig=_file_sig_ns(ep_path),
+            curt_sig=_file_sig_ns(curt_path),
+            days_back=int(days_back),
+            min_samples_per_cell=int(min_samples_per_cell),
+        )
+    except Exception as exc:
+        logger.debug("Saros Snapshot Solar MOS kalibrasyonu atlandı: %s", exc)
+        return compute_solar_snapshot_mos_matrix(pd.DataFrame(), min_samples_per_cell=min_samples_per_cell)
+
 
 def is_saros_plant(plant_id: str) -> bool:
     """Seçili santralin Saros hibrit santrali olup olmadığını döner."""
@@ -298,7 +651,10 @@ def calibrate_saros_ges_pr_cached(tilt_deg: float = DEFAULT_TILT_DEG) -> Dict[st
             (df_ep["Timestamp"].dt.date >= start_d)
             & (df_ep["Timestamp"].dt.date <= end_d)
             & (df_ep["Gerç. Güneş (MWh)"] >= 5.0)
-            & (df_ep["Gerç. Üretim (MWh)"] < 110.0)  # 143.5 MW lisans tavanından >= 33.5 MW uzak!
+            & (
+                (df_ep["Gerç. Rüzgâr (MWh)"] <= UNCLIPPED_MAX_RES_MW)
+                | (df_ep["Gerç. Üretim (MWh)"] < UNCLIPPED_MAX_TOTAL_MW)
+            )
         ].copy()
         if len(sub) < 15:
             return fallback
@@ -328,15 +684,23 @@ def calibrate_saros_ges_pr_cached(tilt_deg: float = DEFAULT_TILT_DEG) -> Dict[st
             return fallback
 
         m = sub.merge(df_base, on="Timestamp", how="inner")
-        m_clean = m.loc[(m["gti_wm2"] >= 250.0) & (m["cloud_pct"] <= 30.0) & (m["ges_pot_mw"] > 8.0)]
+        # Sıkı düşük-RES kısıntısız kontrolü: RES <= 55 MW veya (Toplam < 115 MW & RES + teorik GES < 130 MW)
+        low_res_clean = (m["Gerç. Rüzgâr (MWh)"] <= UNCLIPPED_MAX_RES_MW) | (
+            (m["Gerç. Üretim (MWh)"] < UNCLIPPED_MAX_TOTAL_MW)
+            & ((m["Gerç. Rüzgâr (MWh)"] + m["ges_pot_mw"] * DEFAULT_PR) < UNCLIPPED_MAX_SUM_POT_MW)
+        )
+        m_clean = m.loc[low_res_clean & (m["gti_wm2"] >= 250.0) & (m["cloud_pct"] <= 30.0) & (m["ges_pot_mw"] > 8.0)]
         if len(m_clean) < 10:
-            m_clean = m.loc[(m["gti_wm2"] >= 180.0) & (m["ges_pot_mw"] > 8.0)]
+            m_clean = m.loc[low_res_clean & (m["gti_wm2"] >= 180.0) & (m["ges_pot_mw"] > 8.0)]
         if len(m_clean) < 10:
             return fallback
 
-        # Gizli/kısmi inverter kısıntıları PR'yi aşağı çekmesin diye üst sağlıklı çeyrek (75. yüzdelik) kullanılır
+        # Kısıntısız düşük-RES saatler sıkı temizlendiği için yansız medyan (Q50) kullanılır
         ratios = m_clean["Gerç. Güneş (MWh)"].to_numpy(dtype=float) / m_clean["ges_pot_mw"].to_numpy(dtype=float)
-        pr_est = float(np.clip(np.percentile(ratios, 75), 0.72, 0.90))
+        ratios = ratios[np.isfinite(ratios) & (ratios >= 0.40) & (ratios <= 1.20)]
+        if len(ratios) < 8:
+            return fallback
+        pr_est = float(np.clip(np.percentile(ratios, 50), 0.70, 0.94))
         pred = np.clip(m_clean["ges_pot_mw"].to_numpy(dtype=float) * pr_est, 0.0, SAROS_GES_AC_LIMIT_MW)
         mae = float(np.mean(np.abs(pred - m_clean["Gerç. Güneş (MWh)"].to_numpy(dtype=float))))
         return {
@@ -345,8 +709,8 @@ def calibrate_saros_ges_pr_cached(tilt_deg: float = DEFAULT_TILT_DEG) -> Dict[st
             "sample_hours": int(len(m_clean)),
             "mae_mw": round(mae, 2),
             "note": (
-                f"Son 45 günün kırpılmamış ve kısıntısız {len(m_clean)} açık saatinden (Toplam < 110 MW, Q75) "
-                f"kalibre edildi (PR={pr_est:.2f}, MAE={mae:.1f} MW)"
+                f"Katman 1 (Fiziksel PR): Son 45 günün düşük-RES kısıntısız {len(m_clean)} açık saatinden "
+                f"(RES ≤ 55 MW / Toplam < 115 MW, YAT dışı, Q50 medyan) kalibre edildi (PR={pr_est:.2f}, MAE={mae:.1f} MW)"
             ),
         }
     except Exception as exc:
@@ -358,10 +722,18 @@ def calibrate_saros_ges_pr_cached(tilt_deg: float = DEFAULT_TILT_DEG) -> Dict[st
 def fetch_saros_ges_forecast(
     days: int = 7,
     tilt_deg: float = DEFAULT_TILT_DEG,
+    apply_snapshot_mos: bool = True,
 ) -> Tuple[pd.DataFrame, Dict[str, object]]:
     """DM-1 (Tali TM) + DM-2..5 (Ana Trafo) için 1–7 günlük saatlik GES potansiyel tahminini döner."""
-    cal = calibrate_saros_ges_pr_cached(tilt_deg=tilt_deg)
+    cal = dict(calibrate_saros_ges_pr_cached(tilt_deg=tilt_deg))
     pr = float(cal.get("pr") or DEFAULT_PR)
+    mos_df = pd.DataFrame()
+    mos_meta: Dict[str, object] = {"active_cells": 0, "clean_hours": 0, "total_cells": 9}
+    if apply_snapshot_mos:
+        mos_df, mos_meta = get_saros_solar_mos_calibration()
+    cal["mos_active_cells"] = int(mos_meta.get("active_cells") or 0)
+    cal["mos_clean_hours"] = int(mos_meta.get("clean_hours") or 0)
+    cal["mos_note"] = str(mos_meta.get("note") or "")
     try:
         df_1 = _fetch_open_meteo_gti_single(
             float(SAROS_GES_SITES[0]["lat"]), float(SAROS_GES_SITES[0]["lon"]),
@@ -372,6 +744,8 @@ def fetch_saros_ges_forecast(
             tilt_deg=tilt_deg, azimuth_deg=DEFAULT_AZIMUTH_DEG, forecast_days=days,
         )
         df_out = _combine_saros_dm_gti(df_1, df_2, pr=pr)
+        if apply_snapshot_mos and not df_out.empty:
+            df_out = apply_solar_mos_correction(df_out, mos_df)
         return df_out, cal
     except Exception as exc:
         logger.warning("Saros GES Open-Meteo tahmini çekilemedi: %s", exc)

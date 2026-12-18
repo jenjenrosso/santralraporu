@@ -29,14 +29,25 @@ def render(**kwargs):
         return
 
     from theme import render_horizontal_tabs
+    from services.solar_forecast_service import is_saros_plant
+
     val_tabs = [
         "⏱️ 4 Saatlik Sabit Tahmin Karnesi (24s)",
-        "📈 Sürekli Log Doğrulama (İrtifa & Saatlik)",
     ]
+    if is_saros_plant(plant_id):
+        val_tabs.append("☀️ Hibrit (RES + GES) Doğrulama & GES Kalibrasyonu")
+    val_tabs.append("📈 Sürekli Log Doğrulama (İrtifa & Saatlik)")
+
+    if st.session_state.get("fc_val_active_tab") not in val_tabs:
+        st.session_state["fc_val_active_tab"] = val_tabs[0]
     active_val_tab = render_horizontal_tabs(val_tabs, key="fc_val_active_tab")
-    if active_val_tab == val_tabs[0]:
+    if active_val_tab == "⏱️ 4 Saatlik Sabit Tahmin Karnesi (24s)":
         from views_forecast.components.tab_snapshot_verification import render_6slot_snapshot_verification_tab
         render_6slot_snapshot_verification_tab(plant_id=plant_id)
+        return
+    if active_val_tab == "☀️ Hibrit (RES + GES) Doğrulama & GES Kalibrasyonu":
+        from views_forecast.components.tab_hybrid_verification import render_hybrid_verification_tab
+        render_hybrid_verification_tab(plant_id=plant_id)
         return
         
     if not os.path.exists(LOGS_FILE):

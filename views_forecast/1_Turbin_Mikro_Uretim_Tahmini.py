@@ -221,30 +221,44 @@ def render(**kwargs):
         hourly_turb_power[dt_val] = {t: log_src_power[t][idx_row] for t in turbines if t in log_src_power}
     log_forecast_prediction(plant_id, df_fc, hourly_turb_power)
 
-    # Top KPI Metrics
-    total_cal_mwh = df_fc["Plant_Power_MWh"].sum()
-    total_raw_mwh = df_fc["Raw_Plant_Power_MWh"].sum()
-    diff_mwh = total_cal_mwh - total_raw_mwh
-    diff_pct = (diff_mwh / total_raw_mwh * 100.0) if total_raw_mwh > 0 else 0.0
+    # Top KPI Metrics — v2 gerçekçi üretim ile hizalı (v1 katalog çelişkisi giderildi)
+    total_v1_mwh = float(df_fc["Plant_Power_MWh"].sum())
+    total_v2_mwh = (
+        float(df_v2_pre["V2_Realistic_MWh"].sum())
+        if (df_v2_pre is not None and not df_v2_pre.empty and "V2_Realistic_MWh" in df_v2_pre.columns)
+        else total_v1_mwh
+    )
+    total_raw_mwh = float(df_fc["Raw_Plant_Power_MWh"].sum())
+    diff_v2_v1 = total_v2_mwh - total_v1_mwh
+    diff_v2_pct = (diff_v2_v1 / total_v1_mwh * 100.0) if total_v1_mwh > 0 else 0.0
     avg_cal_speed = base_calibrated_wind.mean()
     avg_raw_speed = base_raw_wind.mean()
     
     k1, k2, k3, k4 = st.columns(4)
-    k1.metric("🧠 Kalibre Edilmiş Üretim", f"{total_cal_mwh:,.1f} MWh", delta=f"{diff_mwh:+,.1f} MWh ({diff_pct:+.1f}%)")
-    k2.metric("🌐 Ham Meteoroloji Üretimi", f"{total_raw_mwh:,.1f} MWh")
+    k1.metric("⚡ RES Üretim Tahmini (v2)", f"{total_v2_mwh:,.1f} MWh", delta=f"{diff_v2_v1:+,.1f} MWh ({diff_v2_pct:+.1f}% kataloga göre)")
+    k2.metric("📘 Katalog (v1) / Ham NWP", f"{total_v1_mwh:,.1f} MWh", delta=f"Ham: {total_raw_mwh:,.1f} MWh", delta_color="off")
     k3.metric("Ortalama Düzeltilmiş Rüzgar", f"{avg_cal_speed:.2f} m/s", delta=f"{avg_cal_speed - avg_raw_speed:+.2f} m/s")
     k4.metric("Dinamik Hava Yoğunluğu", f"{df_fc['air_density'].mean():.3f} kg/m³")
     
     st.markdown("---")
     
-    fc_tab_options = [
-        "⚡ Üretim Tahmini v2",
-        "🎯 Türbin Bazlı Mikro-Kırılım",
-        "🧠 Otomatik Düzeltme & Kalibrasyon Matrisi (MOS)",
-        "🧭 Rüzgar Yönü & Sektör Dağılımı",
-    ]
-    if "saros" in str(plant_id or "").lower():
-        fc_tab_options.append("☀️ Hibrit GES Tahmini (RES + GES)")
+    _is_saros = "saros" in str(plant_id or "").lower()
+    _v2_tab_label = "🔬 RES v2 Duruş & Buzlanma Profili" if _is_saros else "⚡ Üretim Tahmini v2"
+    if _is_saros:
+        fc_tab_options = [
+            "☀️ Hibrit GES Tahmini (RES + GES)",
+            _v2_tab_label,
+            "🎯 Türbin Bazlı Mikro-Kırılım",
+            "🧠 Otomatik Düzeltme & Kalibrasyon Matrisi (MOS)",
+            "🧭 Rüzgar Yönü & Sektör Dağılımı",
+        ]
+    else:
+        fc_tab_options = [
+            _v2_tab_label,
+            "🎯 Türbin Bazlı Mikro-Kırılım",
+            "🧠 Otomatik Düzeltme & Kalibrasyon Matrisi (MOS)",
+            "🧭 Rüzgar Yönü & Sektör Dağılımı",
+        ]
     if st.session_state.get("fc_micro_active_tab") not in fc_tab_options:
         st.session_state["fc_micro_active_tab"] = fc_tab_options[0]
     active_fc_tab = render_horizontal_tabs(
@@ -253,7 +267,7 @@ def render(**kwargs):
     )
     st.markdown("<div style='margin-bottom: 14px;'></div>", unsafe_allow_html=True)
 
-    if active_fc_tab == "⚡ Üretim Tahmini v2":
+    if active_fc_tab == _v2_tab_label:
         from views_forecast.components.tab_forecast_v2 import render_forecast_v2_tab
         render_forecast_v2_tab(
             plant_id=plant_id,

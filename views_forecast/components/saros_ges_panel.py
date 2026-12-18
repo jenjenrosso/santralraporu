@@ -63,11 +63,12 @@ def render_saros_ges_forecast_tab(
         st.warning("⚠️ Open-Meteo güneş ışınımı verisi alınamadı. İnternet bağlantısını kontrol edip tekrar deneyin.")
         return
 
+    _mos_note = str(cal_info.get("mos_note") or "")
+    _mos_part = f" · **Katman 2:** {_mos_note}." if _mos_note else ""
     st.info(
-        f"🧠 **Fiziksel Model & Kalibrasyon Notu:** {cal_info.get('note', '')}. "
+        f"🧠 **Fiziksel Model & 2 Katmanlı Kalibrasyon Notu:** {cal_info.get('note', '')}.{_mos_part} "
         f"GES potansiyeli **OSOS'tan değil**, doğrudan Open-Meteo eğik yüzey ışınımı (`GTI`) + panel fiziğinden üretilir; "
-        f"böylece RES önceliği nedeniyle OSOS'a 10 MW yansıyan bir saatte bile gerçek GES potansiyeli (örn. 80 MW) doğru görünür. "
-        f"PR kalibrasyonunda ise yalnızca kırpılmamış (`Toplam < 110 MW`), YAT/kısıntısız açık saatler (Q75) kullanılır."
+        f"kalibrasyonda ise yalnızca düşük rüzgârlı, RES kırpılmasız (`RES ≤ 55 MW` / `Toplam < 115 MW`) ve YAT dışı saatler kullanılır."
     )
 
     # RES tahmin serisi ile saatlik zaman eşleştirmesi

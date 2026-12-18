@@ -199,25 +199,78 @@ def compute_plant_24h_snapshot(
     df_v2 = df_v2.copy()
     df_v2["time"] = pd.to_datetime(df_v2["time"], errors="coerce").dt.floor("h")
     df_v2["wind_speed_100m"] = pd.to_numeric(df_fc["wind_speed_100m"], errors="coerce").fillna(0.0).values
-    df_win = df_v2[(df_v2["time"] >= slot_ts) & (df_v2["time"] <= end_ts)].dropna(subset=["time"])
+    df_win = df_v2[(df_v2["time"] >= slot_ts) & (df_v2["time"] <= end_ts)].dropna(subset=["time"]).copy()
     if df_win.empty:
         return []
+
+    # Saros gibi hibrit santrallerde RES (v2) ile birlikte GES (Saf + Verilebilir + Kırpılan)
+    # ve Hibrit Toplam tahminini de aynı 4 saatlik slotta dondur (diğer 9 santrale 0 ek yük).
+    ges_by_ts: Dict[pd.Timestamp, Dict[str, Any]] = {}
+    ges_pr_used: Optional[float] = None
+    try:
+        from services.solar_forecast_service import (
+            DEFAULT_TILT_DEG,
+            SAROS_HYBRID_LICENSE_MW,
+            apply_hybrid_res_priority_dispatch,
+            fetch_saros_ges_forecast,
+            is_saros_plant,
+        )
+
+        if is_saros_plant(plant_id):
+            df_ges, cal_ges = fetch_saros_ges_forecast(days=3, tilt_deg=DEFAULT_TILT_DEG, apply_snapshot_mos=True)
+            ges_pr_used = float(cal_ges.get("pr")) if isinstance(cal_ges, dict) and cal_ges.get("pr") is not None else None
+            if df_ges is not None and not df_ges.empty:
+                dg = df_ges.copy()
+                dg["Timestamp"] = pd.to_datetime(dg["Timestamp"], errors="coerce")
+                if isinstance(dg["Timestamp"].dtype, pd.DatetimeTZDtype):
+                    dg["Timestamp"] = dg["Timestamp"].dt.tz_localize(None)
+                dg["Timestamp"] = dg["Timestamp"].dt.floor("h")
+                dg = dg.drop_duplicates(subset=["Timestamp"], keep="last").set_index("Timestamp")
+
+                matched_pot = np.array(
+                    [float(dg.loc[t, "ges_pot_mw"]) if t in dg.index else np.nan for t in df_win["time"]],
+                    dtype=float,
+                )
+                valid_pot = np.where(np.isfinite(matched_pot), matched_pot, 0.0)
+                disp = apply_hybrid_res_priority_dispatch(
+                    res_mw=df_win["V2_Realistic_MWh"].to_numpy(dtype=float),
+                    ges_pot_mw=valid_pot,
+                    license_limit_mw=SAROS_HYBRID_LICENSE_MW,
+                )
+                for i_row, t_key in enumerate(df_win["time"].tolist()):
+                    if t_key in dg.index:
+                        r_g = dg.loc[t_key]
+                        ges_by_ts[pd.Timestamp(t_key)] = {
+                            "pred_ges_pot_mwh": float(disp["ges_pot_mw"][i_row]),
+                            "pred_ges_export_mwh": float(disp["ges_export_mw"][i_row]),
+                            "pred_ges_clipped_mwh": float(disp["ges_clipped_mw"][i_row]),
+                            "pred_hybrid_mwh": float(disp["hybrid_total_mw"][i_row]),
+                            "gti_wm2": float(r_g.get("gti_wm2", 0.0)),
+                            "cloud_pct": float(r_g.get("cloud_pct", 0.0)),
+                            "temp_c": float(r_g.get("temp_c", 20.0)),
+                            "ges_pr_used": ges_pr_used,
+                        }
+    except Exception as ex_ges:
+        logger.debug("Snapshot hibrit GES adımı atlandı (%s): %s", plant_id, ex_ges)
 
     rows: List[Dict[str, Any]] = []
     for _, r in df_win.iterrows():
         t_ts = pd.Timestamp(r["time"])
         h_diff = int(round((t_ts - slot_ts).total_seconds() / 3600.0))
-        rows.append(
-            {
-                "target_ts": t_ts.strftime("%Y-%m-%d %H:00:00"),
-                "horizon_hours": h_diff,
-                "pred_v2_mwh": float(r["V2_Realistic_MWh"]),
-                "pred_v1_mwh": float(r["V1_Catalog_MWh"]),
-                "wind_speed_100m": float(r["wind_speed_100m"]),
-                "calibrated_wind_ms": float(r.get("calibrated_wind_speed", 0.0)),
-                "icing_risk_pct": float(r.get("icing_risk_pct", 0.0)),
-            }
-        )
+        rec: Dict[str, Any] = {
+            "target_ts": t_ts.strftime("%Y-%m-%d %H:00:00"),
+            "horizon_hours": h_diff,
+            "pred_v2_mwh": float(r["V2_Realistic_MWh"]),
+            "pred_v1_mwh": float(r["V1_Catalog_MWh"]),
+            "wind_speed_100m": float(r["wind_speed_100m"]),
+            "calibrated_wind_ms": float(r.get("calibrated_wind_speed", 0.0)),
+            "icing_risk_pct": float(r.get("icing_risk_pct", 0.0)),
+            "model_source": "open_meteo_default",
+        }
+        g_info = ges_by_ts.get(t_ts)
+        if g_info:
+            rec.update(g_info)
+        rows.append(rec)
     return rows
 
 
@@ -367,26 +420,85 @@ def _load_actual_hourly_scada(plant_id: str, min_dt: pd.Timestamp, max_dt: pd.Ti
         return pd.DataFrame()
 
 
+def _load_actual_hourly_epias(
+    plant_id: str,
+    min_dt: pd.Timestamp,
+    max_dt: pd.Timestamp,
+) -> Tuple[pd.DataFrame, Optional[datetime.date]]:
+    """Merkezi EPİAŞ parquet'inden hedef aralık için saatlik Toplam, Rüzgâr ve Güneş üretimini okur."""
+    empty_cols = ["Hourly_Time", "EPIAS_Total_MWh", "EPIAS_Wind_MWh", "EPIAS_Solar_MWh"]
+    try:
+        from config.data_paths import oku_ortak
+        from services.hourly_availability_service import _load_epias_hourly_for_plant_cached
+
+        ep_path = str(oku_ortak("epias_realtime_generation.parquet"))
+        if not os.path.exists(ep_path):
+            return pd.DataFrame(columns=empty_cols), None
+        st_ep = os.stat(ep_path)
+        df_ep = _load_epias_hourly_for_plant_cached(plant_id, ep_path, int(st_ep.st_mtime_ns), int(st_ep.st_size))
+        if df_ep is None or df_ep.empty:
+            return pd.DataFrame(columns=empty_cols), None
+
+        ts = pd.to_datetime(df_ep["Timestamp"], errors="coerce").dt.floor("h")
+        ep_max = ts.max().date() if pd.notna(ts.max()) else None
+        out = pd.DataFrame(
+            {
+                "Hourly_Time": ts,
+                "EPIAS_Total_MWh": pd.to_numeric(df_ep["Gerç. Üretim (MWh)"], errors="coerce"),
+                "EPIAS_Wind_MWh": pd.to_numeric(df_ep["Gerç. Rüzgâr (MWh)"], errors="coerce"),
+                "EPIAS_Solar_MWh": pd.to_numeric(df_ep["Gerç. Güneş (MWh)"], errors="coerce"),
+            }
+        ).dropna(subset=["Hourly_Time"])
+        out = out[(out["Hourly_Time"] >= min_dt - pd.Timedelta(hours=1)) & (out["Hourly_Time"] <= max_dt + pd.Timedelta(hours=1))]
+        return out.reset_index(drop=True), ep_max
+    except Exception as exc:
+        logger.debug("Snapshot doğrulama EPİAŞ okunamadı (%s): %s", plant_id, exc)
+        return pd.DataFrame(columns=empty_cols), None
+
+
+def _energy_weighted_realization_pct(actual_s: pd.Series, pred_s: pd.Series) -> float:
+    """Küçük tahminli saatlerin aritmetik ortalamayı patlatmaması için enerji-ağırlıklı gerçekleşme (%)."""
+    m = actual_s.notna() & pred_s.notna()
+    if not m.any():
+        return float("nan")
+    p_sum = float(pred_s.loc[m].sum())
+    if p_sum <= 1.0:
+        return float("nan")
+    return (float(actual_s.loc[m].sum()) / p_sum) * 100.0
+
+
 def evaluate_6slot_snapshots(
     plant_id: str,
     days_back: int = 30,
     db_path: Optional[Path] = None,
 ) -> Dict[str, Any]:
     """
-    Dondurulmuş 4 saatlik tahminleri (00, 04, 08, 12, 16, 20) gerçek SCADA üretimiyle
-    iki eksende eşleştirir:
+    Dondurulmuş 4 saatlik tahminleri (00, 04, 08, 12, 16, 20) gerçek SCADA ve EPİAŞ
+    üretimiyle eşleştirir:
       1) `point_24h`: Tam 24 saat önce alınan tahmin (horizon_hours == 24) vs hedef saat üretimi
       2) `window_24h`: Her koşunun 1..24 saatlik toplam tahmini vs o 24 saatin gerçek üretimi
-      3) `slot_scorecard`: 6 sabit saat diliminin ortalama doğruluk / MAE karnesi
+      3) `slot_scorecard`: 6 sabit saat diliminin enerji-ağırlıklı doğruluk / YAT hariç MAE karnesi
+      4) Hibrit santrallerde (`Saros`): `hybrid_summary`, `hybrid_scorecard`, `hybrid_hourly`
+         (RES + Kısıntısız Düşük-RES GES + Hibrit Toplam ayrıştırması)
     """
+    from services.solar_forecast_service import classify_unclipped_ges_hours, is_saros_plant
+    from services.hourly_availability_service import resolve_plant_rated_mw
+
     df_snaps = list_plant_snapshots(plant_id=plant_id, days_back=days_back, db_path=db_path)
     df_runs = list_snapshot_runs(limit=90, db_path=db_path)
-    empty_res = {
+    is_hybrid = is_saros_plant(plant_id) or (
+        not df_snaps.empty and "pred_ges_pot_mwh" in df_snaps.columns and df_snaps["pred_ges_pot_mwh"].notna().any()
+    )
+    empty_res: Dict[str, Any] = {
         "snapshots": df_snaps,
         "runs": df_runs,
         "point_24h": pd.DataFrame(),
         "window_24h": pd.DataFrame(),
         "slot_scorecard": pd.DataFrame(),
+        "is_hybrid_plant": is_hybrid,
+        "hybrid_summary": {"has_hybrid_snapshots": False},
+        "hybrid_scorecard": pd.DataFrame(),
+        "hybrid_hourly": pd.DataFrame(),
     }
     if df_snaps.empty:
         return empty_res
@@ -399,6 +511,17 @@ def evaluate_6slot_snapshots(
         return empty_res
 
     df_act = _load_actual_hourly_scada(plant_id, min_dt, max_dt)
+    df_ep, epias_max_date = _load_actual_hourly_epias(plant_id, min_dt, max_dt)
+    rated_mw = resolve_plant_rated_mw(plant_id)
+
+    try:
+        from calculators.hourly_availability import _yat_hour_flags
+        from loaders.metadata_loader import load_curtailment_intervals
+
+        curt_ivs = load_curtailment_intervals(plant_id)
+        df_snaps["YAT_Saati"] = _yat_hour_flags(df_snaps["target_dt"], curt_ivs) if curt_ivs else False
+    except Exception:
+        df_snaps["YAT_Saati"] = False
 
     # 1) Tam 24 saat öncesi nokta doğrulaması (horizon_hours == 24)
     df_24 = df_snaps[df_snaps["horizon_hours"] == 24].copy()
@@ -408,11 +531,27 @@ def evaluate_6slot_snapshots(
         df_24["Actual_MWh"] = np.nan
         df_24["Actual_Wind_ms"] = np.nan
 
+    if not df_ep.empty and not df_24.empty:
+        df_24 = pd.merge(
+            df_24,
+            df_ep[["Hourly_Time", "EPIAS_Wind_MWh", "EPIAS_Solar_MWh", "EPIAS_Total_MWh"]],
+            left_on="target_dt",
+            right_on="Hourly_Time",
+            how="left",
+            suffixes=("", "_ep"),
+        )
+        # SCADA henüz yüklenmemiş taze günlerde EPİAŞ Wind_MWh yedek gerçekleşme olarak kullanılır
+        df_24["Actual_MWh"] = df_24["Actual_MWh"].where(df_24["Actual_MWh"].notna(), df_24["EPIAS_Wind_MWh"])
+    elif not df_24.empty:
+        df_24["EPIAS_Wind_MWh"] = np.nan
+        df_24["EPIAS_Solar_MWh"] = np.nan
+        df_24["EPIAS_Total_MWh"] = np.nan
+
     if not df_24.empty:
         df_24["Diff_MWh"] = df_24["pred_v2_mwh"] - df_24["Actual_MWh"]
         df_24["Abs_Err_MWh"] = df_24["Diff_MWh"].abs()
         df_24["Realization_Pct"] = np.where(
-            df_24["pred_v2_mwh"] > 0.05,
+            df_24["pred_v2_mwh"] > 0.5,
             (df_24["Actual_MWh"] / df_24["pred_v2_mwh"]) * 100.0,
             np.nan,
         )
@@ -424,9 +563,22 @@ def evaluate_6slot_snapshots(
     else:
         df_w["Actual_MWh"] = np.nan
 
+    if not df_ep.empty and not df_w.empty:
+        df_w = pd.merge(
+            df_w,
+            df_ep[["Hourly_Time", "EPIAS_Wind_MWh", "EPIAS_Solar_MWh", "EPIAS_Total_MWh"]],
+            left_on="target_dt",
+            right_on="Hourly_Time",
+            how="left",
+            suffixes=("", "_ep"),
+        )
+        df_w["Actual_MWh"] = df_w["Actual_MWh"].where(df_w["Actual_MWh"].notna(), df_w["EPIAS_Wind_MWh"])
+    elif not df_w.empty:
+        df_w["EPIAS_Wind_MWh"] = np.nan
+        df_w["EPIAS_Solar_MWh"] = np.nan
+        df_w["EPIAS_Total_MWh"] = np.nan
+
     if not df_w.empty:
-        # Tahmin yalnızca gerçekleşmesi gözlenen saatler üzerinden toplanır;
-        # gerçekleşmemiş 12-23 saatlik dilim yapay hata üretmez.
         _dfw = df_w.copy()
         _dfw["_pred_m"] = _dfw["pred_v2_mwh"].where(_dfw["Actual_MWh"].notna(), 0.0)
         win_summary = (
@@ -447,25 +599,145 @@ def evaluate_6slot_snapshots(
     else:
         win_summary = pd.DataFrame()
 
-    # 3) 6 Slot Doğruluk Karnesi
+    # 3) 6 Slot Doğruluk Karnesi (Enerji-Ağırlıklı Gerçekleşme + YAT Hariç MAE/NMAE)
     score_rows: List[Dict[str, Any]] = []
     for h in SNAPSHOT_SLOT_HOURS:
         sl = f"{h:02d}:00"
         sub_p = df_24[(df_24["run_slot"] == sl) & df_24["Actual_MWh"].notna()] if not df_24.empty else pd.DataFrame()
+        sub_p_ny = sub_p.loc[~sub_p["YAT_Saati"]] if not sub_p.empty else pd.DataFrame()
         sub_w = win_summary[(win_summary["run_slot"] == sl) & win_summary["Actual_24h_MWh"].notna()] if not win_summary.empty else pd.DataFrame()
+
         mae_pt = float(sub_p["Abs_Err_MWh"].mean()) if not sub_p.empty else np.nan
-        real_pt = float(sub_p["Realization_Pct"].mean()) if not sub_p.empty and sub_p["Realization_Pct"].notna().any() else np.nan
+        mae_ny = float(sub_p_ny["Abs_Err_MWh"].mean()) if not sub_p_ny.empty else np.nan
+        nmae_ny = (mae_ny / float(rated_mw)) * 100.0 if (rated_mw and rated_mw > 0 and pd.notna(mae_ny)) else np.nan
+        real_pt = _energy_weighted_realization_pct(sub_p_ny["Actual_MWh"], sub_p_ny["pred_v2_mwh"]) if not sub_p_ny.empty else np.nan
         acc_w = float(sub_w["Accuracy_24h_Pct"].mean()) if not sub_w.empty and sub_w["Accuracy_24h_Pct"].notna().any() else np.nan
+
         score_rows.append(
             {
                 "Koşu Saati": sl,
                 "Kayıtlı Gün": int(df_snaps[df_snaps["run_slot"] == sl]["run_date"].nunique()),
                 "24s Nokta Doğrulanan": int(len(sub_p)),
                 "24s Nokta MAE (MWh)": mae_pt,
+                "YAT Hariç MAE (MWh)": mae_ny,
+                "YAT Hariç NMAE (%)": nmae_ny,
                 "24s Nokta Gerçekleşme (%)": real_pt,
                 "24s Toplam Doğruluk (%)": acc_w,
             }
         )
+
+    # 4) Hibrit (RES + GES) Doğrulama ve Düşük-RES Kısıntısız GES Karnesi
+    hybrid_summary: Dict[str, Any] = {
+        "has_hybrid_snapshots": False,
+        "epias_max_date": epias_max_date,
+        "rated_mw": rated_mw,
+    }
+    hybrid_scorecard = pd.DataFrame()
+    hybrid_hourly = pd.DataFrame()
+
+    if is_hybrid and not df_w.empty and "pred_ges_pot_mwh" in df_w.columns:
+        hyb_all = df_w.loc[df_w["pred_ges_pot_mwh"].notna()].copy()
+        if not hyb_all.empty:
+            hyb_all["Actual_RES_MWh"] = hyb_all["EPIAS_Wind_MWh"].where(hyb_all["EPIAS_Wind_MWh"].notna(), hyb_all["Actual_MWh"])
+            hyb_all["Actual_GES_MWh"] = hyb_all["EPIAS_Solar_MWh"]
+            hyb_all["Actual_Hybrid_MWh"] = hyb_all["EPIAS_Total_MWh"]
+            cls = classify_unclipped_ges_hours(
+                actual_res_mw=hyb_all["Actual_RES_MWh"].to_numpy(dtype=float),
+                actual_ges_mw=hyb_all["Actual_GES_MWh"].to_numpy(dtype=float),
+                actual_total_mw=hyb_all["Actual_Hybrid_MWh"].to_numpy(dtype=float),
+                pred_ges_pot_mw=hyb_all["pred_ges_pot_mwh"].to_numpy(dtype=float),
+                is_yat=hyb_all["YAT_Saati"].to_numpy(dtype=bool),
+                gti_wm2=pd.to_numeric(hyb_all.get("gti_wm2"), errors="coerce").to_numpy(dtype=float)
+                if "gti_wm2" in hyb_all.columns
+                else None,
+            )
+            hyb_all["is_unclipped_ges"] = cls["is_unclipped_ges"]
+            hyb_all["ges_exclusion_reason"] = cls["exclusion_reason"]
+            hyb_all["ges_realization_pct"] = np.where(
+                np.isfinite(cls["ratio"]),
+                np.round(cls["ratio"] * 100.0, 1),
+                np.nan,
+            )
+            hyb_all["res_abs_err"] = (hyb_all["pred_v2_mwh"] - hyb_all["Actual_RES_MWh"]).abs()
+            hyb_all["ges_pot_abs_err"] = (hyb_all["pred_ges_pot_mwh"] - hyb_all["Actual_GES_MWh"]).abs()
+            hyb_all["ges_exp_abs_err"] = (hyb_all["pred_ges_export_mwh"] - hyb_all["Actual_GES_MWh"]).abs()
+            hyb_all["hybrid_abs_err"] = (hyb_all["pred_hybrid_mwh"] - hyb_all["Actual_Hybrid_MWh"]).abs()
+
+            # Hedef saat bazında 24 saate en yakın tekil görünüm (grafik + genel özet için)
+            hyb_dedup = hyb_all.copy()
+            hyb_dedup["_h_dist"] = (hyb_dedup["horizon_hours"] - 24).abs()
+            hybrid_hourly = (
+                hyb_dedup.sort_values(["target_dt", "_h_dist", "run_ts"])
+                .drop_duplicates(subset=["target_dt"], keep="first")
+                .sort_values("target_dt")
+                .reset_index(drop=True)
+            )
+
+            matched = hybrid_hourly.loc[hybrid_hourly["Actual_Hybrid_MWh"].notna()]
+            matched_ny = matched.loc[~matched["YAT_Saati"]]
+            clean_ges = matched.loc[matched["is_unclipped_ges"]]
+            clipped_ges = matched.loc[
+                (matched["pred_ges_pot_mwh"] >= 5.0)
+                & (~matched["is_unclipped_ges"])
+                & (matched["ges_exclusion_reason"] == "RES Kırpılma Riski")
+            ]
+
+            res_mae_ny = float(matched_ny["res_abs_err"].mean()) if not matched_ny.empty else np.nan
+            hyb_mae_ny = float(matched_ny["hybrid_abs_err"].mean()) if not matched_ny.empty else np.nan
+            ges_mae_clean = float(clean_ges["ges_pot_abs_err"].mean()) if not clean_ges.empty else np.nan
+            ges_real_clean = (
+                _energy_weighted_realization_pct(clean_ges["Actual_GES_MWh"], clean_ges["pred_ges_pot_mwh"])
+                if not clean_ges.empty
+                else np.nan
+            )
+            ges_exp_mae = float(matched_ny.loc[matched_ny["pred_ges_pot_mwh"] >= 5.0, "ges_exp_abs_err"].mean()) if not matched_ny.empty else np.nan
+
+            from services.solar_forecast_service import SAROS_HYBRID_LICENSE_MW
+
+            hybrid_summary = {
+                "has_hybrid_snapshots": True,
+                "epias_max_date": epias_max_date,
+                "rated_mw": rated_mw,
+                "total_snapshot_hours": int(len(hybrid_hourly)),
+                "total_matched_hours": int(len(matched)),
+                "yat_hours": int(matched["YAT_Saati"].sum()) if not matched.empty else 0,
+                "clean_ges_hours": int(len(clean_ges)),
+                "clipped_ges_hours": int(len(clipped_ges)),
+                "res_mae_noyat_mwh": round(res_mae_ny, 2) if pd.notna(res_mae_ny) else np.nan,
+                "res_nmae_noyat_pct": round((res_mae_ny / float(rated_mw)) * 100.0, 2) if (rated_mw and pd.notna(res_mae_ny)) else np.nan,
+                "ges_realization_unclipped_pct": round(ges_real_clean, 1) if pd.notna(ges_real_clean) else np.nan,
+                "ges_mae_unclipped_mwh": round(ges_mae_clean, 2) if pd.notna(ges_mae_clean) else np.nan,
+                "ges_export_mae_all_mwh": round(ges_exp_mae, 2) if pd.notna(ges_exp_mae) else np.nan,
+                "hybrid_mae_noyat_mwh": round(hyb_mae_ny, 2) if pd.notna(hyb_mae_ny) else np.nan,
+                "hybrid_nmae_noyat_pct": round((hyb_mae_ny / SAROS_HYBRID_LICENSE_MW) * 100.0, 2) if pd.notna(hyb_mae_ny) else np.nan,
+            }
+
+            # 6 Slot bazlı Hibrit karne
+            h_slot_rows = []
+            for h_sl in SNAPSHOT_SLOT_HOURS:
+                sl = f"{h_sl:02d}:00"
+                s_all = hyb_all[(hyb_all["run_slot"] == sl) & hyb_all["Actual_Hybrid_MWh"].notna()]
+                s_ny = s_all.loc[~s_all["YAT_Saati"]]
+                s_cg = s_all.loc[s_all["is_unclipped_ges"]]
+                h_acc = np.nan
+                if not s_ny.empty and float(s_ny["Actual_Hybrid_MWh"].sum()) > 1.0:
+                    h_mape = float(s_ny["hybrid_abs_err"].sum()) / float(s_ny["Actual_Hybrid_MWh"].sum()) * 100.0
+                    h_acc = max(0.0, 100.0 - h_mape)
+                h_slot_rows.append(
+                    {
+                        "Koşu Saati": sl,
+                        "Eşleşen Saat": int(len(s_all)),
+                        "RES MAE (YAT Hariç, MWh)": round(float(s_ny["res_abs_err"].mean()), 2) if not s_ny.empty else np.nan,
+                        "Temiz GES Saati": int(len(s_cg)),
+                        "GES MAE (Kısıntısız, MWh)": round(float(s_cg["ges_pot_abs_err"].mean()), 2) if not s_cg.empty else np.nan,
+                        "GES Gerçekleşme (Kısıntısız, %)": round(_energy_weighted_realization_pct(s_cg["Actual_GES_MWh"], s_cg["pred_ges_pot_mwh"]), 1)
+                        if not s_cg.empty
+                        else np.nan,
+                        "Hibrit MAE (YAT Hariç, MWh)": round(float(s_ny["hybrid_abs_err"].mean()), 2) if not s_ny.empty else np.nan,
+                        "Hibrit Doğruluk (%)": round(h_acc, 1) if pd.notna(h_acc) else np.nan,
+                    }
+                )
+            hybrid_scorecard = pd.DataFrame(h_slot_rows)
 
     return {
         "snapshots": df_snaps,
@@ -473,6 +745,10 @@ def evaluate_6slot_snapshots(
         "point_24h": df_24.sort_values(["run_date", "run_slot"], ascending=[False, False]) if not df_24.empty else df_24,
         "window_24h": win_summary,
         "slot_scorecard": pd.DataFrame(score_rows),
+        "is_hybrid_plant": is_hybrid,
+        "hybrid_summary": hybrid_summary,
+        "hybrid_scorecard": hybrid_scorecard,
+        "hybrid_hourly": hybrid_hourly,
     }
 
 

@@ -66,13 +66,16 @@ def render_6slot_snapshot_verification_tab(plant_id: str) -> None:
     st.markdown("### 📊 6 Sabit Saat Dilimi Başarı Karnesi (00:00 – 20:00)")
     st.caption(
         "Hangi saat diliminde alınan tahminin 24 saat sonrası için daha tutarlı olduğunu gösterir "
-        "(GÖP / GİP karar desteği). Her satır o saatte alınan tahminin 24 saat sonraki SCADA gerçekleşmesiyle kıyaslanır."
+        "(GÖP / GİP karar desteği). **24s Nokta Gerçekleşme (%)** enerji-ağırlıklı (`Σ Gerçek / Σ Tahmin`) "
+        "ve YAT saatleri hariç hesaplanır; küçük üretimli saatlerin ortalamayı patlatması engellenir."
     )
     if not df_score.empty:
         st.dataframe(
             df_score.style.format(
                 {
                     "24s Nokta MAE (MWh)": lambda x: f"{x:.2f}" if pd.notna(x) else "—",
+                    "YAT Hariç MAE (MWh)": lambda x: f"{x:.2f}" if pd.notna(x) else "—",
+                    "YAT Hariç NMAE (%)": lambda x: f"%{x:.2f}" if pd.notna(x) else "—",
                     "24s Nokta Gerçekleşme (%)": lambda x: f"%{x:.1f}" if pd.notna(x) else "—",
                     "24s Toplam Doğruluk (%)": lambda x: f"%{x:.1f}" if pd.notna(x) else "—",
                 }
