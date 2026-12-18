@@ -849,4 +849,104 @@ def test_gantt_builder_respects_yat_min_duration_major_and_box_extract(monkeypat
     assert e_c == pd.Timestamp("2026-11-01")
 
 
+def test_low_wind_exemption_preserves_major_and_monthly_kpi_table_math():
+    """<5 m/s rutin duruşu muaf tutar ama Majör Duruşu korur; aylık KPI tablosu mutlak/net sapmayı doğru toplar."""
+    import datetime
+    import pandas as pd
+    from calculators.hourly_availability import (
+        apply_low_wind_downtime_exemption,
+        build_monthly_kpi_summary_table,
+    )
+    from views_isletme.components.hourly_ea_monthly_table import resolve_dynamic_year_bounds
+
+    df_h = pd.DataFrame(
+        [
+            # Saat 1: <5 m/s (SCADA=3.2), Majör=4, Diğer=3 -> Diğer 0 olur, Majör 4 korunur -> Gerç=23 (GÖP=23, Fark=0)
+            {
+                "Timestamp": pd.Timestamp("2026-10-10 10:00:00"),
+                "Toplam Türbin": 27,
+                "Gerç. Emreamade Türbin": 20.0,
+                "Duruşta Türbin Eşdeğeri": 7.0,
+                "Majör Duruş Eşdeğeri": 4.0,
+                "Diğer Arıza/Bakım Eşdeğeri": 3.0,
+                "Gerç. EA (%)": 74.07,
+                "GÖP Türbin Sayısı": 23.0,
+                "GÖP EA (%)": 85.19,
+                "Fark (Gerç. − GÖP Türbin)": -3.0,
+                "Fark (EA Puan %)": -11.12,
+                "GÖP Rüzgâr (m/s)": 4.0,
+            },
+            # Saat 2: >=5 m/s (SCADA=7.5), Majör=4, Diğer=2 -> değişmemeli -> Gerç=21 (Fark=-2)
+            {
+                "Timestamp": pd.Timestamp("2026-10-10 11:00:00"),
+                "Toplam Türbin": 27,
+                "Gerç. Emreamade Türbin": 21.0,
+                "Duruşta Türbin Eşdeğeri": 6.0,
+                "Majör Duruş Eşdeğeri": 4.0,
+                "Diğer Arıza/Bakım Eşdeğeri": 2.0,
+                "Gerç. EA (%)": 77.78,
+                "GÖP Türbin Sayısı": 23.0,
+                "GÖP EA (%)": 85.19,
+                "Fark (Gerç. − GÖP Türbin)": -2.0,
+                "Fark (EA Puan %)": -7.41,
+                "GÖP Rüzgâr (m/s)": 7.0,
+            },
+            # Saat 3: Kasım ayı, SCADA yok ama GÖP Rüzgâr=3.8 (<5 m/s) -> yedek çalışır, Gerç=25 (GÖP=23, Fark=+2)
+            {
+                "Timestamp": pd.Timestamp("2026-11-05 12:00:00"),
+                "Toplam Türbin": 27,
+                "Gerç. Emreamade Türbin": 22.0,
+                "Duruşta Türbin Eşdeğeri": 5.0,
+                "Majör Duruş Eşdeğeri": 2.0,
+                "Diğer Arıza/Bakım Eşdeğeri": 3.0,
+                "Gerç. EA (%)": 81.48,
+                "GÖP Türbin Sayısı": 23.0,
+                "GÖP EA (%)": 85.19,
+                "Fark (Gerç. − GÖP Türbin)": -1.0,
+                "Fark (EA Puan %)": -3.71,
+                "GÖP Rüzgâr (m/s)": 3.8,
+            },
+        ]
+    )
+    df_sw = pd.DataFrame(
+        {
+            "Timestamp": [pd.Timestamp("2026-10-10 10:00:00"), pd.Timestamp("2026-10-10 11:00:00")],
+            "SCADA Ort. Rüzgâr (m/s)": [3.2, 7.5],
+        }
+    )
+
+    adj, st_w = apply_low_wind_downtime_exemption(df_h, df_sw, total_turbines=27, wind_threshold_ms=5.0)
+    assert st_w["low_wind_hours"] == 2
+    assert st_w["affected_hours"] == 2
+    assert st_w["scada_wind_hours"] == 2
+    assert st_w["gop_fallback_hours"] == 1
+    assert st_w["missing_wind_hours"] == 0
+    assert float(adj.loc[0, "Gerç. Emreamade Türbin"]) == 23.0
+    assert float(adj.loc[0, "Fark (Gerç. − GÖP Türbin)"]) == 0.0
+    assert float(adj.loc[1, "Gerç. Emreamade Türbin"]) == 21.0
+    assert float(adj.loc[2, "Gerç. Emreamade Türbin"]) == 25.0
+    assert float(adj.loc[2, "Fark (Gerç. − GÖP Türbin)"]) == 2.0
+
+    # Aylık tablo: Ekim (0 ve -2) + Kasım (+2) + GENEL / ORT.
+    tbl = build_monthly_kpi_summary_table(adj)
+    assert list(tbl["Ay"]) == ["Ekim 2026", "Kasım 2026", "GENEL / ORT."]
+    gen = tbl.iloc[-1]
+    assert int(gen["Saat"]) == 3
+    # Mutlak sapma = (|0| + |-2| + |+2|) / 3 = 1.33; Net yön = (0 - 2 + 2) / 3 = 0.0
+    assert float(gen["Mutlak Türbin Sapması (±)"]) == 1.33
+    assert float(gen["Net Yön (Gerç.−GÖP)"]) == 0.0
+    assert int(gen["GÖP Altı Saat"]) == 1
+
+    # Dinamik yıl sınırları: gelecek ayları uydurmamalı
+    s_y, e_y = resolve_dynamic_year_bounds(
+        2026,
+        ev_min=datetime.date(2025, 6, 1),
+        ev_max=datetime.date(2026, 11, 30),
+        df_gop=None,
+    )
+    assert s_y == datetime.date(2026, 1, 1)
+    assert e_y == datetime.date(2026, 11, 30)
+
+
+
 

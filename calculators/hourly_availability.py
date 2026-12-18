@@ -630,6 +630,183 @@ def merge_hourly_with_gop(
     return out
 
 
+_TR_MONTH_NAMES = {
+    1: "Ocak",
+    2: "Şubat",
+    3: "Mart",
+    4: "Nisan",
+    5: "Mayıs",
+    6: "Haziran",
+    7: "Temmuz",
+    8: "Ağustos",
+    9: "Eylül",
+    10: "Ekim",
+    11: "Kasım",
+    12: "Aralık",
+}
+
+
+def apply_low_wind_downtime_exemption(
+    df_hourly: pd.DataFrame,
+    df_scada_wind: Optional[pd.DataFrame],
+    total_turbines: int,
+    wind_threshold_ms: float = 5.0,
+) -> Tuple[pd.DataFrame, Dict[str, int]]:
+    """Düşük rüzgâr (< wind_threshold_ms) saatlerinde rutin/bakım duruşlarını (`Diğer Arıza/Bakım`)
+    hesaptan düşer; önceden bilinen `Majör Duruş` kayıtlarını GÖP tutarlılığı için korur.
+
+    Rüzgâr kaynağı önceliği:
+      1) `df_scada_wind` içindeki gerçek saatlik `SCADA Ort. Rüzgâr (m/s)`
+      2) Eksik saatlerde (varsa) `df_hourly` içindeki `GÖP Rüzgâr (m/s)`
+    Rüzgâr verisi olmayan saatlerde duruşlar muhafazakâr biçimde olduğu gibi bırakılır.
+    """
+    stats = {
+        "total_hours": int(len(df_hourly)) if df_hourly is not None else 0,
+        "low_wind_hours": 0,
+        "affected_hours": 0,
+        "missing_wind_hours": 0,
+        "scada_wind_hours": 0,
+        "gop_fallback_hours": 0,
+    }
+    if df_hourly is None or df_hourly.empty or "Timestamp" not in df_hourly.columns:
+        return df_hourly, stats
+
+    n_tot = max(1, int(total_turbines))
+    out = df_hourly.copy()
+    ts_key = pd.to_datetime(out["Timestamp"], errors="coerce")
+
+    scada_ws = pd.Series(np.nan, index=out.index, dtype=float)
+    if (
+        df_scada_wind is not None
+        and not df_scada_wind.empty
+        and "Timestamp" in df_scada_wind.columns
+        and "SCADA Ort. Rüzgâr (m/s)" in df_scada_wind.columns
+    ):
+        w_map = (
+            df_scada_wind[["Timestamp", "SCADA Ort. Rüzgâr (m/s)"]]
+            .dropna(subset=["Timestamp"])
+            .assign(Timestamp=lambda d: pd.to_datetime(d["Timestamp"], errors="coerce"))
+            .dropna(subset=["Timestamp"])
+            .drop_duplicates(subset=["Timestamp"], keep="last")
+            .set_index("Timestamp")["SCADA Ort. Rüzgâr (m/s)"]
+        )
+        scada_ws = pd.to_numeric(ts_key.map(w_map), errors="coerce")
+
+    gop_ws = (
+        pd.to_numeric(out["GÖP Rüzgâr (m/s)"], errors="coerce")
+        if "GÖP Rüzgâr (m/s)" in out.columns
+        else pd.Series(np.nan, index=out.index, dtype=float)
+    )
+
+    eff_ws = scada_ws.where(scada_ws.notna(), gop_ws)
+    stats["scada_wind_hours"] = int(scada_ws.notna().sum())
+    stats["gop_fallback_hours"] = int((scada_ws.isna() & gop_ws.notna()).sum())
+    stats["missing_wind_hours"] = int(eff_ws.isna().sum())
+
+    low_mask = eff_ws.notna() & (eff_ws < float(wind_threshold_ms))
+    stats["low_wind_hours"] = int(low_mask.sum())
+
+    out["Efektif Rüzgâr (m/s)"] = np.round(eff_ws, 2)
+    if not low_mask.any():
+        return out, stats
+
+    maj_d = pd.to_numeric(out.get("Majör Duruş Eşdeğeri"), errors="coerce").fillna(0.0)
+    oth_d = pd.to_numeric(out.get("Diğer Arıza/Bakım Eşdeğeri"), errors="coerce").fillna(0.0)
+    affected = low_mask & (oth_d > 1e-6)
+    stats["affected_hours"] = int(affected.sum())
+
+    oth_adj = oth_d.where(~low_mask, 0.0)
+    tot_down_adj = np.clip(maj_d + oth_adj, 0.0, float(n_tot))
+    act_adj = np.clip(float(n_tot) - tot_down_adj, 0.0, float(n_tot))
+
+    out["Diğer Arıza/Bakım Eşdeğeri"] = np.round(oth_adj, 3)
+    out["Duruşta Türbin Eşdeğeri"] = np.round(tot_down_adj, 3)
+    out["Gerç. Emreamade Türbin"] = np.round(act_adj, 2)
+    out["Gerç. EA (%)"] = np.round((act_adj / float(n_tot)) * 100.0, 2)
+
+    if "GÖP Türbin Sayısı" in out.columns:
+        gop_t = pd.to_numeric(out["GÖP Türbin Sayısı"], errors="coerce")
+        out["Fark (Gerç. − GÖP Türbin)"] = np.round(out["Gerç. Emreamade Türbin"] - gop_t, 2)
+    if "GÖP EA (%)" in out.columns:
+        gop_ea = pd.to_numeric(out["GÖP EA (%)"], errors="coerce")
+        out["Fark (EA Puan %)"] = np.round(out["Gerç. EA (%)"] - gop_ea, 2)
+    return out, stats
+
+
+def build_monthly_kpi_summary_table(df_hourly: pd.DataFrame) -> pd.DataFrame:
+    """Üstteki 5 KPI kartının birebir aylık özet tablosunu + GENEL/ORT. satırını üretir.
+
+    - Mutlak Türbin Sapması (±) ve Mutlak EA Sapması (%): |Gerç. − GÖP| ortalaması (+ ve − birbirini götürmez).
+    - Net Yön (Gerç.−GÖP): yönlü ortalama (iyimser/kötümser eğilim).
+    - GÖP Altı Saat: Fark < -0.05 olan saat adedi ve oranı (%).
+    """
+    cols = [
+        "Ay",
+        "Saat",
+        "Gerç. Emreamade Türbin",
+        "Gerç. Saatlik EA (%)",
+        "GÖP Planı (Türbin)",
+        "GÖP EA (%)",
+        "Mutlak Türbin Sapması (±)",
+        "Mutlak EA Sapması (%)",
+        "Net Yön (Gerç.−GÖP)",
+        "GÖP Altı Saat",
+        "GÖP Altı Oranı (%)",
+    ]
+    if df_hourly is None or df_hourly.empty or "Timestamp" not in df_hourly.columns:
+        return pd.DataFrame(columns=cols)
+
+    work = df_hourly.copy()
+    ts = pd.to_datetime(work["Timestamp"], errors="coerce")
+    work = work.loc[ts.notna()].copy()
+    if work.empty:
+        return pd.DataFrame(columns=cols)
+    ts = pd.to_datetime(work["Timestamp"])
+    work["_ym_sort"] = ts.dt.strftime("%Y-%m")
+    work["_year"] = ts.dt.year
+    work["_month"] = ts.dt.month
+
+    def _agg_slice(g: pd.DataFrame, label: str) -> Dict[str, object]:
+        n_h = int(len(g))
+        act_t = pd.to_numeric(g["Gerç. Emreamade Türbin"], errors="coerce")
+        act_ea = pd.to_numeric(g["Gerç. EA (%)"], errors="coerce")
+        gop_t = pd.to_numeric(g.get("GÖP Türbin Sayısı"), errors="coerce") if "GÖP Türbin Sayısı" in g.columns else pd.Series(np.nan, index=g.index)
+        gop_ea = pd.to_numeric(g.get("GÖP EA (%)"), errors="coerce") if "GÖP EA (%)" in g.columns else pd.Series(np.nan, index=g.index)
+        diff_t = pd.to_numeric(g.get("Fark (Gerç. − GÖP Türbin)"), errors="coerce") if "Fark (Gerç. − GÖP Türbin)" in g.columns else (act_t - gop_t)
+        diff_ea = pd.to_numeric(g.get("Fark (EA Puan %)"), errors="coerce") if "Fark (EA Puan %)" in g.columns else (act_ea - gop_ea)
+
+        has_g = gop_t.notna().any()
+        n_gop = int(diff_t.notna().sum()) if has_g else 0
+        below_h = int((diff_t < -0.05).sum()) if has_g else 0
+        below_pct = round((below_h / n_gop) * 100.0, 1) if n_gop > 0 else np.nan
+
+        return {
+            "Ay": label,
+            "Saat": n_h,
+            "Gerç. Emreamade Türbin": round(float(act_t.mean()), 2) if act_t.notna().any() else np.nan,
+            "Gerç. Saatlik EA (%)": round(float(act_ea.mean()), 2) if act_ea.notna().any() else np.nan,
+            "GÖP Planı (Türbin)": round(float(gop_t.mean()), 2) if has_g else np.nan,
+            "GÖP EA (%)": round(float(gop_ea.mean()), 2) if (has_g and gop_ea.notna().any()) else np.nan,
+            "Mutlak Türbin Sapması (±)": round(float(diff_t.abs().mean()), 2) if n_gop > 0 else np.nan,
+            "Mutlak EA Sapması (%)": round(float(diff_ea.abs().mean()), 2) if (n_gop > 0 and diff_ea.notna().any()) else np.nan,
+            "Net Yön (Gerç.−GÖP)": round(float(diff_t.mean()), 2) if n_gop > 0 else np.nan,
+            "GÖP Altı Saat": below_h if n_gop > 0 else 0,
+            "GÖP Altı Oranı (%)": below_pct,
+        }
+
+    rows = []
+    for _ym, grp in work.groupby("_ym_sort", sort=True):
+        y_i = int(grp["_year"].iloc[0])
+        m_i = int(grp["_month"].iloc[0])
+        lbl = f"{_TR_MONTH_NAMES.get(m_i, str(m_i))} {y_i}"
+        rows.append(_agg_slice(grp, lbl))
+
+    if len(rows) >= 2:
+        rows.append(_agg_slice(work, "GENEL / ORT."))
+
+    return pd.DataFrame(rows, columns=cols)
+
+
 def _yat_hour_flags(
     timestamps: pd.Series,
     curt_intervals: Optional[Iterable[Tuple[object, object]]],

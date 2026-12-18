@@ -668,6 +668,18 @@ def _load_scada_hourly_wind_cached(
     return out
 
 
+def load_scada_hourly_wind_for_plant(plant_id: str) -> pd.DataFrame:
+    """Seçili santralin önbellekli saatlik SCADA ortalama hub rüzgâr hızını (m/s) döner."""
+    sc_path = str(oku_scada(plant_id))
+    try:
+        st_sc = os.stat(sc_path) if os.path.exists(sc_path) else None
+        sc_m = int(st_sc.st_mtime_ns) if st_sc else 0
+        sc_s = int(st_sc.st_size) if st_sc else 0
+    except OSError:
+        sc_m, sc_s = 0, 0
+    return _load_scada_hourly_wind_cached(plant_id, sc_path, sc_m, sc_s)
+
+
 def build_forecast_error_analysis(
     plant_id: str,
     df_hourly: pd.DataFrame,

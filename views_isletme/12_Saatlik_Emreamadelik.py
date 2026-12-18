@@ -11,6 +11,7 @@ GÖP planıyla saat bazında karşılaştırır.
 """
 from __future__ import annotations
 
+import calendar
 import datetime
 import io
 import logging
@@ -22,7 +23,10 @@ import plotly.graph_objects as go
 from plotly.subplots import make_subplots
 import streamlit as st
 
-from calculators.hourly_availability import parse_gop_excel_dataframe
+from calculators.hourly_availability import (
+    apply_low_wind_downtime_exemption,
+    parse_gop_excel_dataframe,
+)
 from config.plant_registry import list_plants
 from services.hourly_availability_service import (
     build_forecast_error_analysis,
@@ -31,6 +35,7 @@ from services.hourly_availability_service import (
     build_hourly_availability_report,
     get_plant_event_date_bounds,
     load_curtailment_intervals_for_window,
+    load_scada_hourly_wind_for_plant,
     resolve_plant_turbine_count,
 )
 from theme import (
@@ -44,6 +49,7 @@ from views_isletme.components.hourly_ea_gantt import (
     extract_box_selection_range as _extract_box_selection_range,
     render_turbine_downtime_gantt,
 )
+from views_isletme.components.hourly_ea_monthly_table import render_monthly_kpi_summary_section
 
 logger = logging.getLogger(__name__)
 
@@ -203,10 +209,12 @@ def main() -> None:
 
     c_flt1, c_flt2, c_flt3 = st.columns([1.1, 1.1, 1.4])
     _sig_date_key = f"{sel_plant}_{getattr(gop_file, 'name', 'none')}_{len(df_gop) if df_gop is not None else 0}"
+    _s_date_key = f"hea_s_{_sig_date_key}"
+    _e_date_key = f"hea_e_{_sig_date_key}"
     with c_flt1:
-        start_d = st.date_input("📅 Başlangıç Tarihi", value=def_start, key=f"hea_s_{_sig_date_key}")
+        start_d = st.date_input("📅 Başlangıç Tarihi", value=def_start, key=_s_date_key)
     with c_flt2:
-        end_d = st.date_input("📅 Bitiş Tarihi", value=def_end, key=f"hea_e_{_sig_date_key}")
+        end_d = st.date_input("📅 Bitiş Tarihi", value=def_end, key=_e_date_key)
     with c_flt3:
         use_fallback_gop = st.checkbox(
             "Boş saatlerde sabit GÖP Türbin Sayısı kullan",
@@ -225,6 +233,51 @@ def main() -> None:
                     key=f"hea_fb_val_{sel_plant}",
                 )
             )
+
+    # ── 2B. OCAK–ARALIK HIZLI AY BUTONLARI ──
+    _active_year = start_d.year
+
+    def _apply_date_window(sk: str, ek: str, ds: datetime.date, de: datetime.date) -> None:
+        st.session_state[sk] = ds
+        st.session_state[ek] = de
+
+    _m_short = ["Oca", "Şub", "Mar", "Nis", "May", "Haz", "Tem", "Ağu", "Eyl", "Eki", "Kas", "Ara"]
+    _m_cols = st.columns([1.25] + [1.0] * 12)
+    with _m_cols[0]:
+        _is_all = (start_d == def_start) and (end_d == def_end)
+        st.button(
+            "Tümü",
+            key=f"hea_mbtn_all_{_sig_date_key}",
+            type="primary" if _is_all else "secondary",
+            width="stretch",
+            on_click=_apply_date_window,
+            args=(_s_date_key, _e_date_key, def_start, def_end),
+        )
+    for _mi, _mlbl in enumerate(_m_short, start=1):
+        _ms = datetime.date(_active_year, _mi, 1)
+        _me = datetime.date(_active_year, _mi, calendar.monthrange(_active_year, _mi)[1])
+        _is_sel_m = (start_d == _ms) and (end_d == _me)
+        with _m_cols[_mi]:
+            st.button(
+                _mlbl,
+                key=f"hea_mbtn_{_mi}_{_sig_date_key}",
+                type="primary" if _is_sel_m else "secondary",
+                width="stretch",
+                on_click=_apply_date_window,
+                args=(_s_date_key, _e_date_key, _ms, _me),
+            )
+
+    _safe_p = "".join(ch if (ch.isalnum() or ch in ("-", "_")) else "_" for ch in sel_plant).strip("_")
+    exclude_low_wind_lt5 = st.checkbox(
+        "🌬️ 5 m/s altı rüzgarda rutin/bakım duruşlarını hesaba katma (düşük rüzgar çalışma izni koruması)",
+        value=False,
+        key=f"hea_excl_lw5_{_safe_p}",
+        help=(
+            "Saatlik rüzgar hızı 5.0 m/s altındayken verilen gün içi çalışma/bakım izinlerini ve rutin duruşları "
+            "emreamadelikten düşmez (önceden bilinen Majör Duruşlar GÖP tutarlılığı için korunur). "
+            "Öncelikle gerçek SCADA hub rüzgarı, eksik saatlerde GÖP WindSpeed kullanılır."
+        ),
+    )
 
     if end_d < start_d:
         st.error("❌ Bitiş tarihi başlangıç tarihinden önce olamaz.")
@@ -253,7 +306,27 @@ def main() -> None:
         st.info("Seçili tarih aralığında saatlik veri üretilemedi.")
         return
 
-    _safe_p = "".join(ch if (ch.isalnum() or ch in ("-", "_")) else "_" for ch in sel_plant).strip("_")
+    if exclude_low_wind_lt5:
+        _df_sc_wind = load_scada_hourly_wind_for_plant(sel_plant)
+        df_hourly, _lw_stats = apply_low_wind_downtime_exemption(
+            df_hourly=df_hourly,
+            df_scada_wind=_df_sc_wind,
+            total_turbines=n_tot,
+            wind_threshold_ms=5.0,
+        )
+        st.info(
+            f"🌬️ **5 m/s Altı Rüzgar Koruması Aktif:** Seçili aralıkta **{_lw_stats['low_wind_hours']:,} saat** "
+            f"`< 5.0 m/s` tespit edildi (**{_lw_stats['affected_hours']:,} saatte** rutin/bakım duruşu muaf tutuldu; "
+            f"önceden bilinen Majör Duruşlar korundu · Kaynak: SCADA `{_lw_stats['scada_wind_hours']:,}` sa"
+            + (f", GÖP yedek `{_lw_stats['gop_fallback_hours']:,}` sa" if _lw_stats["gop_fallback_hours"] > 0 else "")
+            + ")."
+        )
+        if _lw_stats["missing_wind_hours"] > 0:
+            st.warning(
+                f"⚠️ **Veri Kapsamı Uyarısı:** {_lw_stats['missing_wind_hours']:,} saatte hem SCADA hem GÖP "
+                f"rüzgar hızı verisi bulunamadığı için o saatlerdeki duruşlar muhafazakâr biçimde korundu."
+            )
+
     _excl_key = f"herr_excl_ranges_{_safe_p}"
     if _excl_key not in st.session_state:
         st.session_state[_excl_key] = []
@@ -583,6 +656,7 @@ def main() -> None:
             str(start_d),
             str(end_d),
             bool(include_yat),
+            bool(exclude_low_wind_lt5),
             len(df_hourly),
             round(avg_act_t, 4),
             round(avg_gop_t, 4) if pd.notna(avg_gop_t) else None,
@@ -631,6 +705,20 @@ def main() -> None:
             df_hourly=df_hourly,
             end_d=end_d,
         )
+
+    # ── 7. SAYFA ALTI: DİNAMİK AYLIK KPI ÖZET TABLOSU (TÜM MEVCUT AYLAR) ──
+    render_monthly_kpi_summary_section(
+        sel_plant=sel_plant,
+        active_year=_active_year,
+        ev_min=ev_min,
+        ev_max=ev_max,
+        include_yat=include_yat,
+        df_gop=df_gop,
+        fallback_gop=fallback_gop,
+        exclude_low_wind_lt5=exclude_low_wind_lt5,
+        excl_ranges=_excl_ranges,
+        safe_key=_safe_p,
+    )
 
 
 def _render_error_decomposition_tab(
