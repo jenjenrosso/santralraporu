@@ -132,39 +132,41 @@ def main() -> None:
         st.warning("⛔ Bu kullanıcı için yetkili rüzgâr santrali bulunamadı.")
         return
 
-    # ── 1. SANTRAL & GÖP EXCEL YÜKLEME ──
-    c_top1, c_top2, c_top3 = st.columns([1.3, 1.1, 1.6])
-    with c_top1:
-        if len(auth_plants) == 1:
-            sel_plant = auth_plants[0]
-            st.selectbox("🏭 Santral:", options=auth_plants, index=0, disabled=True, key="hea_plant_locked")
-        else:
-            sel_plant = st.selectbox("🏭 Santral:", options=auth_plants, index=0, key="hea_plant_sel")
+    # ── 1. SANTRAL, TARİH & GÖP EXCEL YÜKLEME (KOMPAKT 2-SÜTUN DÜZEN) ──
+    col_left, col_right = st.columns([1.85, 1.35])
+    with col_left:
+        r1_c1, r1_c2 = st.columns([1.15, 1.0])
+        with r1_c1:
+            if len(auth_plants) == 1:
+                sel_plant = auth_plants[0]
+                st.selectbox("🏭 Santral:", options=auth_plants, index=0, disabled=True, key="hea_plant_locked")
+            else:
+                sel_plant = st.selectbox("🏭 Santral:", options=auth_plants, index=0, key="hea_plant_sel")
+        with r1_c2:
+            if "hea_mode_sel" not in st.session_state:
+                st.session_state["hea_mode_sel"] = "Utility EA (YAT Hariç)"
+            if "hea_excl_yat_cb" not in st.session_state:
+                st.session_state["hea_excl_yat_cb"] = st.session_state["hea_mode_sel"] == "Utility EA (YAT Hariç)"
+
+            def _sync_mode_to_cb() -> None:
+                st.session_state["hea_excl_yat_cb"] = st.session_state.get("hea_mode_sel") == "Utility EA (YAT Hariç)"
+
+            ea_mode = st.selectbox(
+                "📐 Hesap Modu:",
+                ["Utility EA (YAT Hariç)", "Tüm Duruşlar (YAT Dahil)"],
+                key="hea_mode_sel",
+                on_change=_sync_mode_to_cb,
+                help="Utility EA yalnızca gerçek arıza/bakım/majör/çevresel duruşları düşer; harici YAT/TEİAŞ talimatlarını düşmez.",
+            )
+            include_yat = ea_mode == "Tüm Duruşlar (YAT Dahil)"
 
     total_turbs = resolve_plant_turbine_count(sel_plant)
     ev_min, ev_max = get_plant_event_date_bounds(sel_plant)
+    fallback_gop: Optional[float] = float(total_turbs)
 
-    with c_top2:
-        if "hea_mode_sel" not in st.session_state:
-            st.session_state["hea_mode_sel"] = "Utility EA (YAT Hariç)"
-        if "hea_excl_yat_cb" not in st.session_state:
-            st.session_state["hea_excl_yat_cb"] = st.session_state["hea_mode_sel"] == "Utility EA (YAT Hariç)"
-
-        def _sync_mode_to_cb() -> None:
-            st.session_state["hea_excl_yat_cb"] = st.session_state.get("hea_mode_sel") == "Utility EA (YAT Hariç)"
-
-        ea_mode = st.selectbox(
-            "📐 Hesap Modu:",
-            ["Utility EA (YAT Hariç)", "Tüm Duruşlar (YAT Dahil)"],
-            key="hea_mode_sel",
-            on_change=_sync_mode_to_cb,
-            help="Utility EA yalnızca gerçek arıza/bakım/majör/çevresel duruşları düşer; harici YAT/TEİAŞ talimatlarını düşmez.",
-        )
-        include_yat = ea_mode == "Tüm Duruşlar (YAT Dahil)"
-
-    with c_top3:
+    with col_right:
         gop_file = st.file_uploader(
-            "📤 GÖP Excel / CSV Yükle (`[PowerDate] | PowerHour | GÖP Türbin Sayısı | [GÖP Tahmin] | [GÖP WindSpeed]`)",
+            "📤 GÖP Excel / CSV Yükle (`[PowerDate] | PowerHour | GÖP Türbin | [Tahmin] | [WindSpeed]`)",
             type=["xlsx", "xls", "csv"],
             key=f"hea_gop_up_{sel_plant}",
             help=(
@@ -174,14 +176,33 @@ def main() -> None:
         )
 
     df_gop, gop_warns = _parse_uploaded_gop(gop_file)
-    for _w in gop_warns:
-        st.warning(f"⚠️ {_w}")
 
-    # ── 2. TARİH ARALIĞI & VARSAYILAN GÖP HEDEFİ ──
+    # ── 2. TARİH ARALIĞI (SOL SÜTUNUN 2. SATIRI — BOŞLUKSUZ) ──
     today_d = datetime.date.today()
     if df_gop is not None and not df_gop.empty:
         def_start = df_gop["Timestamp"].min().date()
         def_end = df_gop["Timestamp"].max().date()
+    elif ev_max is not None:
+        def_end = ev_max
+        def_start = max(ev_min or ev_max, ev_max - datetime.timedelta(days=6))
+    else:
+        def_end = today_d
+        def_start = today_d - datetime.timedelta(days=6)
+
+    _sig_date_key = f"{sel_plant}_{getattr(gop_file, 'name', 'none')}_{len(df_gop) if df_gop is not None else 0}"
+    _s_date_key = f"hea_s_{_sig_date_key}"
+    _e_date_key = f"hea_e_{_sig_date_key}"
+    with col_left:
+        r2_c1, r2_c2 = st.columns(2)
+        with r2_c1:
+            start_d = st.date_input("📅 Başlangıç Tarihi", value=def_start, key=_s_date_key)
+        with r2_c2:
+            end_d = st.date_input("📅 Bitiş Tarihi", value=def_end, key=_e_date_key)
+
+    for _w in gop_warns:
+        st.warning(f"⚠️ {_w}")
+
+    if df_gop is not None and not df_gop.empty:
         _extra_tags = []
         if "GÖP Tahmin (MWh)" in df_gop.columns and df_gop["GÖP Tahmin (MWh)"].notna().any():
             _extra_tags.append("GÖP Tahmin (MWh)")
@@ -200,39 +221,6 @@ def main() -> None:
                 f"⚠️ **GÖP Dosyasında Uç Değer Tespiti:** Yüklenen dosyada toplam türbin sayısından ({total_turbs}) "
                 f"büyük **{int(_over_cap.sum()):,} saat** var (maks. `{_mx_g:.2f}` türbin). Bu bozuk satırlar "
                 f"2. ve 3. sekmedeki EA ölçeklemesini bozmasın diye otomatik dışlanır."
-            )
-    elif ev_max is not None:
-        def_end = ev_max
-        def_start = max(ev_min or ev_max, ev_max - datetime.timedelta(days=6))
-    else:
-        def_end = today_d
-        def_start = today_d - datetime.timedelta(days=6)
-
-    c_flt1, c_flt2, c_flt3 = st.columns([1.1, 1.1, 1.4])
-    _sig_date_key = f"{sel_plant}_{getattr(gop_file, 'name', 'none')}_{len(df_gop) if df_gop is not None else 0}"
-    _s_date_key = f"hea_s_{_sig_date_key}"
-    _e_date_key = f"hea_e_{_sig_date_key}"
-    with c_flt1:
-        start_d = st.date_input("📅 Başlangıç Tarihi", value=def_start, key=_s_date_key)
-    with c_flt2:
-        end_d = st.date_input("📅 Bitiş Tarihi", value=def_end, key=_e_date_key)
-    with c_flt3:
-        use_fallback_gop = st.checkbox(
-            "Boş saatlerde sabit GÖP Türbin Sayısı kullan",
-            value=(df_gop is None or df_gop.empty),
-            key=f"hea_use_fb_{sel_plant}",
-        )
-        fallback_gop: Optional[float] = None
-        if use_fallback_gop:
-            fallback_gop = float(
-                st.number_input(
-                    f"🎯 Varsayılan GÖP Türbin Sayısı (Toplam: {total_turbs})",
-                    min_value=0.0,
-                    max_value=float(total_turbs),
-                    value=float(total_turbs),
-                    step=1.0,
-                    key=f"hea_fb_val_{sel_plant}",
-                )
             )
 
     # ── 2B. OCAK–ARALIK HIZLI AY BUTONLARI ──
@@ -269,16 +257,9 @@ def main() -> None:
             )
 
     _safe_p = "".join(ch if (ch.isalnum() or ch in ("-", "_")) else "_" for ch in sel_plant).strip("_")
-    exclude_low_wind_lt5 = st.checkbox(
-        "🌬️ 5 m/s altı rüzgarda rutin/bakım duruşlarını hesaba katma (düşük rüzgar çalışma izni koruması)",
-        value=False,
-        key=f"hea_excl_lw5_{_safe_p}",
-        help=(
-            "Saatlik rüzgar hızı 5.0 m/s altındayken verilen gün içi çalışma/bakım izinlerini ve rutin duruşları "
-            "emreamadelikten düşmez (önceden bilinen Majör Duruşlar GÖP tutarlılığı için korunur). "
-            "Öncelikle gerçek SCADA hub rüzgarı, eksik saatlerde GÖP WindSpeed kullanılır."
-        ),
-    )
+    _lw5_persist_key = f"_persist_lw5_{_safe_p}"
+    _lw5_widget_key = f"hea_excl_lw5_{_safe_p}"
+    exclude_low_wind_lt5 = bool(st.session_state.get(_lw5_persist_key, False))
 
     if end_d < start_d:
         st.error("❌ Bitiş tarihi başlangıç tarihinden önce olamaz.")
@@ -435,7 +416,10 @@ def main() -> None:
                 "Utility EA (YAT Hariç)" if st.session_state.get("hea_excl_yat_cb", True) else "Tüm Duruşlar (YAT Dahil)"
             )
 
-        c_yat1, c_yat2, c_yat3 = st.columns([1.05, 1.05, 1.15])
+        def _sync_lw5() -> None:
+            st.session_state[_lw5_persist_key] = bool(st.session_state.get(_lw5_widget_key, False))
+
+        c_yat1, c_yat2, c_yat3, c_yat4 = st.columns([0.92, 1.02, 1.05, 1.32])
         with c_yat1:
             show_yat_bands = st.checkbox(
                 "🟣 YAT / Kısıntı bantlarını göster",
@@ -454,6 +438,8 @@ def main() -> None:
                 ),
             )
         with c_yat3:
+            if "hea_excl_yat_cb" not in st.session_state:
+                st.session_state["hea_excl_yat_cb"] = not include_yat
             st.checkbox(
                 "🛡️ YAT kaynaklı türbin duruşlarını EA'dan düşme",
                 key="hea_excl_yat_cb",
@@ -461,6 +447,18 @@ def main() -> None:
                 help=(
                     "İşaretliyken TEİAŞ/YAT talimatı nedeniyle duran türbinler arıza sayılmaz ve "
                     "Gerçekleşen Emreamadelikten düşülmez (yukarıdaki 'Utility EA (YAT Hariç)' moduyla senkron çalışır)."
+                ),
+            )
+        with c_yat4:
+            st.checkbox(
+                "🌬️ 5 m/s altı rüzgarda rutin/bakım duruşlarını hesaba katma",
+                value=exclude_low_wind_lt5,
+                key=_lw5_widget_key,
+                on_change=_sync_lw5,
+                help=(
+                    "Saatlik rüzgar hızı 5.0 m/s altındayken verilen gün içi çalışma/bakım izinlerini ve rutin duruşları "
+                    "emreamadelikten düşmez (önceden bilinen Majör Duruşlar GÖP tutarlılığı için korunur). "
+                    "Öncelikle gerçek SCADA hub rüzgarı, eksik saatlerde GÖP WindSpeed kullanılır."
                 ),
             )
 
