@@ -357,7 +357,7 @@ DEFAULT_ASSET_TYPE_TEMPLATES: List[Dict[str, Any]] = [
 def ensure_master_assets_seeded(db_path: Optional[str] = None) -> Dict[str, int]:
     """
     master_assets.db boşsa mevcut platform kaynaklarından (plant_registry.yaml,
-    turbine_metadata.json, pc_mapping.parquet, dga_transformers, users.db)
+    turbine_metadata.json, pc_mapping.parquet, users.db)
     otomatik ilk tohumlamayı yapar. Var olan kayıtları asla ezmez.
     """
     repo.init_master_db(db_path)
@@ -470,46 +470,6 @@ def _seed_turbines(db_path: Optional[str] = None) -> None:
 def _seed_transformers(db_path: Optional[str] = None) -> None:
     for tr in DEFAULT_THERMAL_TRANSFORMERS:
         repo.upsert_transformer(tr, username="oto-tohum", db_path=db_path)
-
-    try:
-        from services.dga_service import get_transformers_df
-        df_dga = get_transformers_df()
-        if df_dga is not None and not df_dga.empty:
-            for _, r in df_dga.iterrows():
-                p_raw = str(r.get("plant") or "").strip()
-                matched_pid = "1 - Balabanli WPP" if "balaban" in p_raw.lower() else p_raw
-                raw_pw = str(r.get("power_kva") or "").strip()
-                mva_val = None
-                try:
-                    num = float(raw_pw.split()[0].replace(",", "."))
-                    if "kva" in raw_pw.lower() and num > 500:
-                        mva_val = round(num / 1000.0, 2)
-                    elif 1.0 <= num <= 500.0 and "2026" not in raw_pw:
-                        mva_val = num
-                except Exception:
-                    mva_val = None
-                repo.upsert_transformer(
-                    {
-                        "trafo_id": str(r.get("trafo_id") or ""),
-                        "plant_id": matched_pid,
-                        "name": str(r.get("name") or "TR-1"),
-                        "brand": str(r.get("brand") or ""),
-                        "serial_no": str(r.get("serial_no") or ""),
-                        "mfg_year": r.get("mfg_year"),
-                        "rated_mva": mva_val,
-                        "voltage_kv": str(r.get("voltage_hv") or ""),
-                        "vector_group": str(r.get("vector_group") or ""),
-                        "cooling_type": str(r.get("cooling_type") or ""),
-                        "uk_percent": r.get("uk_percent"),
-                        "oltc_type": str(r.get("oltc_type") or ""),
-                        "oltc_taps": r.get("oltc_tap_count"),
-                        "thermal_plant_key": "Balabanli" if "balaban" in p_raw.lower() else "",
-                    },
-                    username="oto-tohum",
-                    db_path=db_path,
-                )
-    except Exception as exc:
-        logger.debug("DGA trafo zenginleştirme atlandı: %s", exc)
 
 
 def _seed_personnel(db_path: Optional[str] = None) -> None:

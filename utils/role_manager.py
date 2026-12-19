@@ -36,7 +36,6 @@ ALL_MODULES = {
             '⏱️ Periyodik Muayene & Termin Takibi [Test Aşamasında]',
             '🎓 Yetkinlik ve Eğitimler [Test Aşamasında]',
             '⚡ EPİAŞ Gerçekleşen Üretim [Demo]',
-            '🔬 DGA Yağ Analizi [Demo]',
             '⏱️ Saatlik Emre Amadelik [Demo]',
             '🌡️ Trafo Termal İzleme',
             '🛡️ Değişiklik & Denetim Logları'
@@ -142,7 +141,7 @@ def get_default_permissions():
     
     eng_pages = {
         'turbine': ['Veri Yükleme', '🚨 Anomali & Arıza Teşhisi', '🛠️ Aksiyon Takibi', 'Arıza ve Duruş Analizi', 'Otomatik Raporlama'],
-        'operations': ['📝 İşlem Kaydı [Test Aşamasında]', '🛑 Majör Duruş Listesi', '⚡ Şalt Arıza Bakım ve Duruş Listesi', '🔬 DGA Yağ Analizi [Demo]'],
+        'operations': ['📝 İşlem Kaydı [Test Aşamasında]', '🛑 Majör Duruş Listesi', '⚡ Şalt Arıza Bakım ve Duruş Listesi'],
         'analysis': ALL_MODULES['analysis']['pages'][:],
         'inventory': _inventory_view_pages(),
         'forecast': ALL_MODULES['forecast']['pages'][:]
@@ -200,7 +199,6 @@ def get_default_permissions():
             '📝 İşlem Kaydı [Test Aşamasında]',
             '🛑 Majör Duruş Listesi',
             '⚡ Şalt Arıza Bakım ve Duruş Listesi',
-            '🔬 DGA Yağ Analizi [Demo]',
         ],
         'analysis': [],
         'inventory': _inventory_view_pages(),

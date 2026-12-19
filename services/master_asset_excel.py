@@ -1,5 +1,5 @@
 """
-Kurumsal Varlık & Ana Veri Merkezi — Excel Şablon, Toplu İçe Aktarım ve DGA Senkronu
+Kurumsal Varlık & Ana Veri Merkezi — Excel Şablon ve Toplu İçe Aktarım
 Borusan EnBW Enerji — Santral İşletme Platformu
 """
 
@@ -23,33 +23,6 @@ TEMPLATE_COLUMNS: Dict[str, List[str]] = {
     "Personel": ["full_name", "username", "plant_id", "title", "role", "email", "phone", "representatives", "status", "notes"],
     "🌳 Hiyerarşik Varlık / Alt Ekipmanlar": ["plant_id", "parent_asset_code", "asset_code", "name", "asset_type", "manufacturer", "model", "serial_no", "mfg_year", "commissioning_date", "warranty_end_date", "status", "specs_json", "notes"],
 }
-
-
-def sync_transformer_to_dga(data: Dict[str, Any], username: str = "sistem") -> None:
-    """Ana Veri Merkezi'nde kaydedilen trafoyu DGA Parquet envanteriyle de senkronlar."""
-    try:
-        from services.dga_service import upsert_transformer as dga_upsert
-        mva = data.get("rated_mva")
-        dga_upsert(
-            {
-                "trafo_id": data.get("trafo_id") or "",
-                "plant": data.get("plant_id") or "",
-                "name": data.get("name") or "",
-                "brand": data.get("brand") or "",
-                "serial_no": data.get("serial_no") or "",
-                "mfg_year": str(data.get("mfg_year") or ""),
-                "power_kva": f"{mva} MVA" if mva else "",
-                "voltage_hv": data.get("voltage_kv") or "",
-                "vector_group": data.get("vector_group") or "",
-                "cooling_type": data.get("cooling_type") or "",
-                "uk_percent": str(data.get("uk_percent") or ""),
-                "oltc_type": data.get("oltc_type") or "",
-                "oltc_tap_count": str(data.get("oltc_taps") or ""),
-            },
-            username=username,
-        )
-    except Exception as exc:
-        logger.debug("DGA senkronizasyonu atlandı: %s", exc)
 
 
 def _align_df_columns(cur: pd.DataFrame, cols: List[str]) -> pd.DataFrame:
@@ -131,8 +104,6 @@ def import_excel_bulk(entity_type: str, file_bytes: bytes, username: str = "sist
         rec = {k: ("" if pd.isna(v) else v) for k, v in row.to_dict().items()}
         try:
             fn(rec, username=username, db_path=db_path)
-            if entity_type == "Güç Trafoları":
-                sync_transformer_to_dga(rec, username=username)
             ok_count += 1
         except Exception as exc:
             errors.append(f"Satır {idx + 2}: {exc}")

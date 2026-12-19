@@ -30,7 +30,7 @@ def render():
 
     render_page_header(
         "🩺 Veri Tamlığı ve Sistem Sağlık Takibi",
-        "Tüm santrallerin 10 dk SCADA, Event, Open-Meteo, EPİAŞ, Termal, DGA, YAT, Majör Duruş ve ortak sistem verilerinin tek ekrandan izlenmesi",
+        "Tüm santrallerin 10 dk SCADA, Event, Open-Meteo, EPİAŞ, Termal, YAT, Majör Duruş ve ortak sistem verilerinin tek ekrandan izlenmesi",
         "🩺",
     )
 

@@ -2,8 +2,8 @@
 Kurumsal Varlık & Ana Veri Merkezi — Servis Katmanı
 Borusan EnBW Enerji — Santral İşletme Platformu
 
-Tohumlama & şablon sabitleri `master_asset_seed.py`, Excel şablon/aktarım ve
-DGA senkronu `master_asset_excel.py` modüllerinden sağlanır; geriye dönük uyumlu
+Tohumlama & şablon sabitleri `master_asset_seed.py`, Excel şablon/aktarım
+`master_asset_excel.py` modüllerinden sağlanır; geriye dönük uyumlu
 tüm dışa aktarımlar burada korunur.
 """
 
@@ -24,7 +24,6 @@ from services.master_asset_seed import (  # noqa: F401
 )
 from services.master_asset_excel import (  # noqa: F401
     TEMPLATE_COLUMNS,
-    sync_transformer_to_dga,
     build_excel_template,
     import_excel_bulk,
 )

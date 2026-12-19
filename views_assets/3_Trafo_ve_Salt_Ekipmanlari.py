@@ -7,7 +7,6 @@ import streamlit as st
 from theme import inject_corporate_css, render_page_header
 from services.master_asset_service import (
     ensure_master_assets_seeded,
-    sync_transformer_to_dga,
     SUBSTATION_BAY_TYPES,
     SUBSTATION_ASSET_TYPES,
 )
@@ -105,7 +104,7 @@ def render():
     inject_corporate_css()
     render_page_header(
         "Güç Trafoları & Şalt Ekipmanları (AIS / GIS)",
-        "Ana/tali güç trafoları etiket sicili (DGA & Termal ortak anahtarı) ve 154/33 kV CT, VT/CVT, Kesici, Parafudr, 110V DC envanteri",
+        "Ana/tali güç trafoları etiket sicili (Termal ortak anahtarı) ve 154/33 kV CT, VT/CVT, Kesici, Parafudr, 110V DC envanteri",
         "⚡",
     )
 
@@ -134,7 +133,7 @@ def render():
             return
         sel_p_tr = st.selectbox("Santral Filtresi:", _tr_opts, key="ma_tr_fp", disabled=(not can_see_all and len(_tr_opts) <= 1))
         df_tr = filter_df_by_authorized_plants(repo.list_transformers(None if (can_see_all and sel_p_tr == "Tümü") else sel_p_tr), "plant_id")
-        st.caption(f"Kayıtlı trafo sayısı: **{len(df_tr)}** *(DGA ve Trafo Termal İzleme bu sicilden beslenir)*")
+        st.caption(f"Kayıtlı trafo sayısı: **{len(df_tr)}** *(Trafo Termal İzleme bu sicilden beslenir)*")
         st.dataframe(df_tr.drop(columns=["trafo_id"], errors="ignore"), width="stretch", hide_index=True)
 
         if can_edit:
@@ -175,7 +174,7 @@ def render():
                     tr_tkey = c14.text_input("Termal CSV Anahtarı", value=str(cur.get("thermal_plant_key") or ""), placeholder="Örn: Bandirma, Kiyikoy Tr1")
 
                     tr_notes = st.text_input("Notlar", value=str(cur.get("notes") or ""))
-                    if st.form_submit_button("💾 Trafoyu Kaydet & DGA İle Senkronla", type="primary", width="stretch"):
+                    if st.form_submit_button("💾 Trafoyu Kaydet", type="primary", width="stretch"):
                         if not is_plant_authorized(tr_plant):
                             st.error("Bu santral için kayıt yetkiniz yok.")
                         else:
@@ -200,9 +199,8 @@ def render():
                                 }
                                 tid = repo.upsert_transformer(payload, username=username)
                                 payload["trafo_id"] = tid
-                                sync_transformer_to_dga(payload, username=username)
                                 log_activity("Varlık ve Ana Veri Merkezi", "Güç Trafoları", "Trafo Sicili", "✏️ Kayıt Güncelleme", f"{tr_plant} / {tr_name} ({tr_mva} MVA) kaydedildi.", saha=tr_plant)
-                                st.success(f"✅ `{tr_plant} — {tr_name}` kaydedildi ve DGA envanteriyle senkronlandı.")
+                                st.success(f"✅ `{tr_plant} — {tr_name}` kaydedildi.")
                                 st.rerun()
                             except Exception as exc:
                                 st.error(f"❌ Hata: {exc}")

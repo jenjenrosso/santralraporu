@@ -374,46 +374,19 @@ def _evaluate_consolidated_anomalies_impl(
     except Exception:
         pass
 
-    # 4. DGA Yağ Analizi & Trafo Termal İzleme Kritik Anomalileri (ACT-34)
+    # 4. Trafo Termal İzleme Kritik Anomalileri (ACT-34)
     try:
-        consolidated.extend(evaluate_dga_and_thermal_anomalies(active_plant))
+        consolidated.extend(evaluate_thermal_anomalies(active_plant))
     except Exception:
         pass
 
     return consolidated
 
 
-def evaluate_dga_and_thermal_anomalies(active_plant: str) -> list:
-    """DGA Yağ Analizi ve Trafo Termal İzleme kritik bulgularını konsolide anomali formatına dönüştürür (ACT-34)."""
+def evaluate_thermal_anomalies(active_plant: str) -> list:
+    """Trafo Termal İzleme kritik bulgularını konsolide anomali formatına dönüştürür (ACT-34)."""
     out = []
-    # 1. DGA kritik numuneler
-    try:
-        from services.dga_service import get_samples_df
-        df_dga = get_samples_df(plant=active_plant)
-        if df_dga is not None and not df_dga.empty:
-            s_col = next((c for c in ("status", "durum", "overall_status") if c in df_dga.columns), None)
-            if s_col:
-                crit = df_dga[df_dga[s_col].astype(str).str.lower().str.contains("kritik|critical|tehlike|d1|d2|t3", na=False)]
-                for _, r in crit.tail(5).iterrows():
-                    trafo = str(r.get("trafo_name") or r.get("trafo_id") or "Trafo")
-                    dt_str = str(r.get("sample_date") or "")[:10]
-                    out.append({
-                        "detection_timestamp": dt_str,
-                        "detection_type": "Otomatik Tespit",
-                        "detection_method": "🤖 Otomatik (DGA)",
-                        "turbine": trafo,
-                        "category": "DGA Yağ Anomalisi",
-                        "severity": "🔴 Kritik",
-                        "impact_mwh": 0.0,
-                        "deviation_desc": f"DGA kritik bulgu ({r.get(s_col)})",
-                        "diagnosis": f"DGA kritik bulgu ({r.get(s_col)}) — Numune: {dt_str}",
-                        "action": "Trafo yağ numunesi ve DGA trendi incelenmelidir.",
-                        "action_status": "⚪ Bildirilmedi",
-                        "action_state": "none",
-                    })
-    except Exception:
-        pass
-    # 2. Termal aşırı ısınma özeti
+    # Termal aşırı ısınma özeti
     try:
         from services.thermal_service import get_fleet_matrix_cached
         df_th = get_fleet_matrix_cached()

@@ -156,7 +156,7 @@ def test_forecast_derate_derived_from_event_type(monkeypatch):
 
 
 # ---------------------------------------------------------------------------
-# P0-09: yaw anahtarları + availability SSOT + DGA çökmesi
+# P0-09: yaw anahtarları + availability SSOT + termal anomali şeması
 # ---------------------------------------------------------------------------
 def _yaw_producer_frame():
     return pd.DataFrame([
@@ -226,9 +226,9 @@ def test_availability_zero_when_low_but_honest(monkeypatch):
     assert len(av) == 1 and av[0]["impact_mwh"] == pytest.approx(12.5)
 
 
-def test_dga_thermal_keys_match_consolidated_schema():
+def test_thermal_keys_match_consolidated_schema():
     import services.anomaly_detection_service as ads
-    out = ads.evaluate_dga_and_thermal_anomalies("Olmayan Test Santrali")
+    out = ads.evaluate_thermal_anomalies("Olmayan Test Santrali")
     need = {"detection_timestamp", "detection_type", "detection_method",
             "turbine", "category", "severity", "impact_mwh",
             "deviation_desc", "diagnosis", "action", "action_status"}

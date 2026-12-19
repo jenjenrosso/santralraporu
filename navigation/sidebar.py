@@ -275,7 +275,6 @@ def render_sidebar_operations() -> str:
             "⏱️ Periyodik Muayene & Termin Takibi [Test Aşamasında]",
             "🎓 Yetkinlik ve Eğitimler [Test Aşamasında]",
             "⚡ EPİAŞ Gerçekleşen Üretim [Demo]",
-            "🔬 DGA Yağ Analizi [Demo]",
             "⏱️ Saatlik Emre Amadelik [Demo]",
             "🌡️ Trafo Termal İzleme"
         ]
@@ -302,7 +301,6 @@ def render_sidebar_operations() -> str:
             ]),
             ("📁 Demo Çalışmalar", [
                 "⚡ EPİAŞ Gerçekleşen Üretim [Demo]",
-                "🔬 DGA Yağ Analizi [Demo]",
                 "⏱️ Saatlik Emre Amadelik [Demo]",
                 "🌡️ Trafo Termal İzleme"
             ])

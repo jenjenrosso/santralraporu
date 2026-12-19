@@ -218,7 +218,7 @@ def _inspect_epias_light(plant_name: str) -> Dict[str, Any]:
 
 
 def _load_shared_tables() -> Dict[str, Any]:
-    """Ortak Open-Meteo, Curtailment, Thermal, DGA, Major, Substation özetlerini tek seferde okur."""
+    """Ortak Open-Meteo, Curtailment, Thermal, Major, Substation özetlerini tek seferde okur."""
     shared: Dict[str, Any] = {}
 
     # 1. Open-Meteo cache
@@ -255,21 +255,7 @@ def _load_shared_tables() -> Dict[str, Any]:
     else:
         shared["thermal"] = pd.DataFrame()
 
-    # 4. DGA samples
-    dga_p = Path("data") / "ortak" / "dga" / "dga_samples.parquet"
-    if not dga_p.exists():
-        dga_p = Path(str(oku_ortak("dga"))) / "dga_samples.parquet"
-    if dga_p.exists():
-        try:
-            pf = pq.ParquetFile(dga_p)
-            cols = [c for c in ("plant", "plant_id", "sample_date", "tarih") if c in pf.schema_arrow.names]
-            shared["dga"] = pd.read_parquet(dga_p, columns=cols) if cols else pd.read_parquet(dga_p)
-        except Exception:
-            shared["dga"] = pd.DataFrame()
-    else:
-        shared["dga"] = pd.DataFrame()
-
-    # 5. Major downtimes SQLite
+    # 4. Major downtimes SQLite
     maj_db = Path(str(oku_ortak("major_downtimes.db")))
     shared["major"] = {}
     if maj_db.exists():
@@ -285,7 +271,7 @@ def _load_shared_tables() -> Dict[str, Any]:
         except Exception:
             pass
 
-    # 6. Substation outages SQLite
+    # 5. Substation outages SQLite
     sub_db = Path(str(oku_ortak("substation_outages.db")))
     shared["substation"] = {}
     if sub_db.exists():
@@ -315,7 +301,6 @@ def build_system_data_health_report() -> Dict[str, Any]:
     df_om = shared["open_meteo"]
     df_curt = shared["curtailment"]
     df_th = shared["thermal"]
-    df_dga = shared["dga"]
 
     plant_rows: List[Dict[str, Any]] = []
     alerts: List[Dict[str, str]] = []
@@ -358,19 +343,6 @@ def build_system_data_health_report() -> Dict[str, Any]:
                 if not tt.empty:
                     th_max = tt.max().date()
 
-        # DGA match
-        dga_cnt, dga_max = 0, None
-        if not df_dga.empty:
-            pcol = "plant_id" if "plant_id" in df_dga.columns else ("plant" if "plant" in df_dga.columns else None)
-            if pcol:
-                sub_d = df_dga[df_dga[pcol].astype(str) == plant]
-                dga_cnt = len(sub_d)
-                dcol = "sample_date" if "sample_date" in sub_d.columns else ("tarih" if "tarih" in sub_d.columns else None)
-                if dga_cnt and dcol:
-                    td = pd.to_datetime(sub_d[dcol], errors="coerce").dropna()
-                    if not td.empty:
-                        dga_max = td.max().date()
-
         maj = shared["major"].get(plant, {"count": 0, "ongoing": 0})
         sub_out = shared["substation"].get(plant, {"count": 0, "max_date": "—"})
 
@@ -410,14 +382,6 @@ def build_system_data_health_report() -> Dict[str, Any]:
             plant_issues.append("EPİAŞ yok")
             alerts.append({"Seviye": "🟡 Uyarı", "Santral": plant, "Kaynak": "EPİAŞ Üretim", "Detay": "epias_generation.parquet bulunamadı."})
 
-        if dga_cnt == 0 or (dga_max and (today - dga_max).days > 365):
-            alerts.append({
-                "Seviye": "🔵 Bilgi" if dga_cnt > 0 else "🟡 Uyarı",
-                "Santral": plant,
-                "Kaynak": "DGA Yağ Analizi",
-                "Detay": "Kayıt yok." if dga_cnt == 0 else f"Son numune 1 yıldan eski ({_fmt_date(dga_max)}).",
-            })
-
         status_badge = "🟢 Tam" if not plant_issues else ("🔴 Kritik" if any("yok" in x.lower() or "eksik gün" in x.lower() for x in plant_issues) else "🟡 Dikkat")
 
         plant_rows.append(
@@ -435,7 +399,6 @@ def build_system_data_health_report() -> Dict[str, Any]:
                 "YAT Kayıt": curt_cnt,
                 "Majör (Aktif)": f"{maj['count']} ({maj['ongoing']})",
                 "Termal Son": _fmt_date(th_max) if th_cnt else "Yok",
-                "DGA Numune": f"{dga_cnt} ({_fmt_date(dga_max)})" if dga_cnt else "Yok",
                 "Şalt Arıza": sub_out["count"],
                 "Eksik / Uyarılar": ", ".join(plant_issues) if plant_issues else "Sorunsuz",
                 "_missing_dates": sc["missing_dates_sample"],

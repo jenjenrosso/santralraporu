@@ -66,19 +66,6 @@ def test_s2d_s2_views_use_ssot_and_fail_closed():
             "has_all_plants_access",
             "disabled=(not can_see_all",
         ],
-        "views_isletme/8_DGA_Yag_Analizi.py": [
-            "filter_df_by_authorized_plants",
-            "is_plant_authorized",
-            "_auth_tids",
-        ],
-        "views/components/dga/portfolio_panel.py": [
-            "filter_df_by_authorized_plants",
-            "has_all_plants_access",
-            "_port_see_all",
-        ],
-        "views/components/dga/health_dashboard.py": [
-            "filter_df_by_authorized_plants",
-        ],
         "views_isletme/9_Trafo_Termal_Izleme.py": [
             "filter_df_by_authorized_plants",
             "allowed_tkeys",

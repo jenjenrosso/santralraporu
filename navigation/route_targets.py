@@ -45,8 +45,6 @@ OPERATIONS_VIEW_MAP: Dict[str, str] = {
     "⏱️ Periyodik Muayene & Termin Takibi [Test Aşamasında]": "views_isletme/4_Periyodik_Termin_Takibi.py",
     "🎓 Yetkinlik ve Eğitimler [Test Aşamasında]": "views_isletme/2_Yetkinlik_ve_Egitimler.py",
     "⚡ EPİAŞ Gerçekleşen Üretim [Demo]": "views_isletme/6_Epias_Gerceklesen_Uretim.py",
-    "🔬 DGA Yağ Analizi [Demo]": "views_isletme/8_DGA_Yag_Analizi.py",
-    "DGA Yağ Analizi": "views_isletme/8_DGA_Yag_Analizi.py",
     "⏱️ Saatlik Emre Amadelik [Demo]": "views_isletme/12_Saatlik_Emreamadelik.py",
     "Saatlik Emre Amadelik": "views_isletme/12_Saatlik_Emreamadelik.py",
     "🌡️ Trafo Termal İzleme": "views_isletme/9_Trafo_Termal_Izleme.py",

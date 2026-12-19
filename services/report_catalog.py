@@ -126,7 +126,7 @@ REPORT_GROUPS: List[Dict[str, Any]] = [
     {
         "group_id": "operations",
         "title": "🏭 Operasyonel & Ekipman Kayıtları",
-        "subtitle": "Majör komponent duruşları, şalt arıza/bakım ve trafo termal/DGA sağlık özeti",
+        "subtitle": "Majör komponent duruşları, şalt arıza/bakım ve trafo termal sağlık özeti",
         "blocks": [
             {
                 "id": "ops_major_downtimes",
@@ -142,9 +142,9 @@ REPORT_GROUPS: List[Dict[str, Any]] = [
             },
             {
                 "id": "ops_transformer_health",
-                "label": "Trafo Termal P95 & DGA Sağlık Özeti",
-                "desc": "Trafo maksimum P95 sıcaklıkları ve son DGA yağ analizi özet tablosu",
-                "source": "sqlite_thermal_dga",
+                "label": "Trafo Termal P95 Sağlık Özeti",
+                "desc": "Trafo maksimum P95 sıcaklıklarının özet tablosu",
+                "source": "sqlite_thermal",
             },
         ],
     },
