@@ -36,7 +36,7 @@ def render_saros_ges_forecast_tab(
     """Saros için saatlik GES + RES öncelikli hibrit tahmin sekmesini render eder."""
     render_section_header("☀️ Saros Hibrit GES Tahmini (RES Öncelikli · 143.5 MW Lisans Tavanı)")
 
-    c_set1, c_set2 = st.columns([2.6, 1.0])
+    c_set1, c_set2, c_set3 = st.columns([2.4, 0.9, 1.0])
     with c_set1:
         st.caption(
             f"**Resmi DM/TM Envanteri:** `DM-1 (Tali TM · TM-1..4)`: **`20.50 MWp`** (`40.104°N, 26.659°E`) + "
@@ -55,9 +55,17 @@ def render_saros_ges_forecast_tab(
                 key="saros_ges_tilt_deg",
             )
         )
+    _force_ges_refresh = False
+    with c_set3:
+        if st.button("🔄 Hava Durumunu Manuel Yenile", width="stretch", key="saros_ges_manual_refresh_btn"):
+            _force_ges_refresh = True
 
-    with st.spinner("Open-Meteo eğik yüzey ışınımı (GTI) ve Saros GES kalibrasyonu hesaplanıyor..."):
-        df_ges, cal_info = fetch_saros_ges_forecast(days=int(forecast_days), tilt_deg=tilt_deg)
+    with st.spinner("Eğik yüzey ışınımı (GTI) ve Saros GES kalibrasyonu hazırlanıyor..."):
+        df_ges, cal_info = fetch_saros_ges_forecast(
+            days=int(forecast_days),
+            tilt_deg=tilt_deg,
+            force_refresh=_force_ges_refresh,
+        )
 
     if df_ges is None or df_ges.empty:
         st.warning(
@@ -65,6 +73,21 @@ def render_saros_ges_forecast_tab(
             "İnternet bağlantısını kontrol edip tekrar deneyin."
         )
         return
+
+    st.caption(
+        f"📡 Meteoroloji verisi: {cal_info.get('cache_ts') or '—'} çekimi (Günde 1 kez 09:30 otomatik güncellenir)"
+    )
+    if _force_ges_refresh:
+        if cal_info.get("cache_fallback"):
+            st.warning(
+                "⚠️ Canlı güneş ışınımı servisi yanıt vermedi; diskteki son kayıt kullanılıyor. "
+                "Kilitli 09:30 GÖP (D+1) kaydı değiştirilmedi."
+            )
+        else:
+            st.success(
+                "✅ Hava durumu (güneş ışınımı) önbelleği manuel yenilendi. "
+                "Kilitli 09:30 GÖP (D+1) kaydı değiştirilmedi."
+            )
 
     if cal_info.get("cache_fallback"):
         _c_ts = cal_info.get("cache_ts") or "—"

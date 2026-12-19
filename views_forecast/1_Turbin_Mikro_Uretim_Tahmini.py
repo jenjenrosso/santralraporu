@@ -9,6 +9,8 @@ from theme import render_horizontal_tabs
 from config.plant_registry import get_default_plant_id
 from views_forecast.forecast_service import (
     fetch_advanced_weather_forecast,
+    format_weather_cache_time,
+    get_weather_cache_fetch_time,
     apply_adaptive_bias_correction,
     compute_spatial_directional_ratios,
     log_forecast_prediction,
@@ -36,15 +38,48 @@ def render(**kwargs):
         
     lat, lon, center_turb_name, center_turb_id = config.get_center_turbine_coordinates(plant_id)
     df_scada = st.session_state.get('df_scada')
-    
+
+    _fc_cache_ts = format_weather_cache_time(lat, lon)
+    c_wx1, c_wx2 = st.columns([3.6, 1.0])
+    with c_wx1:
+        st.caption(
+            f"📡 Meteoroloji verisi: {_fc_cache_ts or '—'} çekimi (Günde 1 kez 09:30 otomatik güncellenir)"
+        )
+    with c_wx2:
+        if st.button("🔄 Hava Durumunu Manuel Yenile", width="stretch", key="fc_manual_weather_refresh_btn"):
+            _wx_mtime_before = get_weather_cache_fetch_time(lat, lon)
+            # Streamlit önbelleği çekimden ÖNCE temizlenir; aksi halde aynı oturumdaki
+            # eski önbellek kaydı tazelenen veriyi maskeleyebilir.
+            try:
+                fetch_advanced_weather_forecast.clear()
+            except Exception:
+                pass
+            with st.spinner("Open-Meteo hava durumu tahmini manuel yenileniyor..."):
+                # Not: slider (forecast_days) bu bloktan sonra tanımlanıyor; manuel çekim
+                # her zaman 7 günlük kanonik dosyayı tazeler, ekran sonra dilimler.
+                _wx_refreshed = fetch_advanced_weather_forecast(
+                    lat, lon, days=7, force_refresh=True
+                )
+            _wx_mtime_after = get_weather_cache_fetch_time(lat, lon)
+            if _wx_mtime_after is not None and _wx_mtime_after != _wx_mtime_before:
+                st.success(
+                    "✅ Hava durumu önbelleği manuel yenilendi; ekrandaki güncel hava tahmini tazelendi. "
+                    "Kilitli 09:30 GÖP (D+1) veritabanı kaydı değiştirilmedi."
+                )
+                st.rerun()
+            elif _wx_refreshed is not None and not _wx_refreshed.empty:
+                st.warning("⚠️ Canlı meteoroloji servisi yanıt vermedi; diskteki son kayıt kullanılıyor.")
+            else:
+                st.error("Meteoroloji verisi manuel yenilenemedi.")
+
     c_info1, c_info2 = st.columns([3, 1])
     with c_info1:
         st.success(f"🧠 **Yapay Zeka & MOS (Model Output Statistics / Model Çıktı İstatistikleri) Kalibrasyon Motoru Aktif:** İrtifa ve sektör seçimi gerekmeksizin; rüzgar yönü ve hızına göre geçmiş istatistiki sapmalar (+/- %) otomatik tespit edilip ham meteoroloji tahmini üzerine kalibre edilmektedir.")
     with c_info2:
         forecast_days = st.slider("Tahmin Süresi (Gün)", 1, 7, 7, key="fc_slider_days")
 
-    with st.spinner("Meteoroloji Verisi İndiriliyor ve Otomatik MOS Kalibrasyonu Uygulanıyor..."):
-        df_raw = fetch_advanced_weather_forecast(lat, lon, days=forecast_days)
+    with st.spinner("Meteoroloji Verisi Disk Önbelleğinden Okunuyor ve Otomatik MOS Kalibrasyonu Uygulanıyor..."):
+        df_raw = fetch_advanced_weather_forecast(lat, lon, days=forecast_days, force_refresh=False)
         
     if df_raw.empty:
         st.error("Meteoroloji verisi temin edilemedi. Lütfen bağlantınızı kontrol ediniz.")

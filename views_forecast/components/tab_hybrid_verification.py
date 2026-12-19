@@ -2,9 +2,10 @@
 """
 Tahmin Arşivi & Doğrulama — Hibrit (RES + GES) Doğrulama & Düşük-RES GES Kalibrasyonu
 =====================================================================================
-- 4 saatlik sabit snapshot'larda dondurulan RES (v2), GES (Saf / Verilebilir / Kırpılan)
-  ve Hibrit Toplam tahminlerini EPİAŞ gerçekleşmeleriyle (`Wind_MWh`, `Solar_MWh`,
-  `Generation_MWh`) ve resmi YAT aralıklarıyla eşleştirir.
+- Günlük 09:30 GÖP (D+1) kayıtlarında (ve eski 4 saatlik arşiv slotlarında) dondurulan
+  RES (v2), GES (Saf / Verilebilir / Kırpılan) ve Hibrit Toplam tahminlerini EPİAŞ
+  gerçekleşmeleriyle (`Wind_MWh`, `Solar_MWh`, `Generation_MWh`) ve resmi YAT
+  aralıklarıyla eşleştirir.
 - GES gerçekleşme oranı ve Solar MOS kalibrasyonunda YALNIZCA düşük rüzgârlı, RES
   kaynaklı lisans kırpılması riski taşımayan ve YAT dışı saatleri (`is_unclipped_ges`)
   kullanır; kırpılmalı saatleri grafikte ve tabloda ayrı etiketle şeffaf gösterir.
@@ -19,9 +20,11 @@ from plotly.subplots import make_subplots
 import streamlit as st
 
 from services.forecast_snapshot_service import (
+    SNAPSHOT_SLOT_HOUR,
+    SNAPSHOT_SLOT_LABEL,
+    SNAPSHOT_SLOT_MINUTE,
     capture_all_plants_snapshot,
     evaluate_6slot_snapshots,
-    get_latest_snapshot_slot,
 )
 from services.solar_forecast_service import (
     DEFAULT_TILT_DEG,
@@ -56,17 +59,55 @@ def render_hybrid_verification_tab(plant_id: str, days_back: int = 30) -> None:
             key="hyb_ver_days_sel",
         )
     with c_top3:
-        cur_date, cur_slot, cur_dt = get_latest_snapshot_slot()
+        _hyb_now = datetime.datetime.now()
+        _hyb_today_slot = _hyb_now.replace(
+            hour=SNAPSHOT_SLOT_HOUR,
+            minute=SNAPSHOT_SLOT_MINUTE,
+            second=0,
+            microsecond=0,
+        )
+        _hyb_today_str = _hyb_today_slot.strftime("%Y-%m-%d")
         if st.button("🔄 Hibrit Slotu Şimdi Kaydet", width="stretch", key="hyb_ver_snap_now"):
-            with st.spinner(f"{cur_date} {cur_slot} hibrit RES+GES anlık görüntüsü kaydediliyor..."):
-                res_cap = capture_all_plants_snapshot(
-                    slot_date=cur_date, slot_label=cur_slot, slot_dt=cur_dt, force=True
+            if _hyb_now < _hyb_today_slot:
+                st.info(
+                    f"⏳ Bugünün 09:30 GÖP (D+1) kaydı henüz zamanı gelmedi "
+                    f"(**{_hyb_today_slot.strftime('%d.%m.%Y')} 09:30**)."
                 )
-            if res_cap.get("status") in ("OK", "PARTIAL"):
-                st.success(f"✅ {res_cap['run_date']} {res_cap['run_slot']} kaydedildi ({res_cap['plants_count']} santral).")
-                st.rerun()
             else:
-                st.warning(f"Kayıt uyarısı: {res_cap}")
+                with st.spinner(
+                    f"{_hyb_today_str} 09:30 Günlük GÖP (D+1) hibrit RES+GES kaydı alınıyor..."
+                ):
+                    res_cap = capture_all_plants_snapshot(
+                        slot_date=_hyb_today_str,
+                        slot_label=SNAPSHOT_SLOT_LABEL,
+                        slot_dt=_hyb_today_slot,
+                        force=False,
+                    )
+                if res_cap.get("skipped"):
+                    if res_cap.get("reason") == "already_captured":
+                        st.info(
+                            "Bugünün 09:30 GÖP (D+1) tahmini zaten veritabanında kilitli (güncellenmez)."
+                        )
+                    elif res_cap.get("reason") == "lock_active":
+                        st.warning(
+                            "⏳ Başka bir 09:30 GÖP kaydı şu anda çalışıyor; lütfen birkaç dakika sonra tekrar deneyin."
+                        )
+                    else:
+                        st.info(f"Kayıt atlandı: {res_cap}")
+                elif res_cap.get("status") == "OK":
+                    st.success(
+                        f"✅ {res_cap['run_date']} {res_cap['run_slot']} Günlük GÖP (D+1) kaydı kaydedildi "
+                        f"({res_cap['plants_count']} santral)."
+                    )
+                    st.rerun()
+                elif res_cap.get("status") == "PARTIAL":
+                    st.warning(
+                        f"⚠️ {res_cap['run_date']} {res_cap['run_slot']} kaydı kısmi tamamlandı "
+                        f"({res_cap['plants_count']} santral). Eksik santraller için butona tekrar basabilirsiniz; "
+                        "mevcut kilitli kayıtlar değiştirilmez."
+                    )
+                else:
+                    st.warning(f"Kayıt uyarısı: {res_cap}")
 
     res_eval = evaluate_6slot_snapshots(plant_id=plant_id, days_back=int(sel_days))
     hyb_sum = res_eval.get("hybrid_summary") or {}
@@ -86,9 +127,9 @@ def render_hybrid_verification_tab(plant_id: str, days_back: int = 30) -> None:
 
     if not hyb_sum.get("has_hybrid_snapshots"):
         st.info(
-            "ℹ️ **Henüz hibrit GES kolonlu 4 saatlik snapshot kaydı birikmedi.** "
+            "ℹ️ **Henüz hibrit GES kolonlu Günlük 09:30 GÖP (D+1) kaydı birikmedi.** "
             "Yeni şema artık aktif — ilk hibrit kaydı hemen oluşturmak için sağ üstteki "
-            "**🔄 Hibrit Slotu Şimdi Kaydet** butonuna basabilir veya sıradaki 4 saatlik sabit slotu bekleyebilirsiniz. "
+            "**🔄 Hibrit Slotu Şimdi Kaydet** butonuna basabilir veya sıradaki **09:30 GÖP (D+1)** çekimini bekleyebilirsiniz. "
             "Veriler biriktikçe aşağıdaki 2. katman Snapshot Solar MOS matrisi otomatik olarak devreye girecektir."
         )
     else:
@@ -247,9 +288,12 @@ def render_hybrid_verification_tab(plant_id: str, days_back: int = 30) -> None:
                 fig.update_yaxes(title_text="Toplam (MWh)", row=2, col=1)
                 st.plotly_chart(fig, width="stretch")
 
-        # ── 6 SLOT HİBRİT KARNE ──
+        # ── HİBRİT KARNE (Günlük 09:30 GÖP D+1 + Eski 4 Saatlik Arşiv Slotları) ──
         if hyb_score is not None and not hyb_score.empty:
-            st.markdown("#### 📊 6 Sabit Slot Hibrit Başarı Karnesi (RES + Kısıntısız GES + Hibrit Toplam)")
+            st.markdown(
+                "#### 📊 Hibrit Başarı Karnesi — Günlük 09:30 GÖP (D+1) & Eski 4 Saatlik Arşiv "
+                "(RES + Kısıntısız GES + Hibrit Toplam)"
+            )
             st.dataframe(
                 hyb_score.style.format(
                     {

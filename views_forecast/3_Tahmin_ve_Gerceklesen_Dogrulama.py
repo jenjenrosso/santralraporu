@@ -32,7 +32,7 @@ def render(**kwargs):
     from services.solar_forecast_service import is_saros_plant
 
     val_tabs = [
-        "⏱️ 4 Saatlik Sabit Tahmin Karnesi (24s)",
+        "📅 Günlük 09:30 GÖP (D+1) Tahmin vs. Gerçekleşen",
     ]
     if is_saros_plant(plant_id):
         val_tabs.append("☀️ Hibrit (RES + GES) Doğrulama & GES Kalibrasyonu")
@@ -41,7 +41,7 @@ def render(**kwargs):
     if st.session_state.get("fc_val_active_tab") not in val_tabs:
         st.session_state["fc_val_active_tab"] = val_tabs[0]
     active_val_tab = render_horizontal_tabs(val_tabs, key="fc_val_active_tab")
-    if active_val_tab == "⏱️ 4 Saatlik Sabit Tahmin Karnesi (24s)":
+    if active_val_tab == "📅 Günlük 09:30 GÖP (D+1) Tahmin vs. Gerçekleşen":
         from views_forecast.components.tab_snapshot_verification import render_6slot_snapshot_verification_tab
         render_6slot_snapshot_verification_tab(plant_id=plant_id)
         return
