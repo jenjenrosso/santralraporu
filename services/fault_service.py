@@ -8,31 +8,15 @@ Türbin arıza ve anomalilerinin (Güç eğrisi sapması, Yaw sapması, Kanat pi
 
 import logging
 from typing import Dict, Any, List, Optional, Tuple
-import pandas as pd
-from services.fault.detection import detect_consolidated_anomalies
 from services.fault.diagnosis import classify_anomaly_severity, compute_fault_diagnosis_summary
 from services.fault.action_creator import create_fault_action_item
-from services.fault.notification import send_fault_notification
 
 
 logger = logging.getLogger(__name__)
 
 
 class FaultService:
-    """Anomali tespit, teşhis ve bildirim pipeline servisi."""
-
-    @staticmethod
-    def detect_faults(
-        df_scada: pd.DataFrame,
-        curves_dict: Optional[Dict[str, Any]] = None,
-        mapping_dict: Optional[Dict[str, str]] = None
-    ) -> Dict[str, Any]:
-        """SCADA verisi üzerinde tüm kural tabanlı anomali algoritmalarını çalıştırır."""
-        return detect_consolidated_anomalies(
-            df_scada=df_scada,
-            curves_dict=curves_dict,
-            mapping_dict=mapping_dict
-        )
+    """Anomali teşhis ve aksiyon oluşturma servisi."""
 
     @staticmethod
     def classify_severity(
@@ -100,19 +84,6 @@ class FaultService:
             deviation_desc=f"%{deviation_pct:.1f}",
             notes=notes,
             created_by=created_by
-        )
-
-    @staticmethod
-    def notify_fault(
-        plant_name: str,
-        action_card: Dict[str, Any],
-        recipients: Optional[List[str]] = None
-    ) -> bool:
-        """Kritik arıza/anomali tespit bildirim e-postasını gönderir."""
-        return send_fault_notification(
-            plant_name=plant_name,
-            action_card=action_card,
-            recipients=recipients
         )
 
 

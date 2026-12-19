@@ -17,7 +17,7 @@ Saros Hibrit GES (Güneş Enerji Santrali) Fizik Tabanlı Tahmin & Potansiyel Se
         1) Toplam Üretim (RES+GES) < 110 MW (143.5 MW tavanından uzak),
         2) Resmi YAT/Curtailment/SKA penceresi DIŞINDA,
         3) Güneşli & açık saatler (GTI >= 250 W/m², Bulut <= %30),
-        4) Üst sağlıklı çeyrek/medyan (Q75, fiziksel [0.72, 0.90] sınırında).
+        4) Yansız medyan (Q50, fiziksel [0.70, 0.94] sınırında).
 """
 from __future__ import annotations
 
