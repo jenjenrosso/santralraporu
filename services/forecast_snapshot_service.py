@@ -1,13 +1,15 @@
 """
-4 Saatlik Sabit Tahmin Anlık Görüntü (Snapshot) Servisi ve 24 Saat Sonrası Doğrulama Motoru
+Günlük 09:30 Sabit Tahmin Anlık Görüntü (Snapshot) Servisi ve D+1 GÖP Doğrulama Motoru
 =========================================================================================
-- Duvar saatine kilitli 6 sabit slot: 00:00, 04:00, 08:00, 12:00, 16:00, 20:00.
-- Sunucu auto-restart alsa dahi sayaç kaymaz; bir sonraki sabit duvar saatini bekler
-  ve aynı (run_date, run_slot) SQLite UNIQUE kısıtıyla mükerrer çekimi engeller.
-- Her koşuda tüm santraller için Üretim Tahmini v2 (24 saatlik pencere: 0..24 sa) dondurulur.
+- Günde 1 kez, İstanbul saati 09:30'da tek sabit slot: "09:30".
+- 09:30 koşusu ERTESİ GÜN (D+1) 00:00:00–23:00:00 arası tam 24 saatlik GÖP tahminini
+  (RES v2 + Saros Hibrit GES + rüzgâr hızı + rüzgâr yönü + sıcaklık) dondurur.
+- Yazılan satırlar DEĞİŞMEZDİR (INSERT OR IGNORE); günün 09:30 kaydı OK ise bir daha
+  Open-Meteo'ya çıkılmaz (24 saat kota kilidi).
+- Eski 00:00..20:00 arşiv satırları silinmez, doğrulamada bozulmadan hesaplanır.
 - Kullanım:
     python -m services.forecast_snapshot_service --daemon   # Sürekli arka plan zamanlayıcı
-    python -m services.forecast_snapshot_service --once     # Geçerli slotu kontrol et ve çık
+    python -m services.forecast_snapshot_service --once     # Bugünün 09:30 slotunu kontrol et ve çık
 """
 from __future__ import annotations
 
@@ -39,7 +41,13 @@ from repositories.forecast_snapshot_repo import (
 
 logger = logging.getLogger("ForecastSnapshotService")
 
+# Günlük tek slot (İstanbul saati 09:30) — D+1 00:00..23:00 GÖP penceresi
+SNAPSHOT_SLOT_HOUR: int = 9
+SNAPSHOT_SLOT_MINUTE: int = 30
+SNAPSHOT_SLOT_LABEL: str = "09:30"
+# Arşivdeki eski 6 slot (00..20) doğrulama karnesinde bozulmadan gösterilmeye devam eder
 SNAPSHOT_SLOT_HOURS: Tuple[int, ...] = (0, 4, 8, 12, 16, 20)
+SNAPSHOT_SLOT_LABELS: Tuple[str, ...] = (SNAPSHOT_SLOT_LABEL,) + tuple(f"{h:02d}:00" for h in SNAPSHOT_SLOT_HOURS)
 LOCK_FILE = PROJECT_ROOT / "data" / "ortak" / ".forecast_snapshot.lock"
 HEARTBEAT_FILE = PROJECT_ROOT / "data" / "ortak" / "forecast_snapshot_heartbeat.json"
 
@@ -81,23 +89,49 @@ def is_snapshot_daemon_alive(max_age_seconds: int = 180) -> bool:
         return False
 
 
+def _today_snapshot_slot_dt(now: Optional[datetime.datetime] = None) -> datetime.datetime:
+    """Verilen anın günündeki 09:30 slot zamanını döner."""
+    now_dt = now or datetime.datetime.now()
+    return now_dt.replace(
+        hour=SNAPSHOT_SLOT_HOUR,
+        minute=SNAPSHOT_SLOT_MINUTE,
+        second=0,
+        microsecond=0,
+    )
+
+
 def get_latest_snapshot_slot(
     now: Optional[datetime.datetime] = None,
 ) -> Tuple[str, str, datetime.datetime]:
-    """İçinde bulunduğumuz en son geçmiş 4 saatlik sabit slotu döndürür (run_date, 'HH:MM', slot_dt)."""
-    now_dt = (now or datetime.datetime.now()).replace(second=0, microsecond=0)
-    slot_hour = (now_dt.hour // 4) * 4
-    slot_dt = now_dt.replace(hour=slot_hour, minute=0, second=0, microsecond=0)
-    return slot_dt.strftime("%Y-%m-%d"), f"{slot_hour:02d}:00", slot_dt
+    """İçinde bulunduğumuz en son 09:30 slotunu döndürür (run_date, '09:30', slot_dt).
+
+    now >= bugün 09:30 → (bugün, '09:30', bugün 09:30)
+    now <  bugün 09:30 → (dün,  '09:30', dün  09:30)
+    """
+    now_dt = now or datetime.datetime.now()
+    today_slot = _today_snapshot_slot_dt(now_dt)
+    if now_dt >= today_slot:
+        slot_dt = today_slot
+    else:
+        slot_dt = today_slot - datetime.timedelta(days=1)
+    return slot_dt.strftime("%Y-%m-%d"), SNAPSHOT_SLOT_LABEL, slot_dt
 
 
 def get_next_snapshot_slot(
     now: Optional[datetime.datetime] = None,
 ) -> Tuple[str, str, datetime.datetime]:
-    """Bir sonraki 4 saatlik sabit slotu döndürür (run_date, 'HH:MM', slot_dt)."""
-    _, _, cur_slot_dt = get_latest_snapshot_slot(now)
-    next_dt = cur_slot_dt + datetime.timedelta(hours=4)
-    return next_dt.strftime("%Y-%m-%d"), next_dt.strftime("%H:%M"), next_dt
+    """Bir sonraki 09:30 slotunu döndürür (run_date, '09:30', slot_dt).
+
+    now <  bugün 09:30 → (bugün, '09:30', bugün 09:30)
+    aksi halde          → (yarın, '09:30', yarın 09:30)
+    """
+    now_dt = now or datetime.datetime.now()
+    today_slot = _today_snapshot_slot_dt(now_dt)
+    if now_dt < today_slot:
+        next_dt = today_slot
+    else:
+        next_dt = today_slot + datetime.timedelta(days=1)
+    return next_dt.strftime("%Y-%m-%d"), SNAPSHOT_SLOT_LABEL, next_dt
 
 
 def _resolve_plant_turbines(plant_id: str, mapping: dict, df_ratios: pd.DataFrame) -> List[str]:
@@ -128,8 +162,10 @@ def compute_plant_24h_snapshot(
     curves: Optional[dict] = None,
 ) -> List[Dict[str, Any]]:
     """
-    Tek bir santral için `slot_dt` anından itibaren [0..24] saatlik (25 nokta: t+0 .. t+24)
-    Üretim Tahmini v2 tahminlerini headless hesaplar.
+    Tek bir santral için `slot_dt` gününden sonraki GÖP günü (D+1 00:00..23:00, tam 24 saat)
+    Üretim Tahmini v2 + rüzgâr yönü + sıcaklık (+ Saros'ta hibrit GES) tahminlerini headless hesaplar.
+
+    09:30 slotu için horizon 15..38 saat aralığındadır (D+1 00:00 → 15s, D+1 23:00 → 38s).
     """
     from utils.config_manager import config as plant_cfg
     from loaders.metadata_loader import load_power_curve_master
@@ -147,7 +183,12 @@ def compute_plant_24h_snapshot(
     if lat is None or lon is None or not (math.isfinite(float(lat)) and math.isfinite(float(lon))):
         return []
 
-    df_raw = fetch_advanced_weather_forecast(float(lat), float(lon), days=3)
+    # Tek çağrı: 7 günlük önbellek D+1 GÖP tahminini de 7 günlük UI disk önbelleğini de tazeler
+    try:
+        df_raw = fetch_advanced_weather_forecast(float(lat), float(lon), days=7, force_refresh=True)
+    except TypeError:
+        # Geriye dönük uyumluluk (force_refresh parametresi olmayan test/çağrı sarmalayıcıları)
+        df_raw = fetch_advanced_weather_forecast(float(lat), float(lon), days=7)
     if df_raw is None or df_raw.empty:
         return []
 
@@ -194,17 +235,37 @@ def compute_plant_24h_snapshot(
     )
 
     slot_ts = pd.Timestamp(slot_dt).floor("h")
-    end_ts = slot_ts + pd.Timedelta(hours=24)
+    # D+1 tam GÖP günü: ertesi gün 00:00:00 – 23:00:00 (24 saat)
+    target_day = pd.Timestamp(slot_dt).normalize() + pd.Timedelta(days=1)
+    win_start = target_day
+    win_end = target_day + pd.Timedelta(hours=23)
 
     df_v2 = df_v2.copy()
     df_v2["time"] = pd.to_datetime(df_v2["time"], errors="coerce").dt.floor("h")
-    df_v2["wind_speed_100m"] = pd.to_numeric(df_fc["wind_speed_100m"], errors="coerce").fillna(0.0).values
-    df_win = df_v2[(df_v2["time"] >= slot_ts) & (df_v2["time"] <= end_ts)].dropna(subset=["time"]).copy()
+    if len(df_fc) == len(df_v2):
+        df_v2["wind_speed_100m"] = pd.to_numeric(df_fc["wind_speed_100m"], errors="coerce").fillna(0.0).values
+        if "wind_direction_100m" in df_fc.columns:
+            df_v2["wind_direction_100m"] = pd.to_numeric(df_fc["wind_direction_100m"], errors="coerce").values
+        else:
+            df_v2["wind_direction_100m"] = np.nan
+        if "temperature_2m" in df_fc.columns:
+            df_v2["temp_c"] = pd.to_numeric(df_fc["temperature_2m"], errors="coerce").values
+        elif "temp_c" in df_fc.columns:
+            df_v2["temp_c"] = pd.to_numeric(df_fc["temp_c"], errors="coerce").values
+        else:
+            df_v2["temp_c"] = np.nan
+    else:
+        df_v2["wind_speed_100m"] = pd.to_numeric(df_fc["wind_speed_100m"], errors="coerce").fillna(0.0).values
+        if "wind_direction_100m" not in df_v2.columns:
+            df_v2["wind_direction_100m"] = np.nan
+        if "temp_c" not in df_v2.columns:
+            df_v2["temp_c"] = np.nan
+    df_win = df_v2[(df_v2["time"] >= win_start) & (df_v2["time"] <= win_end)].dropna(subset=["time"]).copy()
     if df_win.empty:
         return []
 
     # Saros gibi hibrit santrallerde RES (v2) ile birlikte GES (Saf + Verilebilir + Kırpılan)
-    # ve Hibrit Toplam tahminini de aynı 4 saatlik slotta dondur (diğer 9 santrale 0 ek yük).
+    # ve Hibrit Toplam tahminini de aynı D+1 00:00..23:00 penceresinde dondur (diğer 9 santrale 0 ek yük).
     ges_by_ts: Dict[pd.Timestamp, Dict[str, Any]] = {}
     ges_pr_used: Optional[float] = None
     try:
@@ -217,7 +278,12 @@ def compute_plant_24h_snapshot(
         )
 
         if is_saros_plant(plant_id):
-            df_ges, cal_ges = fetch_saros_ges_forecast(days=3, tilt_deg=DEFAULT_TILT_DEG, apply_snapshot_mos=True)
+            try:
+                df_ges, cal_ges = fetch_saros_ges_forecast(
+                    days=7, tilt_deg=DEFAULT_TILT_DEG, apply_snapshot_mos=True, force_refresh=True
+                )
+            except TypeError:
+                df_ges, cal_ges = fetch_saros_ges_forecast(days=7, tilt_deg=DEFAULT_TILT_DEG, apply_snapshot_mos=True)
             ges_pr_used = float(cal_ges.get("pr")) if isinstance(cal_ges, dict) and cal_ges.get("pr") is not None else None
             if df_ges is not None and not df_ges.empty:
                 dg = df_ges.copy()
@@ -257,19 +323,28 @@ def compute_plant_24h_snapshot(
     for _, r in df_win.iterrows():
         t_ts = pd.Timestamp(r["time"])
         h_diff = int(round((t_ts - slot_ts).total_seconds() / 3600.0))
+        wd_val = r.get("wind_direction_100m", np.nan)
+        temp_val = r.get("temp_c", np.nan)
         rec: Dict[str, Any] = {
             "target_ts": t_ts.strftime("%Y-%m-%d %H:00:00"),
             "horizon_hours": h_diff,
             "pred_v2_mwh": float(r["V2_Realistic_MWh"]),
             "pred_v1_mwh": float(r["V1_Catalog_MWh"]),
             "wind_speed_100m": float(r["wind_speed_100m"]),
+            "wind_direction_100m": float(wd_val) if pd.notna(wd_val) else None,
             "calibrated_wind_ms": float(r.get("calibrated_wind_speed", 0.0)),
             "icing_risk_pct": float(r.get("icing_risk_pct", 0.0)),
+            "temp_c": float(temp_val) if pd.notna(temp_val) else None,
             "model_source": "open_meteo_default",
         }
         g_info = ges_by_ts.get(t_ts)
         if g_info:
-            rec.update(g_info)
+            g_extra = dict(g_info)
+            g_temp = g_extra.pop("temp_c", None)
+            rec.update(g_extra)
+            # GES satırı temp_c'yi yalnızca RES sıcaklığı boşsa doldurur
+            if (rec.get("temp_c") is None) and g_temp is not None and pd.notna(g_temp):
+                rec["temp_c"] = float(g_temp)
         rows.append(rec)
     return rows
 
@@ -282,13 +357,18 @@ def capture_all_plants_snapshot(
     db_path: Optional[Path] = None,
 ) -> Dict[str, Any]:
     """
-    Belirtilen sabit 4 saatlik slot için (varsayılan: en son geçmiş slot) tüm santrallerin
-    24 saatlik tahmin anlık görüntüsünü SQLite'a kaydeder.
+    Belirtilen 09:30 slotu (varsayılan: en son 09:30) için tüm santrallerin D+1 GÖP
+    tahmin anlık görüntüsünü SQLite'a kaydeder.
+
+    `force` geriye dönük uyumluluk için korunur; ancak INSERT OR IGNORE kilidi nedeniyle
+    mevcut tahmin satırlarının üzerine asla yazılmaz. Slot zaten OK ise Open-Meteo'ya
+    hiç istek atılmadan `skipped=True, reason="already_captured"` döner.
     """
     if slot_date is None or slot_label is None or slot_dt is None:
         slot_date, slot_label, slot_dt = get_latest_snapshot_slot()
 
-    if not force and has_snapshot_run(slot_date, slot_label, db_path=db_path):
+    # OK olan slot için (force dahil) tekrar dış istek atılmaz — 24 saat kota kilidi
+    if has_snapshot_run(slot_date, slot_label, db_path=db_path):
         return {
             "skipped": True,
             "reason": "already_captured",
@@ -496,6 +576,7 @@ def evaluate_6slot_snapshots(
         "point_24h": pd.DataFrame(),
         "window_24h": pd.DataFrame(),
         "slot_scorecard": pd.DataFrame(),
+        "gop_d1_daily": pd.DataFrame(),
         "is_hybrid_plant": is_hybrid,
         "hybrid_summary": {"has_hybrid_snapshots": False},
         "hybrid_scorecard": pd.DataFrame(),
@@ -524,8 +605,14 @@ def evaluate_6slot_snapshots(
     except Exception:
         df_snaps["YAT_Saati"] = False
 
-    # 0) Tüm saatlik ufuk detayı (horizon 0..24 — koşu bazlı saat saat inceleme için)
+    # 0) Tüm saatlik ufuk detayı (koşu bazlı saat saat inceleme için)
+    for _col in ("wind_direction_100m", "temp_c", "wind_speed_100m", "calibrated_wind_ms"):
+        if _col not in df_snaps.columns:
+            df_snaps[_col] = np.nan
     df_all = df_snaps.copy()
+    df_all["target_date"] = df_all["target_dt"].dt.strftime("%Y-%m-%d")
+    df_all["target_hour"] = df_all["target_dt"].dt.hour
+    df_all["Is_YAT"] = df_all["YAT_Saati"].astype(bool)
     if not df_act.empty and not df_all.empty:
         df_all = pd.merge(df_all, df_act, left_on="target_dt", right_on="Hourly_Time", how="left")
     else:
@@ -549,6 +636,7 @@ def evaluate_6slot_snapshots(
 
     if not df_all.empty:
         df_all["Diff_RES_MWh"] = df_all["pred_v2_mwh"] - df_all["Actual_MWh"]
+        df_all["Abs_Err_RES_MWh"] = df_all["Diff_RES_MWh"].abs()
         if "pred_hybrid_mwh" in df_all.columns:
             df_all["Diff_Hybrid_MWh"] = pd.to_numeric(df_all["pred_hybrid_mwh"], errors="coerce") - df_all["EPIAS_Total_MWh"]
         else:
@@ -588,8 +676,16 @@ def evaluate_6slot_snapshots(
             np.nan,
         )
 
-    # 2) 24 saatlik pencere doğrulaması (horizon 1..24 toplam MWh)
-    df_w = df_snaps[(df_snaps["horizon_hours"] >= 1) & (df_snaps["horizon_hours"] <= 24)].copy()
+    # 2) 24 saatlik pencere doğrulaması
+    #    - 09:30 günlük koşusu: D+1 00:00..23:00 tam GÖP günü (horizon 15..38, <=24 filtresi YOK)
+    #    - Eski 00:00..20:00 arşiv slotları: horizon 1..24 filtresi aynen korunur
+    _is_d1_run = df_snaps["run_slot"].astype(str) == SNAPSHOT_SLOT_LABEL
+    _w_mask = _is_d1_run | (
+        (df_snaps["horizon_hours"] >= 1) & (df_snaps["horizon_hours"] <= 24)
+    )
+    df_w = df_snaps[_w_mask].copy()
+    if not df_w.empty:
+        df_w["target_date"] = df_w["target_dt"].dt.strftime("%Y-%m-%d")
     if not df_act.empty and not df_w.empty:
         df_w = pd.merge(df_w, df_act, left_on="target_dt", right_on="Hourly_Time", how="left")
     else:
@@ -621,6 +717,7 @@ def evaluate_6slot_snapshots(
             win_summary = (
                 _dfw.groupby(["run_date", "run_slot", "run_ts"], as_index=False)
                 .agg(
+                    target_date=("target_date", "min"),
                     Pred_24h_MWh=("_pred_m", "sum"),
                     Pred_24h_RES_All_MWh=("pred_v2_mwh", "sum"),
                     Pred_24h_GES_Exp_MWh=("_pred_ges_exp", lambda s: float(s.sum()) if s.notna().any() else np.nan),
@@ -637,6 +734,7 @@ def evaluate_6slot_snapshots(
             win_summary = (
                 _dfw.groupby(["run_date", "run_slot", "run_ts"], as_index=False)
                 .agg(
+                    target_date=("target_date", "min"),
                     Pred_24h_MWh=("_pred_m", "sum"),
                     Pred_24h_RES_All_MWh=("pred_v2_mwh", "sum"),
                     Actual_24h_MWh=("Actual_MWh", lambda s: float(s.sum()) if s.notna().sum() >= 12 else np.nan),
@@ -653,10 +751,9 @@ def evaluate_6slot_snapshots(
     else:
         win_summary = pd.DataFrame()
 
-    # 3) 6 Slot Doğruluk Karnesi (Enerji-Ağırlıklı Gerçekleşme + YAT Hariç MAE/NMAE)
+    # 3) Slot Doğruluk Karnesi (09:30 günlük + arşivdeki eski 00..20 slotları)
     score_rows: List[Dict[str, Any]] = []
-    for h in SNAPSHOT_SLOT_HOURS:
-        sl = f"{h:02d}:00"
+    for sl in SNAPSHOT_SLOT_LABELS:
         sub_p = df_24[(df_24["run_slot"] == sl) & df_24["Actual_MWh"].notna()] if not df_24.empty else pd.DataFrame()
         sub_p_ny = sub_p.loc[~sub_p["YAT_Saati"]] if not sub_p.empty else pd.DataFrame()
         sub_w = win_summary[(win_summary["run_slot"] == sl) & win_summary["Actual_24h_MWh"].notna()] if not win_summary.empty else pd.DataFrame()
@@ -766,10 +863,9 @@ def evaluate_6slot_snapshots(
                 "hybrid_nmae_noyat_pct": round((hyb_mae_ny / SAROS_HYBRID_LICENSE_MW) * 100.0, 2) if pd.notna(hyb_mae_ny) else np.nan,
             }
 
-            # 6 Slot bazlı Hibrit karne
+            # Slot bazlı Hibrit karne (09:30 günlük + eski 00..20 arşivi)
             h_slot_rows = []
-            for h_sl in SNAPSHOT_SLOT_HOURS:
-                sl = f"{h_sl:02d}:00"
+            for sl in SNAPSHOT_SLOT_LABELS:
                 s_all = hyb_all[(hyb_all["run_slot"] == sl) & hyb_all["Actual_Hybrid_MWh"].notna()]
                 s_ny = s_all.loc[~s_all["YAT_Saati"]]
                 s_cg = s_all.loc[s_all["is_unclipped_ges"]]
@@ -793,6 +889,68 @@ def evaluate_6slot_snapshots(
                 )
             hybrid_scorecard = pd.DataFrame(h_slot_rows)
 
+    # 5) GÖP D+1 Günlük Özet — yalnızca günlük 09:30 koşuları (D+1 00:00..23:00 tam gün)
+    gop_d1_daily = pd.DataFrame()
+    _d1_all = (
+        df_all[df_all["run_slot"].astype(str) == SNAPSHOT_SLOT_LABEL].copy()
+        if not df_all.empty
+        else pd.DataFrame()
+    )
+    if not _d1_all.empty:
+        _d1_all["_pred_w"] = _d1_all["pred_v2_mwh"].where(_d1_all["Actual_MWh"].notna(), 0.0)
+        _d1_agg: Dict[str, Any] = {
+            "Pred_D1_MWh": ("pred_v2_mwh", "sum"),
+            "Pred_D1_Matched_MWh": ("_pred_w", "sum"),
+            "Actual_D1_MWh": ("Actual_MWh", lambda s: float(s.sum()) if s.notna().sum() >= 12 else np.nan),
+            "EPIAS_Wind_D1_MWh": ("EPIAS_Wind_MWh", lambda s: float(s.sum()) if s.notna().sum() >= 12 else np.nan),
+            "EPIAS_Solar_D1_MWh": ("EPIAS_Solar_MWh", lambda s: float(s.sum()) if s.notna().sum() >= 12 else np.nan),
+            "EPIAS_Total_D1_MWh": ("EPIAS_Total_MWh", lambda s: float(s.sum()) if s.notna().sum() >= 12 else np.nan),
+            "Matched_Hours": ("Actual_MWh", lambda s: int(s.notna().sum())),
+            "Total_Hours": ("pred_v2_mwh", "count"),
+            "MAE_D1_MWh": ("Abs_Err_RES_MWh", "mean"),
+        }
+        if "pred_hybrid_mwh" in _d1_all.columns and _d1_all["pred_hybrid_mwh"].notna().any():
+            _d1_all["_pred_hyb"] = pd.to_numeric(_d1_all["pred_hybrid_mwh"], errors="coerce")
+            _d1_all["_pred_ges"] = pd.to_numeric(_d1_all.get("pred_ges_export_mwh"), errors="coerce")
+            _d1_all["_hyb_abs_err"] = (
+                _d1_all["_pred_hyb"] - pd.to_numeric(_d1_all.get("EPIAS_Total_MWh"), errors="coerce")
+            ).abs()
+            _d1_agg["Pred_D1_Hybrid_MWh"] = ("_pred_hyb", "sum")
+            _d1_agg["Pred_D1_GES_Exp_MWh"] = ("_pred_ges", lambda s: float(s.sum()) if s.notna().any() else np.nan)
+            _d1_agg["MAE_Hybrid_D1_MWh"] = ("_hyb_abs_err", "mean")
+        gop_d1_daily = (
+            _d1_all.groupby(["run_date", "run_slot", "target_date"], as_index=False)
+            .agg(**_d1_agg)
+            .sort_values(["target_date", "run_date"], ascending=[False, False])
+        )
+        gop_d1_daily["Diff_D1_MWh"] = gop_d1_daily["Pred_D1_MWh"] - gop_d1_daily["Actual_D1_MWh"]
+        gop_d1_daily["Accuracy_D1_Pct"] = np.where(
+            gop_d1_daily["Actual_D1_MWh"] > 0.1,
+            np.maximum(
+                0.0,
+                100.0 - (gop_d1_daily["Diff_D1_MWh"].abs() / gop_d1_daily["Actual_D1_MWh"] * 100.0),
+            ),
+            np.nan,
+        )
+        if "Pred_D1_Hybrid_MWh" in gop_d1_daily.columns:
+            gop_d1_daily["Diff_Hybrid_D1_MWh"] = (
+                pd.to_numeric(gop_d1_daily["Pred_D1_Hybrid_MWh"], errors="coerce")
+                - pd.to_numeric(gop_d1_daily["EPIAS_Total_D1_MWh"], errors="coerce")
+            )
+            gop_d1_daily["Accuracy_Hybrid_D1_Pct"] = np.where(
+                pd.to_numeric(gop_d1_daily["EPIAS_Total_D1_MWh"], errors="coerce") > 0.1,
+                np.maximum(
+                    0.0,
+                    100.0
+                    - (
+                        gop_d1_daily["Diff_Hybrid_D1_MWh"].abs()
+                        / pd.to_numeric(gop_d1_daily["EPIAS_Total_D1_MWh"], errors="coerce")
+                        * 100.0
+                    ),
+                ),
+                np.nan,
+            )
+
     return {
         "snapshots": df_snaps,
         "hourly_all": df_all,
@@ -800,6 +958,7 @@ def evaluate_6slot_snapshots(
         "point_24h": df_24.sort_values(["run_date", "run_slot"], ascending=[False, False]) if not df_24.empty else df_24,
         "window_24h": win_summary,
         "slot_scorecard": pd.DataFrame(score_rows),
+        "gop_d1_daily": gop_d1_daily,
         "is_hybrid_plant": is_hybrid,
         "hybrid_summary": hybrid_summary,
         "hybrid_scorecard": hybrid_scorecard,
@@ -809,8 +968,10 @@ def evaluate_6slot_snapshots(
 
 def run_snapshot_daemon() -> None:
     """
-    Duvar saatine kilitli (00:00, 04:00, 08:00, 12:00, 16:00, 20:00) arka plan döngüsü.
-    Auto-restart sonrası mevcut slot kaydedilmemişse hemen tamamlar ve sonraki sabit slota uyur.
+    Günde 1 kez 09:30 (bugün) slotuna kilitli arka plan döngüsü.
+    Yalnızca now >= bugün 09:30 olduğunda ve bugünün 09:30 kaydı OK değilse çeker;
+    09:30 öncesi geçmiş güne sahte çekim yapmaz. Auto-restart sonrası bugünün slotu
+    kaydedilmemişse tamamlar ve sonraki 09:30 slotuna uyur.
     """
     log_dir = PROJECT_ROOT / "logs"
     log_dir.mkdir(parents=True, exist_ok=True)
@@ -824,34 +985,37 @@ def run_snapshot_daemon() -> None:
             ],
         )
 
-    logger.info("Forecast Snapshot Daemon başlatıldı (Slotlar: 00:00, 04:00, 08:00, 12:00, 16:00, 20:00).")
+    logger.info("Forecast Snapshot Daemon başlatıldı (Günlük slot: 09:30 — D+1 GÖP 00:00..23:00).")
     last_attempt_slot: Optional[str] = None
     last_attempt_mono: float = 0.0
 
     while True:
         try:
             now_dt = datetime.datetime.now()
-            cur_date, cur_slot, cur_slot_dt = get_latest_snapshot_slot(now_dt)
-            _, _, next_slot_dt = get_next_snapshot_slot(now_dt)
-            slot_key = f"{cur_date}_{cur_slot}"
+            today_slot_dt = _today_snapshot_slot_dt(now_dt)
+            today_date = now_dt.strftime("%Y-%m-%d")
+            next_slot_dt = get_next_snapshot_slot(now_dt)[2]
+            last_slot_label = f"{today_date} {SNAPSHOT_SLOT_LABEL}"
 
-            already_ok = has_snapshot_run(cur_date, cur_slot)
-            cooldown_ok = (last_attempt_slot != slot_key) or ((time.monotonic() - last_attempt_mono) >= 600.0)
+            # 09:30 öncesi: bugünün slotu henüz gelmedi → dünün slotunu sahte çekme
+            if now_dt >= today_slot_dt:
+                slot_key = f"{today_date}_{SNAPSHOT_SLOT_LABEL}"
+                already_ok = has_snapshot_run(today_date, SNAPSHOT_SLOT_LABEL)
+                cooldown_ok = (last_attempt_slot != slot_key) or ((time.monotonic() - last_attempt_mono) >= 600.0)
 
-            if not already_ok and cooldown_ok:
-                logger.info("Sabit slot yakalandı/telafi ediliyor: %s %s", cur_date, cur_slot)
-                last_attempt_slot = slot_key
-                last_attempt_mono = time.monotonic()
-                res = capture_all_plants_snapshot(
-                    slot_date=cur_date,
-                    slot_label=cur_slot,
-                    slot_dt=cur_slot_dt,
-                    force=False,
-                )
-                logger.info("Slot sonucu: %s", res)
+                if not already_ok and cooldown_ok:
+                    logger.info("Günlük 09:30 slotu yakalandı/telafi ediliyor: %s %s", today_date, SNAPSHOT_SLOT_LABEL)
+                    last_attempt_slot = slot_key
+                    last_attempt_mono = time.monotonic()
+                    res = capture_all_plants_snapshot(
+                        slot_date=today_date,
+                        slot_label=SNAPSHOT_SLOT_LABEL,
+                        slot_dt=today_slot_dt,
+                        force=False,
+                    )
+                    logger.info("Slot sonucu: %s", res)
 
-            _, _, next_slot_dt = get_next_snapshot_slot()
-            _write_heartbeat(next_slot_dt, {"last_slot": f"{cur_date} {cur_slot}"})
+            _write_heartbeat(next_slot_dt, {"last_slot": last_slot_label})
             rem_sec = max(1.0, (next_slot_dt - datetime.datetime.now()).total_seconds())
             # En fazla 60 sn uyuyarak saat kaymasını (sleep drift) sıfırlar
             time.sleep(min(rem_sec, 60.0))
@@ -864,16 +1028,30 @@ def run_snapshot_daemon() -> None:
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="4 Saatlik Sabit Tahmin Snapshot Zamanlayıcısı")
+    parser = argparse.ArgumentParser(description="Günlük 09:30 Sabit Tahmin Snapshot Zamanlayıcısı (D+1 GÖP)")
     parser.add_argument("--daemon", action="store_true", help="Sürekli duvar saati döngüsünü çalıştır")
-    parser.add_argument("--once", action="store_true", help="Geçerli 4 saatlik slotu tek sefer kontrol et ve çık")
-    parser.add_argument("--force", action="store_true", help="Slot zaten kayıtlı olsa da yeniden çek")
+    parser.add_argument("--once", action="store_true", help="Bugünün 09:30 slotunu tek sefer kontrol et ve çık")
+    parser.add_argument("--force", action="store_true", help="Geriye dönük uyumluluk (mevcut satırlar yine de değişmez)")
     args = parser.parse_args()
 
     if args.daemon:
         run_snapshot_daemon()
     else:
-        res = capture_all_plants_snapshot(force=bool(args.force))
+        now_dt = datetime.datetime.now()
+        today_slot_dt = _today_snapshot_slot_dt(now_dt)
+        if now_dt < today_slot_dt:
+            res = {
+                "skipped": True,
+                "reason": "before_slot",
+                "next_slot": today_slot_dt.strftime("%Y-%m-%d %H:%M"),
+            }
+        else:
+            res = capture_all_plants_snapshot(
+                slot_date=now_dt.strftime("%Y-%m-%d"),
+                slot_label=SNAPSHOT_SLOT_LABEL,
+                slot_dt=today_slot_dt,
+                force=bool(args.force),
+            )
         print(json.dumps(res, ensure_ascii=False, indent=2))
 
 

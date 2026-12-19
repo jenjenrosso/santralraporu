@@ -1,5 +1,7 @@
 import os
+import datetime
 import logging
+from typing import Optional
 import requests
 import numpy as np
 import pandas as pd
@@ -39,15 +41,86 @@ try:
 except Exception:
     LOGS_FILE = os.path.join(DATA_DIR, "forecast_logs.parquet")
 
-@safe_cache_data(ttl=1800, show_spinner=False)
-def fetch_advanced_weather_forecast(lat: float, lon: float, days: int = 7) -> pd.DataFrame:
+_FORECAST_DISK_CACHE_TTL_SEC = 86400  # 24 saat kota kilidi (günde 1 kez 09:30 çekimi)
+_FORECAST_SLOT_HOUR = 9
+_FORECAST_SLOT_MINUTE = 30
+
+
+def _slice_forecast_days(df: pd.DataFrame, days: int) -> pd.DataFrame:
+    """7 günlük disk önbelleğinden istenen `days` kadar günü (ilk günden itibaren) dilimler."""
+    if df is None or df.empty:
+        return df
+    try:
+        req_days = int(days)
+    except (TypeError, ValueError):
+        req_days = 7
+    if req_days <= 0 or req_days >= 7:
+        return df
+    if "time" in df.columns:
+        t = pd.to_datetime(df["time"], errors="coerce")
+        if t.notna().any():
+            t0 = t.min().normalize()
+            end_excl = t0 + pd.Timedelta(days=req_days)
+            out = df.loc[t < end_excl].reset_index(drop=True)
+            if not out.empty:
+                return out
+    return df.head(req_days * 24).reset_index(drop=True)
+
+
+def get_forecast_cache_path(lat: float, lon: float) -> str:
+    """Open-Meteo ileri hava tahmini disk önbellek dosyasının yolunu döner."""
+    cache_file = os.path.join(DATA_DIR, f"advanced_forecast_cache_{float(lat):.2f}_{float(lon):.2f}.parquet")
+    try:
+        from config.data_paths import oku_ortak as _dp_ortak_fc
+
+        cache_file = str(_dp_ortak_fc(f"advanced_forecast_cache_{float(lat):.2f}_{float(lon):.2f}.parquet"))
+    except Exception:
+        pass
+    return cache_file
+
+
+def get_weather_cache_fetch_time(lat: float, lon: float) -> Optional[datetime.datetime]:
+    """Diskteki hava tahmini önbelleğinin son çekim zamanını döner; ağ isteği atmaz."""
+    try:
+        cache_file = get_forecast_cache_path(lat, lon)
+        if os.path.exists(cache_file):
+            return datetime.datetime.fromtimestamp(os.path.getmtime(cache_file))
+    except Exception:
+        pass
+    return None
+
+
+def format_weather_cache_time(lat: float, lon: float) -> Optional[str]:
+    """Son hava tahmini çekim zamanını 'GG.AA.YYYY SS:DD' biçiminde döner (ağ isteği atmaz)."""
+    dt = get_weather_cache_fetch_time(lat, lon)
+    return dt.strftime("%d.%m.%Y %H:%M") if dt is not None else None
+
+
+@safe_cache_data(ttl=21600, show_spinner=False)
+def fetch_advanced_weather_forecast(
+    lat: float,
+    lon: float,
+    days: int = 7,
+    force_refresh: bool = False,
+) -> pd.DataFrame:
     """
     Fetches comprehensive multi-height hourly meteorological forecast from Open-Meteo API:
     10m, 80m, 100m, 120m, 180m wind speeds & directions, gusts, pressure, humidity, dew point and weather code.
-    Includes connection retry logic, 30-minute caching, and offline disk fallback.
+    Includes connection retry logic, 24-hour disk cache (quota lock), and offline disk fallback.
+
+    Kota kilidi (FAZ A):
+    - `force_refresh=False` iken diskteki önbellek `< 24 saat` ise Open-Meteo'ya ASLA gidilmez;
+      istenen `days` diskteki 7 günlük veriden dilimlenir.
+    - Disk önbelleği `>= 24 saat` eskiyse ve saat henüz 09:30 olmamışsa yine diskteki veri döner.
+    - `force_refresh=True` (günlük 09:30 snapshot çekimi) canlı API'yi zorlar ve 7 günlük
+      disk önbelleğini tazeler.
     """
     from urllib3.util import Retry
     from requests.adapters import HTTPAdapter
+
+    req_days = max(1, min(16, int(days or 7)))
+    # Tek dosyalık 7 günlük disk önbelleği tüm days<=7 isteklerini karşılasın
+    api_days = max(req_days, 7)
 
     hourly_vars = [
         "wind_speed_10m", "wind_speed_80m", "wind_speed_100m", "wind_speed_120m", "wind_speed_180m",
@@ -59,15 +132,10 @@ def fetch_advanced_weather_forecast(lat: float, lon: float, days: int = 7) -> pd
     url = (
         f"https://api.open-meteo.com/v1/forecast?"
         f"latitude={lat}&longitude={lon}&hourly={','.join(hourly_vars)}"
-        f"&wind_speed_unit=ms&timezone=auto&forecast_days={days}"
+        f"&wind_speed_unit=ms&timezone=auto&forecast_days={api_days}"
     )
-    cache_file = os.path.join(DATA_DIR, f"advanced_forecast_cache_{lat:.2f}_{lon:.2f}.parquet")
-    try:
-        from config.data_paths import oku_ortak as _dp_ortak_fc
-        cache_file = str(_dp_ortak_fc(f"advanced_forecast_cache_{lat:.2f}_{lon:.2f}.parquet"))
-    except Exception:
-        pass
-    
+    cache_file = get_forecast_cache_path(lat, lon)
+
     import time as _time
 
     def _read_disk_cache(warn_msg: str = None) -> pd.DataFrame:
@@ -83,13 +151,19 @@ def fetch_advanced_weather_forecast(lat: float, lon: float, days: int = 7) -> pd
                 logger.debug("sessiz gecildi [Exception/gec] fetch_advanced_weather_forecast cache: %s", ex_c)
         return pd.DataFrame()
 
-    # 1) Taze disk önbelleği (< 30 dk) varsa API kotasını harcamadan anında döndür
-    if os.path.exists(cache_file):
+    # 1) Kota kilidi: force_refresh=False iken disk önbelleği 24 saatten tazeyse
+    #    ya da henüz 09:30 olmadıysa Open-Meteo'ya hiç çıkma.
+    if (not force_refresh) and os.path.exists(cache_file):
         try:
-            if (_time.time() - os.path.getmtime(cache_file)) < 1800:
+            _age_sec = _time.time() - os.path.getmtime(cache_file)
+            _now_dt = datetime.datetime.now()
+            _before_slot = _now_dt < _now_dt.replace(
+                hour=_FORECAST_SLOT_HOUR, minute=_FORECAST_SLOT_MINUTE, second=0, microsecond=0
+            )
+            if (_age_sec < _FORECAST_DISK_CACHE_TTL_SEC) or _before_slot:
                 _fresh = _read_disk_cache()
                 if not _fresh.empty:
-                    return _fresh
+                    return _slice_forecast_days(_fresh, req_days)
         except Exception:
             pass
 
@@ -156,19 +230,19 @@ def fetch_advanced_weather_forecast(lat: float, lon: float, days: int = 7) -> pd
             except Exception as e:
                 logger.debug("sessiz gecildi [Exception/gec] fetch_advanced_weather_forecast: %s", e)
 
-            return df
+            return _slice_forecast_days(df, req_days)
         else:
             logger.warning("Open-Meteo HTTP %s yanıtı döndürdü", resp.status_code)
             _reason = "Open-Meteo günlük API istek limiti doldu" if resp.status_code == 429 else f"Open-Meteo HTTP {resp.status_code} yanıtı verdi"
             _cached_df = _read_disk_cache(f"⚠️ {_reason}; veriler son kayıtlı disk önbelleğinden gösterilmektedir.")
             if not _cached_df.empty:
-                return _cached_df
+                return _slice_forecast_days(_cached_df, req_days)
             _emit_ui_notice("error", f"{_reason} ve diskte kayıtlı önbellek bulunamadı.")
     except Exception as e:
         logger.warning("Open-Meteo API çağrısı başarısız, önbellek deneniyor: %s", e)
         _cached_df = _read_disk_cache("⚠️ Canlı meteoroloji servisi geçici olarak yanıt vermedi; veriler son başarılı önbellekten gösterilmektedir.")
         if not _cached_df.empty:
-            return _cached_df
+            return _slice_forecast_days(_cached_df, req_days)
         _emit_ui_notice("error", f"Open-Meteo API çağrısı başarısız: {e}")
     return pd.DataFrame()
 

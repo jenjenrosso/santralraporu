@@ -100,6 +100,8 @@ def test_snapshot_db_migrates_legacy_table_and_persists_hybrid_columns(tmp_path:
     assert len(df_all) == 2
     assert "pred_ges_pot_mwh" in df_all.columns
     assert "model_source" in df_all.columns
+    assert "wind_direction_100m" in df_all.columns  # FAZ A: idempotent ALTER TABLE ile eklendi
+    assert df_all["wind_direction_100m"].isna().all()  # eski kayıtta boş kalır, bozulmaz
 
     df_sol = list_solar_calibration_snapshots("9 - Saros WPP", days_back=30, db_path=db)
     assert len(df_sol) == 1

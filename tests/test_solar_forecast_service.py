@@ -94,13 +94,17 @@ def test_fetch_saros_ges_forecast_persists_disk_cache_and_recovers_on_api_error(
     assert len(df1) == 4 and cache_p.exists()
     assert c1["from_cache"] is False and c1["cache_fallback"] is False
 
-    # 3) Taze (<30 dk) çağrıda Open-Meteo hiç çağrılmaz
+    # 3) Taze (<24 saat) çağrıda Open-Meteo hiç çağrılmaz — 24 saat kota kilidi
     n_before = call_cnt["n"]
     df2, c2 = sfs.fetch_saros_ges_forecast(days=7, tilt_deg=30.0, apply_snapshot_mos=True)
     assert len(df2) == 4 and call_cnt["n"] == n_before and c2["from_cache"] is True and c2["cache_fallback"] is False
 
-    # 4) Cache 30 dk eskisin + API çöksün -> disk yedeğinden kurtarır (boş ekrana düşmez!)
-    old_t = time.time() - 3600
+    # 3b) 7 günlük disk önbelleği daha kısa istekleri (days=3) tek dosyadan karşılar; 0 HTTP
+    df2b, c2b = sfs.fetch_saros_ges_forecast(days=3, tilt_deg=30.0, apply_snapshot_mos=True)
+    assert len(df2b) == 4 and call_cnt["n"] == n_before and c2b["from_cache"] is True
+
+    # 4) Cache 24 saati aşsın + API çöksün -> disk yedeğinden kurtarır (boş ekrana düşmez!)
+    old_t = time.time() - 90000
     os.utime(cache_p, (old_t, old_t))
     df3, c3 = sfs.fetch_saros_ges_forecast(days=7, tilt_deg=30.0, apply_snapshot_mos=True)
     assert len(df3) == 4 and c3["cache_fallback"] is True and c3["cache_ts"] is not None

@@ -61,15 +61,15 @@ def get_epias_sync_minute() -> int:
 
 
 def get_meteo_interval_seconds() -> float:
-    """Open-Meteo senkronizasyon aralığı (saniye, varsayılan 6 saat)."""
+    """Open-Meteo senkronizasyon aralığı (saniye, varsayılan 24 saat — günde 1 kez)."""
     raw = (
         os.environ.get("AUTO_SYNC_METEO_INTERVAL_HOURS", "").strip()
-        or os.environ.get("AUTO_SYNC_INTERVAL_HOURS", "6").strip()
+        or os.environ.get("AUTO_SYNC_INTERVAL_HOURS", "24").strip()
     )
     try:
         hours = max(1.0, float(raw))
     except ValueError:
-        hours = 6.0
+        hours = 24.0
     return hours * 3600.0
 
 
@@ -142,7 +142,7 @@ def get_latest_epias_slot_time(now: Optional[datetime.datetime] = None) -> datet
 
 
 def get_next_meteo_sync_time(now: Optional[datetime.datetime] = None) -> datetime.datetime:
-    """Bir sonraki 6 saatlik Open-Meteo çalışma zamanını döner."""
+    """Bir sonraki Open-Meteo çalışma zamanını (varsayılan 24 saatlik periyot) döner."""
     now_dt = now or datetime.datetime.now()
     interval_sec = get_meteo_interval_seconds()
     last_dt = _read_last_source_sync_dt("open_meteo")
@@ -214,7 +214,7 @@ def get_next_epias_sync_info(now: Optional[datetime.datetime] = None) -> Dict[st
 
 
 def get_next_meteo_sync_info(now: Optional[datetime.datetime] = None) -> Dict[str, Any]:
-    """Open-Meteo 6 saatlik otomatik güncelleme geri sayım bilgisini üretir."""
+    """Open-Meteo günlük otomatik güncelleme geri sayım bilgisini üretir."""
     now_dt = now or datetime.datetime.now()
     enabled = is_auto_sync_enabled()
     next_dt = get_next_meteo_sync_time(now_dt)
@@ -311,7 +311,7 @@ def _scheduler_loop() -> None:
                 last_epias_attempt = now_mono
                 _run_sync_subprocess(["--only-epias"])
 
-            # 2) Open-Meteo — 6 saatlik periyot
+            # 2) Open-Meteo — günlük periyot (varsayılan 24 saat; günde 1 kez 09:30 çekimi)
             now_dt = datetime.datetime.now()
             now_mono = time.monotonic()
             meteo_interval = get_meteo_interval_seconds()
@@ -329,18 +329,30 @@ def _scheduler_loop() -> None:
                 last_meteo_attempt = now_mono
                 _run_sync_subprocess(["--only-meteo"])
 
-            # 2b) Yedek Güvenlik: Harici snapshot daemon çalışmıyorsa geçerli 4-saatlik slotu kontrol et
+            # 2b) Yedek Güvenlik: Harici snapshot daemon çalışmıyorsa ve now >= bugün 09:30 ise
+            #     bugünün 09:30 slotu henüz OK değilse tek çekimi tetikle (09:30 öncesi geçmiş güne çekim yok)
             try:
                 from services.forecast_snapshot_service import (
                     is_snapshot_daemon_alive,
-                    get_latest_snapshot_slot,
                     capture_all_plants_snapshot,
+                    SNAPSHOT_SLOT_HOUR,
+                    SNAPSHOT_SLOT_MINUTE,
+                    SNAPSHOT_SLOT_LABEL,
                 )
                 from repositories.forecast_snapshot_repo import has_snapshot_run
                 if not is_snapshot_daemon_alive(max_age_seconds=240):
-                    s_date, s_label, s_dt = get_latest_snapshot_slot(datetime.datetime.now())
-                    if not has_snapshot_run(s_date, s_label):
-                        capture_all_plants_snapshot(slot_date=s_date, slot_label=s_label, slot_dt=s_dt)
+                    now_snap = datetime.datetime.now()
+                    today_slot_dt = now_snap.replace(
+                        hour=SNAPSHOT_SLOT_HOUR, minute=SNAPSHOT_SLOT_MINUTE, second=0, microsecond=0
+                    )
+                    if now_snap >= today_slot_dt:
+                        s_date = now_snap.strftime("%Y-%m-%d")
+                        if not has_snapshot_run(s_date, SNAPSHOT_SLOT_LABEL):
+                            capture_all_plants_snapshot(
+                                slot_date=s_date,
+                                slot_label=SNAPSHOT_SLOT_LABEL,
+                                slot_dt=today_slot_dt,
+                            )
             except Exception as ex_snap:
                 logger.debug("Snapshot yedek kontrolü atlandı: %s", ex_snap)
 

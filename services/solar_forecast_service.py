@@ -771,16 +771,43 @@ def _write_ges_disk_cache(df_out: pd.DataFrame, path: str) -> None:
         logger.debug("Saros GES disk önbelleği yazılamadı (%s): %s", path, ex_w)
 
 
+_SAROS_GES_DISK_CACHE_TTL_SEC = 86400  # 24 saat kota kilidi (günde 1 kez 09:30 çekimi)
+
+
+def _slice_ges_days(df: pd.DataFrame, days: int) -> pd.DataFrame:
+    """7 günlük GES disk önbelleğinden istenen `days` kadar günü (ilk günden itibaren) dilimler."""
+    if df is None or df.empty:
+        return df
+    try:
+        req_days = int(days)
+    except (TypeError, ValueError):
+        req_days = 7
+    if req_days <= 0 or req_days >= 7:
+        return df
+    if "Timestamp" in df.columns:
+        t = pd.to_datetime(df["Timestamp"], errors="coerce")
+        if t.notna().any():
+            end_excl = t.min().normalize() + pd.Timedelta(days=req_days)
+            out = df.loc[t < end_excl].reset_index(drop=True)
+            if not out.empty:
+                return out
+    return df.head(req_days * 24).reset_index(drop=True)
+
+
 def fetch_saros_ges_forecast(
     days: int = 7,
     tilt_deg: float = DEFAULT_TILT_DEG,
     apply_snapshot_mos: bool = True,
+    force_refresh: bool = False,
 ) -> Tuple[pd.DataFrame, Dict[str, object]]:
     """DM-1 (Tali TM) + DM-2..5 (Ana Trafo) için 1–7 günlük saatlik GES potansiyel tahminini döner.
 
-    RES tahminiyle aynı kalıcı mimari:
-    - 30 dk içindeki taze disk önbelleğini Open-Meteo'ya gitmeden döner.
-    - Canlı çekim başarılıysa diske atomik kaydeder.
+    RES tahminiyle aynı kalıcı mimari + 24 saat kota kilidi:
+    - `force_refresh=False` iken 24 saatten taze disk önbelleği varsa Open-Meteo'ya ASLA gitmez;
+      istenen `days` (1..7) 7 günlük tek disk dosyasından dilimlenir.
+    - Canlı çekim 7 günlük yapılır, tek (`d7`) disk dosyasına atomik kaydedilir ve istenen
+      gün sayısı kadar dilimlenmiş veri döner.
+    - `force_refresh=True` (günlük 09:30 snapshot) canlı API'yi zorlar ve disk önbelleğini tazeler.
     - Open-Meteo geçici hata/kota verirse boş dönmek yerine diskteki son kayıtlı tahmini döner.
     - Boş/hatalı yanıtları önbelleğe kilitlemez.
     """
@@ -799,32 +826,45 @@ def fetch_saros_ges_forecast(
     cal["cache_age_min"] = None
     cal["error_reason"] = None
 
-    cache_path = _saros_ges_cache_path(days, tilt_deg, apply_snapshot_mos)
+    req_days = max(1, min(7, int(days or 7)))
+    api_days = 7
+    # Tek kanonik 7 günlük disk dosyası tüm days<=7 isteklerini karşılar
+    cache_path = _saros_ges_cache_path(api_days, tilt_deg, apply_snapshot_mos)
 
-    # 1) Taze disk önbelleği (< 30 dk) varsa API kotasını harcamadan döndür
-    if os.path.exists(cache_path):
-        try:
-            age_sec = _time.time() - os.path.getmtime(cache_path)
-            if age_sec < 1800:
-                df_fresh, ts_str, age_min = _read_ges_disk_cache(days, tilt_deg, apply_snapshot_mos)
-                if not df_fresh.empty:
-                    cal["from_cache"] = True
-                    cal["cache_ts"] = ts_str
-                    cal["cache_age_min"] = age_min
-                    return df_fresh, cal
-        except Exception:
-            pass
+    # 1) 24 saat kota kilidi: force_refresh=False iken taze disk önbelleği varsa API'ye gitme
+    if not force_refresh:
+        cand_paths = [_saros_ges_cache_path(req_days, tilt_deg, apply_snapshot_mos)]
+        if req_days < api_days:
+            cand_paths.append(cache_path)
+        for _cp in cand_paths:
+            if not _cp or not os.path.exists(_cp):
+                continue
+            try:
+                age_sec = _time.time() - os.path.getmtime(_cp)
+                if age_sec >= _SAROS_GES_DISK_CACHE_TTL_SEC:
+                    continue
+                df_fresh = pd.read_parquet(_cp)
+                if df_fresh is None or df_fresh.empty or "Timestamp" not in df_fresh.columns:
+                    continue
+                df_fresh["Timestamp"] = pd.to_datetime(df_fresh["Timestamp"], errors="coerce")
+                ts_str = pd.Timestamp.fromtimestamp(os.path.getmtime(_cp)).strftime("%d.%m.%Y %H:%M")
+                cal["from_cache"] = True
+                cal["cache_ts"] = ts_str
+                cal["cache_age_min"] = round(max(0.0, age_sec / 60.0), 0)
+                return _slice_ges_days(df_fresh, req_days), cal
+            except Exception:
+                continue
 
-    # 2) Canlı Open-Meteo çekimi
+    # 2) Canlı Open-Meteo çekimi (her zaman 7 günlük, tek disk dosyasına yazılır)
     err_reason: Optional[str] = None
     try:
         df_1 = _fetch_open_meteo_gti_single(
             float(SAROS_GES_SITES[0]["lat"]), float(SAROS_GES_SITES[0]["lon"]),
-            tilt_deg=tilt_deg, azimuth_deg=DEFAULT_AZIMUTH_DEG, forecast_days=days,
+            tilt_deg=tilt_deg, azimuth_deg=DEFAULT_AZIMUTH_DEG, forecast_days=api_days,
         )
         df_2 = _fetch_open_meteo_gti_single(
             float(SAROS_GES_SITES[1]["lat"]), float(SAROS_GES_SITES[1]["lon"]),
-            tilt_deg=tilt_deg, azimuth_deg=DEFAULT_AZIMUTH_DEG, forecast_days=days,
+            tilt_deg=tilt_deg, azimuth_deg=DEFAULT_AZIMUTH_DEG, forecast_days=api_days,
         )
         df_out = _combine_saros_dm_gti(df_1, df_2, pr=pr)
         if apply_snapshot_mos and not df_out.empty:
@@ -833,21 +873,21 @@ def fetch_saros_ges_forecast(
             _write_ges_disk_cache(df_out, cache_path)
             cal["cache_ts"] = datetime.datetime.now().strftime("%d.%m.%Y %H:%M")
             cal["cache_age_min"] = 0.0
-            return df_out, cal
+            return _slice_ges_days(df_out, req_days), cal
         err_reason = "Open-Meteo boş saatlik ışınım yanıtı döndürdü"
     except Exception as exc:
         err_reason = str(exc)
         logger.warning("Saros GES Open-Meteo tahmini çekilemedi, disk önbelleği deneniyor: %s", exc)
 
     # 3) Canlı çekim başarısızsa kalıcı disk önbelleğinden kurtar
-    df_fb, ts_str, age_min = _read_ges_disk_cache(days, tilt_deg, apply_snapshot_mos)
+    df_fb, ts_str, age_min = _read_ges_disk_cache(req_days, tilt_deg, apply_snapshot_mos)
     cal["error_reason"] = err_reason
     if not df_fb.empty:
         cal["from_cache"] = True
         cal["cache_fallback"] = True
         cal["cache_ts"] = ts_str
         cal["cache_age_min"] = age_min
-        return df_fb, cal
+        return _slice_ges_days(df_fb, req_days), cal
 
     return pd.DataFrame(), cal
 
