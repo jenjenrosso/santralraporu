@@ -74,15 +74,24 @@ class ConfigManager:
                             break
 
                 if plant_meta:
+                    try:
+                        from loaders.metadata_loader import canonical_turbine_code as _canon_t
+                    except Exception:
+                        _canon_t = None
                     coords = []
                     for t_id, t in plant_meta.items():
                         if isinstance(t, dict) and 'latitude' in t and 'longitude' in t:
                             try:
+                                disp_name = (
+                                    _canon_t(plant_meta, t_id)
+                                    if _canon_t is not None
+                                    else str(t.get('designation', str(t_id)))
+                                )
                                 coords.append((
                                     t_id,
                                     float(t['latitude']),
                                     float(t['longitude']),
-                                    t.get('designation', str(t_id))
+                                    disp_name,
                                 ))
                             except (ValueError, TypeError):
                                 pass

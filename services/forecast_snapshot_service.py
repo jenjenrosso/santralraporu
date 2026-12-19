@@ -137,12 +137,15 @@ def get_next_snapshot_slot(
 def _resolve_plant_turbines(plant_id: str, mapping: dict, df_ratios: pd.DataFrame) -> List[str]:
     try:
         from config.plant_registry import get_turbines as _get_reg_turbines
+        from loaders.metadata_loader import canonical_turbine_code, load_turbine_metadata
+        p_meta = (load_turbine_metadata() or {}).get(plant_id, {}) or {}
         reg_ts = _get_reg_turbines(plant_id) or []
         reg_codes = [
-            str(t.get("id") or t.get("designation") or t.get("name") or "").strip()
+            canonical_turbine_code(p_meta, str(t.get("id") or t.get("designation") or t.get("name") or "").strip())
             for t in reg_ts
             if isinstance(t, dict) and (t.get("id") or t.get("designation") or t.get("name"))
         ]
+        reg_codes = [c for c in reg_codes if c]
         if reg_codes:
             return sorted(dict.fromkeys(reg_codes))
     except Exception:

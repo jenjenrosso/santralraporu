@@ -102,20 +102,27 @@ def render_wake_grid(
         """, unsafe_allow_html=True)
         
     # 2. VERİ HAZIRLIĞI VE GEOMETRİ
+    from loaders.metadata_loader import canonical_turbine_code as _canon_wg
     geo_list = []
     for t_k, t_data in plant_meta.items():
+        if not isinstance(t_data, dict):
+            continue
         lat_v = float(t_data.get('latitude', 0.0))
         lon_v = float(t_data.get('longitude', 0.0))
         if lat_v != 0.0 and lon_v != 0.0:
+            t_canon = _canon_wg(plant_meta, t_k) or str(t_k)
             alt_v = float(t_data.get('altitude_m', 500.0))
             hub_v = float(t_data.get('hub_height_m', 80.0))
             m_code = str(t_data.get('model', '')).lower()
-            if '112' in m_code or ('bandirma' in active_plant.lower() and int(''.join(filter(str.isdigit, t_k)) or 0) >= 21):
+            _rot_raw = t_data.get('rotor_diameter_m')
+            if _rot_raw and float(_rot_raw) > 0:
+                rot_d = float(_rot_raw)
+            elif '112' in m_code or ('bandirma' in active_plant.lower() and int(''.join(filter(str.isdigit, t_canon)) or 0) >= 21):
                 rot_d = 112.0
             else:
                 rot_d = 90.0
             geo_list.append({
-                'Turbine': t_k,
+                'Turbine': t_canon,
                 'lat': lat_v,
                 'lon': lon_v,
                 'altitude_m': alt_v,

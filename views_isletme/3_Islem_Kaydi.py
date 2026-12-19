@@ -81,6 +81,11 @@ def _get_turbines_for_plant(plant_id: str) -> List[str]:
             from data_processor import load_turbine_metadata
             meta = (load_turbine_metadata() or {}).get(plant_id, {}) or {}
         if meta:
+            from loaders.metadata_loader import canonical_turbine_code
+            codes = [canonical_turbine_code(meta, k) for k in meta.keys()]
+            codes = [c for c in codes if c]
+            if codes:
+                return sorted(dict.fromkeys(codes))
             return sorted(meta.keys())
     except Exception:
         pass

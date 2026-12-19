@@ -19,7 +19,7 @@ def _norm_turb_alias(val):
 
 
 def _enrich_mapping_with_aliases(mapping_dict):
-    """Seri numaralı mapping anahtarlarına (örn. 2307378 / 53197363 -> WTG01) WTGxx takma adları ekler."""
+    """Mapping anahtarlarını çift yönlü (WTGxx ↔ seri no / designation) takma adlarla zenginleştirir."""
     if not isinstance(mapping_dict, dict):
         return mapping_dict
     meta_all = load_turbine_metadata()
@@ -28,37 +28,59 @@ def _enrich_mapping_with_aliases(mapping_dict):
             continue
         p_meta = meta_all.get(plant_name, {}) if isinstance(meta_all, dict) else {}
 
-        # Ters seri-numara indeksi kur: turbine_metadata'da anahtar WTG01.. olsa bile
-        # serial_number ('2307378.0' -> '2307378') üzerinden WTGxx / designation eşleşsin.
+        # Çift yönlü indeksler:
+        # 1) serial_number / serial_no / meta_k -> (meta_k, entry)
+        # 2) kanonik WTGxx -> (meta_k, entry)  (WTGxx SSOT parquet'ten seri no sorguları için)
         serial_to_entry = {}
+        wtg_to_entry = {}
         if isinstance(p_meta, dict):
             for meta_k, meta_v in p_meta.items():
                 if not isinstance(meta_v, dict):
                     continue
+                mk_norm = _norm_turb_alias(meta_k)
+                if mk_norm:
+                    serial_to_entry.setdefault(mk_norm, (meta_k, meta_v))
                 for sf in ("serial_number", "serial_no"):
                     sv = meta_v.get(sf)
-                    if sv:
+                    if sv and str(sv).strip().lower() not in ("nan", "none", ""):
                         sk = _norm_turb_alias(sv)
                         if sk:
-                            serial_to_entry[sk] = (meta_k, meta_v)
+                            serial_to_entry.setdefault(sk, (meta_k, meta_v))
+                for field in ("designation", "turbine"):
+                    av = meta_v.get(field)
+                    if av and str(av).strip().lower() not in ("nan", "none", ""):
+                        ak = _norm_turb_alias(av)
+                        if ak:
+                            wtg_to_entry.setdefault(ak, (meta_k, meta_v))
+                if mk_norm:
+                    wtg_to_entry.setdefault(mk_norm, (meta_k, meta_v))
 
         for raw_key, pc_name in list(site_map.items()):
             norm_k = _norm_turb_alias(raw_key)
             if norm_k:
                 site_map.setdefault(norm_k, pc_name)
+            meta_k = None
             entry = p_meta.get(raw_key) if isinstance(p_meta, dict) else None
+            if entry is not None:
+                meta_k = raw_key
             if entry is None and isinstance(p_meta, dict):
                 entry = p_meta.get(norm_k)
+                if entry is not None:
+                    meta_k = norm_k
             if entry is None and norm_k in serial_to_entry:
                 meta_k, entry = serial_to_entry[norm_k]
+            if entry is None and norm_k in wtg_to_entry:
+                meta_k, entry = wtg_to_entry[norm_k]
+
+            if meta_k is not None:
                 mk_norm = _norm_turb_alias(meta_k)
                 if mk_norm:
                     site_map.setdefault(mk_norm, pc_name)
                 site_map.setdefault(str(meta_k), pc_name)
             if isinstance(entry, dict):
-                for field in ("designation", "turbine"):
+                for field in ("designation", "turbine", "serial_number", "serial_no"):
                     alias_raw = entry.get(field)
-                    if alias_raw:
+                    if alias_raw and str(alias_raw).strip().lower() not in ("nan", "none", ""):
                         alias_k = _norm_turb_alias(alias_raw)
                         if alias_k:
                             site_map.setdefault(alias_k, pc_name)
@@ -66,7 +88,7 @@ def _enrich_mapping_with_aliases(mapping_dict):
 
 
 def resolve_turbine_meta(plant_meta, turbine_id):
-    """Türbin meta verisini doğrudan anahtar veya designation/WTG takma adıyla bulur."""
+    """Türbin meta verisini doğrudan anahtar, designation/WTG veya seri no takma adıyla bulur."""
     if not isinstance(plant_meta, dict) or not turbine_id:
         return {}
     direct = plant_meta.get(turbine_id)
@@ -78,11 +100,36 @@ def resolve_turbine_meta(plant_meta, turbine_id):
             continue
         if _norm_turb_alias(k) == target:
             return entry
-        for field in ("designation", "turbine"):
+        for field in ("designation", "turbine", "serial_number", "serial_no"):
             val = entry.get(field)
-            if val and _norm_turb_alias(val) == target:
+            if val and str(val).strip().lower() not in ("nan", "none", "") and _norm_turb_alias(val) == target:
                 return entry
     return {}
+
+
+def canonical_turbine_code(plant_meta, turbine_id) -> str:
+    """Herhangi bir türbin kodunu (seri no, T01, WTG01) kanonik WTGxx koduna çevirir."""
+    raw = str(turbine_id or "").strip()
+    if not raw:
+        return ""
+    norm_raw = _norm_turb_alias(raw)
+    if _WTG_RE.match(norm_raw):
+        return norm_raw
+    entry = resolve_turbine_meta(plant_meta, raw)
+    if isinstance(entry, dict) and entry:
+        for field in ("designation", "turbine"):
+            val = entry.get(field)
+            if val and str(val).strip().lower() not in ("nan", "none", ""):
+                cand = _norm_turb_alias(val)
+                if _WTG_RE.match(cand):
+                    return cand
+        # Anahtarın kendisi WTGxx ise onu bul
+        for k, v in (plant_meta or {}).items():
+            if v is entry:
+                ck = _norm_turb_alias(k)
+                if _WTG_RE.match(ck):
+                    return ck
+    return norm_raw or raw
 
 _WTG_RE = re.compile(r'^WTG\d+$')
 
@@ -423,7 +470,22 @@ def log_unknown_turbines(turbine_series, plant_meta, context=""):
     try:
         if not plant_meta or not isinstance(plant_meta, dict):
             return 0
-        expected = {str(k).strip().upper() for k in plant_meta.keys()}
+        expected = set()
+        for k, entry in plant_meta.items():
+            ks = str(k).strip().upper()
+            if ks:
+                expected.add(ks)
+                nk = _norm_turb_alias(k)
+                if nk:
+                    expected.add(nk)
+            if isinstance(entry, dict):
+                for field in ("designation", "turbine"):
+                    fv = entry.get(field)
+                    if fv and str(fv).strip().lower() not in ("nan", "none", ""):
+                        expected.add(str(fv).strip().upper())
+                        nf = _norm_turb_alias(fv)
+                        if nf:
+                            expected.add(nf)
         if not expected:
             return 0
         seen = {str(t).strip().upper()

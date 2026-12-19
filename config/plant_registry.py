@@ -136,11 +136,33 @@ def get_scada_mapping(plant_id: str) -> Dict[str, str]:
 
 
 def get_turbines(plant_id: str) -> List[Dict[str, Any]]:
-    """Envanterdeki turbin listesini dondurur."""
+    """Envanterdeki turbin listesini kanonik WTGxx kodlariyla dondurur."""
     inv = _load_plants_json()
     body = inv.get(plant_id) or {}
     turbines = body.get("turbines", []) if isinstance(body, dict) else []
-    return turbines if isinstance(turbines, list) else []
+    if not isinstance(turbines, list):
+        return []
+    try:
+        from loaders.metadata_loader import canonical_turbine_code, load_turbine_metadata
+        p_meta = (load_turbine_metadata() or {}).get(plant_id, {}) or {}
+    except Exception:
+        canonical_turbine_code = None
+        p_meta = {}
+    out: List[Dict[str, Any]] = []
+    for t in turbines:
+        if not isinstance(t, dict):
+            continue
+        item = dict(t)
+        raw = str(item.get("id") or item.get("designation") or item.get("name") or "").strip()
+        if raw and canonical_turbine_code is not None:
+            canon = canonical_turbine_code(p_meta, raw)
+            if canon:
+                if canon != raw:
+                    item.setdefault("serial_no", raw)
+                item["id"] = canon
+                item["name"] = canon
+        out.append(item)
+    return out
 
 
 def get_default_plant_id() -> str:

@@ -98,12 +98,23 @@ def render(**kwargs):
     # Kanonik türbin listesi: pc_mapping içinde seri-no + WTG alias'ları birlikte
     # bulunabildiğinden (örn. Saros 54, Pelit 28) doğrudan plant_registry envanterini kullan.
     from config.plant_registry import get_turbines as _get_reg_turbines
+    from loaders.metadata_loader import (
+        canonical_turbine_code as _canon_tc,
+        load_turbine_metadata as _load_tmeta,
+        resolve_turbine_meta as _resolve_tmeta,
+    )
+    _plant_meta_fc = (
+        (st.session_state.get("turbine_metadata") or {}).get(plant_id)
+        or (_load_tmeta() or {}).get(plant_id)
+        or {}
+    )
     _reg_ts = _get_reg_turbines(plant_id) or []
     _reg_codes = [
-        str(t.get("id") or t.get("designation") or t.get("name") or "").strip()
+        _canon_tc(_plant_meta_fc, str(t.get("id") or t.get("designation") or t.get("name") or "").strip())
         for t in _reg_ts
         if isinstance(t, dict) and (t.get("id") or t.get("designation") or t.get("name"))
     ]
+    _reg_codes = [c for c in _reg_codes if c]
     if _reg_codes:
         turbines = sorted(dict.fromkeys(_reg_codes))
     elif not df_ratios.empty:
@@ -112,7 +123,7 @@ def render(**kwargs):
         _wtg_only = [k for k in mapping.keys() if not str(k).strip().isdigit()]
         turbines = sorted(_wtg_only) if _wtg_only else sorted(mapping.keys())
     else:
-        turbines = [f"T{i:02d}" for i in range(1, turbine_count + 1)]
+        turbines = [f"WTG{i:02d}" for i in range(1, turbine_count + 1)]
 
     sector_bins = np.arange(0, 361, 22.5)
     # NaN yon korunur: sonlu olmayan yonler sektor disi (-1) birakilir,
@@ -143,6 +154,11 @@ def render(**kwargs):
     for t in turbines:
         t_curve = None
         pc_id = mapping.get(t)
+        if not pc_id:
+            _t_canon = _canon_tc(_plant_meta_fc, t)
+            pc_id = mapping.get(_t_canon)
+        if not pc_id:
+            pc_id = (_resolve_tmeta(_plant_meta_fc, t) or {}).get("power_curve")
         if not pc_id:
             norm_num = ''.join(filter(str.isdigit, str(t)))
             for k_m, v_m in mapping.items():

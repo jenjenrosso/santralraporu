@@ -428,3 +428,49 @@ def test_get_or_load_daily_summary_rejects_poisoned_cache_and_regenerates(tmp_pa
     assert float(saved["Theo_MWh"].sum()) > 0.0
     assert float(saved["Theo_MWh_IEC"].sum()) > 0.0
     assert float(saved["Prod_Clip_MWh"].sum()) != 5000.0
+
+
+def test_bidirectional_aliases_and_canonical_registry_for_all_10_plants():
+    """WTGxx SSOT pc_mapping çift yönlü takma ad üretmeli; get_turbines() 10/10 santralde kanonik WTGxx dönmeli."""
+    import re
+    from config.plant_registry import list_plants, get_turbines
+    from loaders.metadata_loader import (
+        load_power_curve_master,
+        load_turbine_metadata,
+        log_unknown_turbines,
+    )
+    from services.forecast_snapshot_service import _resolve_plant_turbines
+    from utils.config_manager import config as plant_cfg
+
+    load_power_curve_master.clear()
+    mapping_all, curves = load_power_curve_master()
+    meta_all = load_turbine_metadata()
+
+    # 1) Çift yönlü alias: WTGxx -> seri no da çözülmeli (Saros 53197363, Balabanlı 2307378)
+    assert mapping_all["9 - Saros WPP"].get("WTG01") == "PC9"
+    assert mapping_all["9 - Saros WPP"].get("53197363") == "PC9"
+    assert mapping_all["1 - Balabanli WPP"].get("WTG01") == "PC16"
+    assert mapping_all["1 - Balabanli WPP"].get("2307378") == "PC16"
+
+    # 2) Tüm 10 santralde get_turbines() + _resolve_plant_turbines() kanonik WTGxx ve 0 eksik güç eğrisi
+    for p in list_plants():
+        pid = p["id"]
+        if pid == "Tümü":
+            continue
+        reg = get_turbines(pid)
+        assert reg, f"{pid} için türbin envanteri boş"
+        codes = [t["id"] for t in reg]
+        assert all(re.match(r"^WTG\d+$", c) for c in codes), f"{pid} seri-no sızıntısı: {codes[:5]}"
+        pm = mapping_all.get(pid, {})
+        missing = [c for c in codes if pm.get(c) not in curves]
+        assert missing == [], f"{pid} eksik güç eğrisi: {missing}"
+
+        snap_codes = _resolve_plant_turbines(pid, pm, pd.DataFrame())
+        assert snap_codes == sorted(dict.fromkeys(codes))
+
+        # 3) Merkez türbin adı kanonik WTGxx olmalı (T15 değil WTG15)
+        _, _, center_name, _ = plant_cfg.get_center_turbine_coordinates(pid)
+        assert re.match(r"^WTG\d+$", center_name), f"{pid} merkez türbin kanonik değil: {center_name}"
+
+        # 4) log_unknown_turbines Saros/Pelit WTGxx kodlarını bilinmeyen sanmamalı
+        assert log_unknown_turbines(codes, meta_all.get(pid, {}), f"test:{pid}") == 0
