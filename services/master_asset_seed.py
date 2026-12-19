@@ -442,10 +442,10 @@ def _seed_turbines(db_path: Optional[str] = None) -> None:
                             oem = "Vestas"
                         elif ml.startswith("n") or "nordex" in ml:
                             oem = "Nordex"
-                        elif ml.startswith("g") or "gamesa" in ml:
-                            oem = "Gamesa"
                         elif "ge" in ml:
                             oem = "GE"
+                        elif ml.startswith("g") or "gamesa" in ml:
+                            oem = "Gamesa"
                     repo.upsert_turbine(
                         {
                             "plant_id": plant_id,

@@ -673,8 +673,10 @@ def recalculate_missing_event_losses(
     new_std = pd.to_numeric(df_calc['Calculated Lost kWh (Standart)'], errors='coerce')
     old_iec = pd.to_numeric(df_ev.loc[target_idx, 'Calculated Lost kWh (IEC)'], errors='coerce')
 
-    # Yeni hesaplanan pozitif değerleri veya daha önce NaN olanları yaz
-    upd_mask = new_iec.notna() & ((old_iec.isna()) | (new_iec > 0.0) | force_all)
+    # Yeni hesap notna ise 0.0 da geçerli fiziksel sonuçtur (kayıp yok); eski hatalı
+    # pozitif değer yalnızca force_all ile ezilir. Normal modda hedef küme zaten
+    # eski IEC'si boş veya <= 0 olan satırlardır.
+    upd_mask = new_iec.notna() & (old_iec.isna() | force_all | (old_iec <= 0.0))
     upd_idx = target_idx[upd_mask.values]
     if len(upd_idx) == 0:
         return 0

@@ -261,8 +261,8 @@ def fetch_epias_generation_for_window(santral_adi: str, start_dt: datetime.datet
 
             # Santral filtresi
             p_clean = santral_adi.lower().replace("ı", "i").replace("ğ", "g").replace("ü", "u").replace("ş", "s").replace("ö", "o").replace("ç", "c").strip()
-            mask_plant = df_ep["Plant_Key"].str.lower().str.replace("ı", "i").str.contains(p_clean, na=False) | \
-                         df_ep["EPIAS_Plant_Name"].str.lower().str.replace("ı", "i").str.contains(p_clean, na=False)
+            mask_plant = df_ep["Plant_Key"].str.lower().str.replace("ı", "i").str.contains(p_clean, na=False, regex=False) | \
+                         df_ep["EPIAS_Plant_Name"].str.lower().str.replace("ı", "i").str.contains(p_clean, na=False, regex=False)
             
             # [s_ts.floor("h"), e_ts) yarı-açık aralığı:
             # 12:00–13:00 talimatında 13:00 (sonraki saat) çift toplanmaz; 12:15–12:45 ise 12:00 saatini yakalar.
@@ -975,7 +975,7 @@ def add_curtailment_entry(
         return False, "Bitiş zamanı başlangıç zamanından sonra olmalıdır."
     if (end_dt - start_dt).total_seconds() > 3600.0 + 1e-6:
         return False, "Talimat süresi en fazla 1 saat (60 dk) olabilir. 1 saati aşan talimatları saatlik dilimler halinde giriniz."
-    if talimat_turu not in VALID_TALIMAT_TURLERI and not talimat_turu.strip():
+    if not str(talimat_turu or "").strip() or talimat_turu not in VALID_TALIMAT_TURLERI:
         return False, "Geçerli bir talimat türü seçilmelidir."
     if requires_mandatory_note(talimat_turu) and not str(aciklama or "").strip():
         return False, f"'{talimat_turu}' için Açıklama / Telefon Kayıt Notu zorunludur (arayan YTM, saat, isim vb.)."
@@ -1088,7 +1088,7 @@ def update_curtailment_entry(
         return False, "Bitiş zamanı başlangıç zamanından sonra olmalıdır."
     if (end_dt - start_dt).total_seconds() > 3600.0 + 1e-6:
         return False, "Talimat süresi en fazla 1 saat (60 dk) olabilir. 1 saati aşan talimatları saatlik dilimler halinde giriniz."
-    if talimat_turu not in VALID_TALIMAT_TURLERI and not talimat_turu.strip():
+    if not str(talimat_turu or "").strip() or talimat_turu not in VALID_TALIMAT_TURLERI:
         return False, "Geçerli bir talimat türü seçilmelidir."
     if requires_mandatory_note(talimat_turu) and not str(aciklama or "").strip():
         return False, f"'{talimat_turu}' için Açıklama / Telefon Kayıt Notu zorunludur."

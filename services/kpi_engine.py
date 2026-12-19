@@ -156,6 +156,30 @@ def _safe_sum(df: pd.DataFrame, col: str) -> float:
     return float(pd.to_numeric(df[col], errors="coerce").fillna(0.0).sum())
 
 
+def _coerce_safe_bool(val: Any) -> bool:
+    """String `"False"` / `"0"` değerlerini de doğru bool'a çevirir (pandas astype(bool) tuzağı)."""
+    if val is None:
+        return False
+    if isinstance(val, (bool, np.bool_)):
+        return bool(val)
+    if isinstance(val, (int, float, np.integer, np.floating)):
+        try:
+            if pd.isna(val):
+                return False
+            return float(val) != 0.0
+        except (TypeError, ValueError):
+            return False
+    s = str(val).strip().lower()
+    if s in ("true", "1", "1.0", "yes", "evet", "t", "y"):
+        return True
+    if s in ("false", "0", "0.0", "no", "hayir", "hayır", "f", "n", "", "none", "nan", "nat", "<na>"):
+        return False
+    try:
+        return float(s) != 0.0
+    except (TypeError, ValueError):
+        return False
+
+
 def _safe_mean(df: pd.DataFrame, col: str) -> float:
     if df is None or df.empty or col not in df.columns:
         return 0.0
@@ -490,7 +514,8 @@ def compute_hybrid_turbine_availability(df_daily_sub, df_scada, period_hours_sin
         t_df['Availability_Pct'] = np.where(t_df['Uses_Counter'], avail_from_counter, avail_from_event)
         t_df['Effective_Avail_Hours'] = (t_df['Availability_Pct'] / 100.0) * p_vec
     else:
-        t_df['Availability_Pct'] = 100.0
+        # Dönem saati bilinmiyorsa/<=0 ise emre amadelik tanımsızdır; sessizce %100 yazma.
+        t_df['Availability_Pct'] = np.nan
         t_df['Effective_Avail_Hours'] = 0.0
 
     n_counter = int(t_df['Uses_Counter'].sum())
@@ -658,7 +683,7 @@ def compute_plant_kpis(
                     _tset = set(turbs)
                     df_maj = df_maj[df_maj["Türbin"].astype(str).isin(_tset)].copy()
                 if "Is_Derate" in df_maj.columns:
-                    df_maj = df_maj[~df_maj["Is_Derate"].fillna(False).astype(bool)].copy()
+                    df_maj = df_maj[~df_maj["Is_Derate"].map(_coerce_safe_bool).astype(bool)].copy()
                 major_down_count = int(len(df_maj))
                 major_down_hours = float(pd.to_numeric(df_maj.get("Dönem İçi Duruş (Saat)", 0.0), errors="coerce").fillna(0.0).sum())
                 raw_maj_mwh = float(pd.to_numeric(df_maj.get("Dönem İçi Kayıp (MWh)", 0.0), errors="coerce").fillna(0.0).sum())

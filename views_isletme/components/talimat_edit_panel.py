@@ -128,8 +128,12 @@ def render_talimat_edit_panel(df_table, df_scope, secili_santral, current_user,
         _e0 = pd.to_datetime(row.get("end_dt"))
         _tur0 = str(row.get("talimat_turu", "") or "").strip()
         _tur_ops = list(VALID_TALIMAT_TURLERI)
-        if _tur0 and _tur0 not in _tur_ops:
-            _tur_ops = _tur_ops + [_tur0]
+        _tur_legacy = bool(_tur0 and _tur0 not in _tur_ops)
+        if _tur_legacy:
+            st.warning(
+                f"Bu kayıttaki eski talimat türü '{_tur0}' geçerli listede yok; "
+                "kaydetmek için geçerli bir talimat türü seçin."
+            )
 
         with st.form(key=f"form_edit_yat_{orig_idx}"):
             c_tar, c_bsaat, c_esaat = st.columns([1.2, 1.0, 1.0])

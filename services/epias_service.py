@@ -341,7 +341,23 @@ def run_full_sync(start_year: int = 2013, start_month: int = 6):
     if all_dfs:
         central_file = ortak_dir / "epias_realtime_generation.parquet"
         df_all = pd.concat(all_dfs, ignore_index=True)
-        df_all = df_all.sort_values(["Timestamp", "Plant_Key"]).drop_duplicates(subset=["Timestamp", "Plant_Key"]).reset_index(drop=True)
+        # Bu koşuda hata alan santralin geçmiş verisi merkezi dosyadan silinmesin:
+        # mevcut merkezi parquet varsa yeni verinin altına birleştir (yeni satır öncelikli).
+        if central_file.exists():
+            try:
+                df_existing = pd.read_parquet(central_file)
+                if not df_existing.empty:
+                    df_all = pd.concat([df_existing, df_all], ignore_index=True)
+            except Exception as e:
+                logger.warning("Mevcut merkezi EPİAŞ dosyası okunamadı, yalnız yeni veri yazılacak: %s", e)
+        # ÖNEMLİ: drop_duplicates, sort_values'tan ÖNCE yapılır. sort_values varsayılan
+        # (kararsız) sıralama kullandığından eşit anahtarlarda satır sırası garanti değildir;
+        # keep="last" ancak bu sırada yeni satırın kesin öncelikli kalmasını sağlar.
+        df_all = (
+            df_all.drop_duplicates(subset=["Timestamp", "Plant_Key"], keep="last")
+            .sort_values(["Timestamp", "Plant_Key"])
+            .reset_index(drop=True)
+        )
 
         df_all.to_parquet(central_file, compression="snappy", index=False)
         file_size_mb = central_file.stat().st_size / (1024 * 1024)
