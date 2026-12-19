@@ -59,6 +59,7 @@ FORECAST_VIEW_MAP: Dict[str, str] = {
     "⚡ Türbin Mikro-Üretim Tahmini": "views_forecast/1_Turbin_Mikro_Uretim_Tahmini.py",
     "❄️ Buzlanma & İSG Emniyeti [Deneysel Model]": "views_forecast/2_Buzlanma_ve_ISG_Bakim.py",
     "🎯 Tahmin vs. Gerçekleşen Doğrulama": "views_forecast/3_Tahmin_ve_Gerceklesen_Dogrulama.py",
+    "📊 GÖP Tahmin Performans & KPI": "views_forecast/4_GOP_Tahmin_KPI.py",
 }
 
 ANALYSIS_VIEW_MAP: Dict[str, str] = {

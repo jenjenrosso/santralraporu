@@ -9,6 +9,7 @@ REAL_PAGES = [
     "⚡ Türbin Mikro-Üretim Tahmini",
     "❄️ Buzlanma & İSG Emniyeti [Deneysel Model]",
     "🎯 Tahmin vs. Gerçekleşen Doğrulama",
+    "📊 GÖP Tahmin Performans & KPI",
 ]
 
 

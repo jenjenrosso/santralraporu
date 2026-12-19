@@ -460,6 +460,7 @@ def render_sidebar_forecast() -> str:
             "⚡ Türbin Mikro-Üretim Tahmini",
             "❄️ Buzlanma & İSG Emniyeti [Deneysel Model]",
             "🎯 Tahmin vs. Gerçekleşen Doğrulama",
+            "📊 GÖP Tahmin Performans & KPI",
         ]
 
         fc_menu_items = filter_menu_items(user_role, 'forecast', fc_menu_items, username=curr_username)
@@ -473,6 +474,7 @@ def render_sidebar_forecast() -> str:
                 "⚡ Türbin Mikro-Üretim Tahmini",
                 "❄️ Buzlanma & İSG Emniyeti [Deneysel Model]",
                 "🎯 Tahmin vs. Gerçekleşen Doğrulama",
+                "📊 GÖP Tahmin Performans & KPI",
             ])
         ]
 

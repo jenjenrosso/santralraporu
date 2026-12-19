@@ -97,6 +97,7 @@ def render_plant_selector_and_load_data(key_suffix: str, load_data: bool = True,
         "⚡ Türbin Mikro-Üretim Tahmini", "Türbin Mikro-Üretim Tahmini",
         "❄️ Buzlanma & İSG Emniyeti [Deneysel Model]", "Buzlanma & İSG Emniyeti [Deneysel Model]",
         "🎯 Tahmin vs. Gerçekleşen Doğrulama", "Tahmin vs. Gerçekleşen Doğrulama",
+        "📊 GÖP Tahmin Performans & KPI", "GÖP Tahmin Performans & KPI",
     }
     _menu_key = {"turb": "sidebar_menu_radio", "op": "op_menu_radio",
                  "an": "an_menu_radio", "fc": "fc_menu_radio"}.get(key_suffix, "")

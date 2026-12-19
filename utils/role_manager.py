@@ -70,6 +70,7 @@ ALL_MODULES = {
             '⚡ Türbin Mikro-Üretim Tahmini',
             '❄️ Buzlanma & İSG Emniyeti [Deneysel Model]',
             '🎯 Tahmin vs. Gerçekleşen Doğrulama',
+            '📊 GÖP Tahmin Performans & KPI',
         ]
     }
 }
@@ -231,21 +232,44 @@ def _normalize_legacy_inventory_pages(data: dict) -> dict:
 
 
 def _normalize_legacy_forecast_pages(data: dict) -> dict:
-    """Eski 'Tüm Hava ve Üretim Tahmin Analizleri' yetkisini gerçek 3 tahmin sayfasına dönüştürür."""
+    """Eski 'Tüm Hava ve Üretim Tahmin Analizleri' yetkisini gerçek tahmin sayfalarına dönüştürür.
+
+    Ayrıca mevcut kayıtlı yetki dosyalarında '🎯 Tahmin vs. Gerçekleşen Doğrulama'
+    yetkisi olan rol/kullanıcılara yeni '📊 GÖP Tahmin Performans & KPI' sayfasını
+    (doğrulama sayfasıyla aynı görünürlük) ekler.
+    """
     real_pages = ALL_MODULES['forecast']['pages'][:]
+    _VERIFY_PAGE = '🎯 Tahmin vs. Gerçekleşen Doğrulama'
+    _KPI_PAGE = '📊 GÖP Tahmin Performans & KPI'
+
+    def _ensure_kpi_page(fc_p: list) -> list:
+        if _VERIFY_PAGE in fc_p and _KPI_PAGE not in fc_p:
+            fc_p = list(fc_p) + [_KPI_PAGE]
+        return fc_p
+
     for key, val in list(data.items()):
         if key == 'Sistem Yöneticisi' or not isinstance(val, dict):
             continue
         if key == '_user_overrides':
             for _u, ucfg in val.items():
                 if isinstance(ucfg, dict):
-                    fc_p = (ucfg.get('pages') or {}).get('forecast', [])
+                    pages = ucfg.get('pages') or {}
+                    fc_p = pages.get('forecast')
+                    if not isinstance(fc_p, list):
+                        continue
                     if 'Tüm Hava ve Üretim Tahmin Analizleri' in fc_p:
-                        ucfg.setdefault('pages', {})['forecast'] = real_pages[:]
+                        pages['forecast'] = real_pages[:]
+                    else:
+                        pages['forecast'] = _ensure_kpi_page(fc_p)
         else:
-            fc_p = (val.get('pages') or {}).get('forecast', [])
+            pages = val.get('pages') or {}
+            fc_p = pages.get('forecast')
+            if not isinstance(fc_p, list):
+                continue
             if 'Tüm Hava ve Üretim Tahmin Analizleri' in fc_p:
-                val.setdefault('pages', {})['forecast'] = real_pages[:]
+                pages['forecast'] = real_pages[:]
+            else:
+                pages['forecast'] = _ensure_kpi_page(fc_p)
     return data
 
 
