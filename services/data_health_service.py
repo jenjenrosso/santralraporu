@@ -202,7 +202,8 @@ def _inspect_event_light(plant_name: str) -> Dict[str, Any]:
 
 
 def _inspect_epias_light(plant_name: str) -> Dict[str, Any]:
-    local_p = Path("data") / "santraller" / plant_name / "epias_generation.parquet"
+    from config.data_paths import santral_dir as _dp_santral_dir
+    local_p = _dp_santral_dir(plant_name) / "epias_generation.parquet"
     res: Dict[str, Any] = {"exists": False, "min_date": None, "max_date": None, "rows": 0}
     if local_p.exists():
         try:

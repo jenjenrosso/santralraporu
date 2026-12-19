@@ -7,6 +7,7 @@ Kurumsal PDF, HTML bülten ve Excel dışa aktarma operasyonlarını yöneten se
 
 import io
 import logging
+import re
 from typing import Dict
 import pandas as pd
 
@@ -27,7 +28,8 @@ class ReportService:
         output = io.BytesIO()
         with pd.ExcelWriter(output, engine='openpyxl') as writer:
             for sheet_name, df in dataframes.items():
-                clean_sheet = str(sheet_name)[:31].replace(":", "_").replace("/", "_")
+                # openpyxl yasak karakterleri: : \ / ? * [ ]  (report_exporters ile aynı kural)
+                clean_sheet = re.sub(r"[\[\]\*\?/\\:]", "_", str(sheet_name)).strip()[:31] or "Sayfa"
                 if df is not None and not df.empty:
                     df.to_excel(writer, sheet_name=clean_sheet, index=False)
                 else:

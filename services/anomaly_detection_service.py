@@ -31,7 +31,8 @@ def _evaluate_consolidated_anomalies_impl(
     yaw_threshold_deg: float = 5.0,
     pitch_threshold_deg: float = 2.5,
     avail_threshold_pct: float = 95.0,
-    existing_timestamps: dict = None
+    existing_timestamps: dict = None,
+    yaw_power_loss_threshold_pct: float = 3.0,
 ) -> list:
     """
     Tüm 4 anomali kategorisini (Power Curve, Yaw, Blade Pitch, Utility Availability)
@@ -145,7 +146,8 @@ def _evaluate_consolidated_anomalies_impl(
                         continue
                     b_val = abs(float(r.get('Abs_Yaw_Bias', 0.0) or 0.0))
                     l_val = float(r.get('Lost_MWh', 0.0) or 0.0)
-                    if b_val >= yaw_threshold_deg or float(r.get('Power_Loss_Pct', 0.0) or 0.0) >= yaw_threshold_deg:
+                    loss_pct = float(r.get('Power_Loss_Pct', 0.0) or 0.0)
+                    if b_val >= yaw_threshold_deg or loss_pct >= yaw_power_loss_threshold_pct:
                         t = r['Turbine']
                         sev = "🔴 Kritik" if b_val >= 8.0 or l_val >= 50 else ("🟠 Yüksek" if b_val >= 5.0 else "🟡 Orta")
                         consolidated.append({
@@ -435,7 +437,8 @@ def evaluate_consolidated_anomalies(
     yaw_threshold_deg: float = 5.0,
     pitch_threshold_deg: float = 2.5,
     avail_threshold_pct: float = 95.0,
-    existing_timestamps: dict = None
+    existing_timestamps: dict = None,
+    yaw_power_loss_threshold_pct: float = 3.0,
 ) -> list:
     """Konsolide anomali değerlendirmesi (yönetici hızlandırma önbelleği destekli)."""
     if df_scada is None or df_scada.empty:
@@ -444,7 +447,7 @@ def evaluate_consolidated_anomalies(
         _t = pd.to_datetime(df_scada[time_col], errors='coerce')
         _sig = (active_plant, str(start_date), str(end_date), pc_threshold_pct,
                 use_air_density, yaw_threshold_deg, pitch_threshold_deg,
-                avail_threshold_pct, use_curtailment_filter,
+                avail_threshold_pct, yaw_power_loss_threshold_pct, use_curtailment_filter,
                 tuple(all_turbines or []), len(df_scada),
                 str(_t.min()), str(_t.max()), len(deleted_points or []))
     except Exception:
@@ -455,7 +458,7 @@ def evaluate_consolidated_anomalies(
             start_date, end_date, use_curtailment_filter, deleted_points,
             pc_mapping, pc_curves, plant_meta, pc_threshold_pct, use_air_density,
             yaw_threshold_deg, pitch_threshold_deg, avail_threshold_pct,
-            existing_timestamps)
+            existing_timestamps, yaw_power_loss_threshold_pct)
     from utils.perf_cache import memo_compute
     return memo_compute(
         'anomali', _sig,
@@ -464,5 +467,5 @@ def evaluate_consolidated_anomalies(
             start_date, end_date, use_curtailment_filter, deleted_points,
             pc_mapping, pc_curves, plant_meta, pc_threshold_pct, use_air_density,
             yaw_threshold_deg, pitch_threshold_deg, avail_threshold_pct,
-            existing_timestamps))
+            existing_timestamps, yaw_power_loss_threshold_pct))
 

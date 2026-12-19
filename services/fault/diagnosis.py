@@ -8,9 +8,27 @@ durus surelerini (saat) analiz ederek standart kurumsal siddet seviyesi
 """
 
 import logging
+import unicodedata
 from typing import Dict, Any, Tuple
 
 logger = logging.getLogger(__name__)
+
+_TR_ASCII_MAP = str.maketrans({
+    "ı": "i", "İ": "i", "I": "i", "ş": "s", "Ş": "s", "ğ": "g", "Ğ": "g",
+    "ü": "u", "Ü": "u", "ö": "o", "Ö": "o", "ç": "c", "Ç": "c",
+    "â": "a", "î": "i", "û": "u",
+})
+
+
+def _normalize_tr(text: Any) -> str:
+    """Türkçe karakterleri ASCII'ye indirip küçük harfe çevirir."""
+    s = str(text or "").translate(_TR_ASCII_MAP).lower()
+    # Kalan aksanlı karakterleri (varsa) taban harfe indir
+    s = "".join(
+        ch for ch in unicodedata.normalize("NFKD", s)
+        if not unicodedata.combining(ch)
+    )
+    return s
 
 
 def classify_anomaly_severity(
@@ -23,7 +41,7 @@ def classify_anomaly_severity(
     Anomali siddet seviyesini ve renk kodunu belirler.
     Dondurulen deger: (severity_label, color_code)
     """
-    cat_lower = str(category).lower()
+    cat_lower = _normalize_tr(category)
     
     # 1. Power Curve Sapmasi
     if "power curve" in cat_lower or "guc" in cat_lower:

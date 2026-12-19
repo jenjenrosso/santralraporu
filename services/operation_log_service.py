@@ -161,6 +161,15 @@ def get_turbine_interventions(
     return matched + plant_wide
 
 
+_CLOSED_OP_STATUS_MARKERS = ("Pasif", "Tamamlandı", "Kapandı", "Kapatıldı", "Çözüldü")
+
+
+def _is_closed_operation_status(status: Any) -> bool:
+    """İşlem kaydı durumunun kapalı sayılıp sayılmadığı (büyük/küçük harf duyarsız)."""
+    s = str(status or "").strip().lower()
+    return any(k.lower() in s for k in _CLOSED_OP_STATUS_MARKERS)
+
+
 def summarize_operation_closure_stats(
     plant_name: Optional[str] = None,
     logs_file: Optional[str] = None,
@@ -177,7 +186,7 @@ def summarize_operation_closure_stats(
 
     for r in rows:
         durum = str(r.get("durum", "") or "")
-        is_closed = any(k in durum for k in ("Pasif", "Tamamlandı", "Kapandı", "🟢"))
+        is_closed = _is_closed_operation_status(durum) or ("🟢" in durum)
         if is_closed:
             closed_count += 1
         else:
@@ -290,7 +299,7 @@ def sync_linked_records_on_update(
     import pandas as pd
 
     invalidate_event = False
-    is_done = (new_status == "🟢 Pasif (Tamamlandı)")
+    is_done = _is_closed_operation_status(new_status)
     linked_mid = target_op.get("major_downtime_id")
     linked_sid = target_op.get("substation_outage_id")
 

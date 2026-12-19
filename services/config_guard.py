@@ -256,6 +256,8 @@ def restore_config(filename, backup_name):
         return False, "Geçersiz yedek adı."
     if os.path.basename(backup_name) != backup_name:
         return False, "Geçersiz yedek adı."
+    if backup_name not in list_backups(os.path.basename(filename)):
+        return False, "Yedek seçili dosyaya ait değil."
     src = os.path.join(HISTORY_DIR, backup_name)
     dst = os.path.join(DATA_DIR, os.path.basename(filename))
     if not os.path.exists(src):
