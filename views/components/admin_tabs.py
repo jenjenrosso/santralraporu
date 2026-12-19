@@ -314,7 +314,7 @@ def render_pending_users_tab(pending, plant_names, temsilcilik_options):
 
 def render_power_curve_master_tab():
     """Santral, türbin ve power curve master kütüphanesi sekmesini render eder."""
-    st.markdown("<div class='section-header'>📋 Santral, Türbin ve Power Curve Master Kütüphanesi (Excel & Parquet Veritabanı)</div>", unsafe_allow_html=True)
+    st.markdown("<div class='section-header'>📋 Santral, Türbin ve Power Curve Master Kütüphanesi (Parquet Veritabanı)</div>", unsafe_allow_html=True)
     
     pc_mapping_all, pc_curves_all = load_power_curve_master()
     
@@ -374,9 +374,9 @@ def render_power_curve_master_tab():
                 search_q = st.text_input("🔍 Hızlı Arama:", placeholder="Örn: WTG09, PC21, Vestas...", key="master_search_input")
             with col_sync_btn:
                 st.markdown("<div style='margin-top: 28px;'></div>", unsafe_allow_html=True)
-                if st.button("🔄 Excel'den Yeniden Oku", width="stretch"):
+                if st.button("🔄 Parquet Önbelleğini Yenile", width="stretch"):
                     st.cache_data.clear()
-                    load_power_curve_master(str(_dp_ortak_ad("PowerCurveMaster.xlsx")))
+                    load_power_curve_master()
                     st.success("Tüm santral ve türbin detayları yeniden yüklendi!")
                     st.rerun()
 

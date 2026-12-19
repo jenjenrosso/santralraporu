@@ -47,6 +47,8 @@ def _enrich_mapping_with_aliases(mapping_dict):
             if norm_k:
                 site_map.setdefault(norm_k, pc_name)
             entry = p_meta.get(raw_key) if isinstance(p_meta, dict) else None
+            if entry is None and isinstance(p_meta, dict):
+                entry = p_meta.get(norm_k)
             if entry is None and norm_k in serial_to_entry:
                 meta_k, entry = serial_to_entry[norm_k]
                 mk_norm = _norm_turb_alias(meta_k)
@@ -82,12 +84,130 @@ def resolve_turbine_meta(plant_meta, turbine_id):
                 return entry
     return {}
 
+_WTG_RE = re.compile(r'^WTG\d+$')
+
+
+def _derive_wtg_pc_map(meta_all, disk_map=None):
+    """turbine_metadata.json'dan {santral: {WTGxx: power_curve}} tablosunu kurar.
+
+    Her kayıt için türbin kodu `designation` -> `turbine` -> JSON anahtarı
+    sırasıyla `_norm_turb_alias` ile WTGxx'e çevrilir. Güç eğrisi adı önce
+    kaydın `power_curve` alanından, yoksa disk eşlemesindeki seri-no/alias
+    karşılığından alınır.
+    """
+    derived = {}
+    if not isinstance(meta_all, dict):
+        return derived
+    for plant_name, p_meta in meta_all.items():
+        if not isinstance(p_meta, dict):
+            continue
+        site = disk_map.get(plant_name) if isinstance(disk_map, dict) else {}
+        norm_site = {}
+        if isinstance(site, dict):
+            for dk, dv in site.items():
+                nk = _norm_turb_alias(dk)
+                if nk and nk not in norm_site:
+                    norm_site[nk] = dv
+        out = {}
+        for meta_k, entry in p_meta.items():
+            if not isinstance(entry, dict):
+                continue
+            wtg = _norm_turb_alias(entry.get('designation') or entry.get('turbine') or meta_k)
+            if not wtg or not _WTG_RE.match(wtg):
+                continue
+            pc = entry.get('power_curve')
+            if not pc:
+                pc = norm_site.get(wtg) or norm_site.get(_norm_turb_alias(meta_k))
+            if not pc:
+                for sf in ('serial_number', 'serial_no'):
+                    sv = entry.get(sf)
+                    if sv:
+                        pc = norm_site.get(_norm_turb_alias(sv))
+                        if pc:
+                            break
+            if pc:
+                out[wtg] = str(pc)
+        if out:
+            derived[str(plant_name)] = out
+    return derived
+
+
+def _sync_pc_mapping_parquet(df_m_all, pq_mapping_path, meta_all):
+    """Diskteki pc_mapping.parquet'i idempotent olarak standart WTGxx'e göç ettirir.
+
+    - Diskte WTGxx dışı (seri numaralı) satır varsa, metadata'daki bir WTGxx
+      eksikse veya eğri eşleşmesi metadata ile farklıysa tüm santraller temiz
+      ['Plant', 'Turbine', 'Power_Curve'] şemasıyla yalnızca WTGxx olarak
+      atomik (tmp + os.replace) yazılır.
+    - Disk zaten temiz WTGxx ise dosyaya dokunulmaz.
+    Dönüş: {santral: {WTGxx: PC}} hedef eşlemesi (bellek içi kullanım için).
+    """
+    disk_map = {}
+    for plant_name, grp in df_m_all.groupby('Plant'):
+        disk_map[str(plant_name)] = {
+            str(t): str(pc) for t, pc in zip(grp['Turbine'].astype(str), grp['Power_Curve'].astype(str))
+        }
+
+    target_map = {}
+    derived = _derive_wtg_pc_map(meta_all, disk_map)
+    for plant_name, wtg_map in derived.items():
+        target_map[plant_name] = dict(wtg_map)
+    for plant_name, site in disk_map.items():
+        if plant_name in target_map:
+            continue
+        wtg_only = {str(t): str(pc) for t, pc in site.items() if _WTG_RE.match(str(t).strip().upper())}
+        if wtg_only:
+            target_map[plant_name] = wtg_only
+
+    dirty = False
+    for _p, site in disk_map.items():
+        if any(not _WTG_RE.match(str(t).strip().upper()) for t in site):
+            dirty = True
+            break
+    if not dirty:
+        for p, site in target_map.items():
+            disk_site = disk_map.get(p, {})
+            for t, pc in site.items():
+                if t not in disk_site or str(disk_site.get(t)) != str(pc):
+                    dirty = True
+                    break
+            if dirty:
+                break
+    if not dirty:
+        for p, site in disk_map.items():
+            if p in target_map and (set(site) - set(target_map[p])):
+                dirty = True
+                break
+
+    if dirty and target_map:
+        rows = [
+            {"Plant": p, "Turbine": t, "Power_Curve": pc}
+            for p in sorted(target_map)
+            for t, pc in sorted(target_map[p].items())
+        ]
+        try:
+            out_df = pd.DataFrame(rows, columns=['Plant', 'Turbine', 'Power_Curve'])
+            tmp_path = f"{pq_mapping_path}.tmp.{os.getpid()}"
+            out_df.to_parquet(tmp_path, index=False)
+            os.replace(tmp_path, pq_mapping_path)
+            logger.info(
+                "pc_mapping.parquet WTGxx formatina goc ettirildi: %d santral, %d turbin",
+                len(target_map), len(rows),
+            )
+        except Exception as ex_mig:
+            logger.warning("pc_mapping.parquet WTGxx gocu yazilamadi: %s", ex_mig)
+    return target_map
+
+
 @safe_cache_data(ttl=7200, max_entries=5)
 def load_power_curve_master(file=None):
     """
     Power Curve Master verilerini ve santral-türbin eşleştirmelerini yükler.
-    Öncelikle yüksek performanslı 'data/power_curves.parquet' ve 'data/pc_mapping.parquet'
-    dosyalarını okur (<5 ms). Bulunamazsa Excel'den okuyup otomatik parquet oluşturur.
+    Tek gerçeklik kaynağı (SSOT) 'power_curves.parquet' + 'pc_mapping.parquet'
+    dosyalarıdır (<5 ms). Excel okuma / Excel'den parquet ezme YOKTUR.
+    `file` parametresi geriye dönük uyumluluk için kabul edilir, kullanılmaz.
+    pc_mapping.parquet okunurken WTGxx dışı seri-numaralı satırlar veya eksik
+    WTGxx kayıtları varsa dosya atomik olarak standart WTGxx'e normalize edilir.
     """
     base_dir = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
     try:
@@ -97,120 +217,28 @@ def load_power_curve_master(file=None):
     except Exception:
         pq_curves_path = os.path.join(base_dir, "data", "power_curves.parquet")
         pq_mapping_path = os.path.join(base_dir, "data", "pc_mapping.parquet")
-    if file and os.path.isabs(file):
-        excel_path = file
-    elif file:
-        excel_path = os.path.join(base_dir, file)
-    else:
-        try:
-            from config.data_paths import oku_ortak as _dp_ortak2
-            excel_path = str(_dp_ortak2("PowerCurveMaster.xlsx"))
-        except Exception:
-            excel_path = os.path.join(base_dir, "data", "PowerCurveMaster.xlsx")
 
-    # 1. Parquet öncelikli okuma
-    if os.path.exists(pq_curves_path) and os.path.exists(pq_mapping_path):
-        try:
-            df_c_all = pd.read_parquet(pq_curves_path)
-            df_m_all = pd.read_parquet(pq_mapping_path)
-            
-            curves_dict = {}
-            for pc_name, grp in df_c_all.groupby('Power_Curve'):
-                df_sub = grp[['Wind_Speed', 'Active_Power_kW']].rename(
-                    columns={'Wind_Speed': 'Wind Speed (m/s)', 'Active_Power_kW': 'Active Power (kW)'}
-                ).sort_values('Wind Speed (m/s)').reset_index(drop=True)
-                curves_dict[str(pc_name)] = df_sub
-                
-            mapping_dict = {}
-            for plant_name, grp in df_m_all.groupby('Plant'):
-                mapping_dict[str(plant_name)] = dict(zip(grp['Turbine'].astype(str), grp['Power_Curve'].astype(str)))
-                
-            return _enrich_mapping_with_aliases(mapping_dict), curves_dict
-        except Exception as ex:
-            print(f"Parquet okuma hatası, Excel'e dönülüyor: {ex}")
-
-    # 2. Excel okuma ve otomatik Parquet oluşturma
-    if not os.path.exists(excel_path):
+    if not (os.path.exists(pq_curves_path) and os.path.exists(pq_mapping_path)):
         return {}, {}
 
-    xls = pd.ExcelFile(excel_path)
-    sheet_names = xls.sheet_names
-    
-    mapping_dict = {}
-    curves_dict = {}
-    curve_rows = []
-    
-    for sheet in sheet_names:
-        if sheet.startswith('PC'):
-            df_curve = pd.read_excel(xls, sheet_name=sheet, skiprows=12, header=None)
-            df_curve = df_curve.dropna(subset=[0, 1]) 
-            if not df_curve.empty:
-                df_curve.columns = ['Wind Speed (m/s)', 'Active Power (kW)'] + list(df_curve.columns[2:])
-                curves_dict[sheet] = df_curve[['Wind Speed (m/s)', 'Active Power (kW)']]
-                # Vektörize kayıt üretimi (iterrows yok): sayısala çevir, kirli
-                # satırda orijinaldeki gibi yüksek sesle patla (sessiz yutma yok).
-                _ws_raw = df_curve['Wind Speed (m/s)']
-                _pw_raw = df_curve['Active Power (kW)']
-                if _ws_raw.dtype.kind == 'M' or _pw_raw.dtype.kind == 'M':
-                    raise ValueError(f"{sheet}: eğri sütununda tarih/saat değeri var")
-                _ws = pd.to_numeric(_ws_raw, errors='coerce')
-                _pw = pd.to_numeric(_pw_raw, errors='coerce')
-                if _ws.isna().any() or _pw.isna().any():
-                    raise ValueError(f"{sheet}: sayısal olmayan eğri satırı var")
-                curve_rows.extend(
-                    {"Power_Curve": str(sheet), "Wind_Speed": float(w), "Active_Power_kW": float(p)}
-                    for w, p in zip(_ws.tolist(), _pw.tolist())
-                )
-            
-    mapping_rows = []
-    for sheet in sheet_names:
-        df_temp = pd.read_excel(xls, sheet_name=sheet, nrows=15, header=None)
-        
-        header_row_idx = None
-        wtg_col_idx = None
-        pc_col_idx = None
-        
-        # Vektörize başlık araması (satır döngüsü yok): önce normalleştir,
-        # sonra ilk eşleşen satırın konumunu al (orijinal break ile aynı).
-        _low = df_temp.astype(str)
-        _low = _low.apply(lambda _col: _col.str.lower().str.strip())
-        _hit_mask = ((_low == 'data source name').any(axis=1)
-                     & _low.apply(lambda _col: _col.str.contains('power curve sheet', na=False, regex=False)).any(axis=1))
-        if _hit_mask.any():
-            _pos = int(np.argmax(_hit_mask.to_numpy()))
-            header_row_idx = _low.index[_pos]
-            _r0 = _low.iloc[_pos].tolist()
-            for i, c in enumerate(_r0):
-                if c == 'data source name':
-                    wtg_col_idx = i
-                if 'power curve sheet' in c:
-                    pc_col_idx = i
-                
-        if header_row_idx is not None and wtg_col_idx is not None and pc_col_idx is not None:
-            df_mapping = pd.read_excel(xls, sheet_name=sheet, skiprows=header_row_idx + 1, header=None)
-            valid_mapping = df_mapping.dropna(subset=[wtg_col_idx, pc_col_idx])
-            
-            site_mapping = {}
-            _wtg_s = valid_mapping[wtg_col_idx].astype(str).str.strip()
-            _pc_s = valid_mapping[pc_col_idx].astype(str).str.strip()
-            site_mapping.update(zip(_wtg_s.tolist(), _pc_s.tolist()))
-            mapping_rows.extend(
-                {'Plant': str(sheet), 'Turbine': w, 'Power_Curve': p}
-                for w, p in zip(_wtg_s.tolist(), _pc_s.tolist())
-            )
-            
-            mapping_dict[sheet] = site_mapping
-            
-    # Parquet olarak kaydet
     try:
-        if curve_rows:
-            pd.DataFrame(curve_rows).to_parquet(pq_curves_path, index=False)
-        if mapping_rows:
-            pd.DataFrame(mapping_rows).to_parquet(pq_mapping_path, index=False)
-    except Exception as pe:
-        logger.debug(f"Power curve parquet cache yazımı atlandı: {pe}")
+        df_c_all = pd.read_parquet(pq_curves_path)
+        df_m_all = pd.read_parquet(pq_mapping_path)
 
-    return _enrich_mapping_with_aliases(mapping_dict), curves_dict
+        curves_dict = {}
+        for pc_name, grp in df_c_all.groupby('Power_Curve'):
+            df_sub = grp[['Wind_Speed', 'Active_Power_kW']].rename(
+                columns={'Wind_Speed': 'Wind Speed (m/s)', 'Active_Power_kW': 'Active Power (kW)'}
+            ).sort_values('Wind Speed (m/s)').reset_index(drop=True)
+            curves_dict[str(pc_name)] = df_sub
+
+        meta_all = load_turbine_metadata()
+        target_map = _sync_pc_mapping_parquet(df_m_all, pq_mapping_path, meta_all)
+        mapping_dict = {p: dict(site) for p, site in target_map.items() if site}
+        return _enrich_mapping_with_aliases(mapping_dict), curves_dict
+    except Exception as ex:
+        logger.warning("Power curve parquet okuma hatasi: %s", ex)
+        return {}, {}
 
 
 # =========================================================================

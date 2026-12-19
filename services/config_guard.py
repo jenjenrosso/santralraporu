@@ -36,7 +36,8 @@ CHANGE_LOG = os.path.join(DATA_DIR, "config_change_log.jsonl")
 WATCH_FILES = [
     "plants.json",
     "turbine_metadata.json",
-    "PowerCurveMaster.xlsx",
+    "pc_mapping.parquet",
+    "power_curves.parquet",
     "curtailment_intervals.parquet",
     "teams_config.json",
 ]

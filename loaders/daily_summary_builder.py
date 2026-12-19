@@ -225,11 +225,7 @@ def compute_pure_normal_mask(
         poss_col = next((c for c in df_s.columns if 'possible' in c.lower() and 'calculated' not in c.lower() and ('power' in c.lower() or 'güç' in c.lower())), None)
     if mapping is None or curves is None:
         try:
-            try:
-                from config.data_paths import oku_ortak as _dp_ortak
-                m_all, c_all = load_power_curve_master(str(_dp_ortak('PowerCurveMaster.xlsx')))
-            except Exception:
-                m_all, c_all = load_power_curve_master('data/PowerCurveMaster.xlsx')
+            m_all, c_all = load_power_curve_master()
             if mapping is None:
                 mapping = m_all.get(plant_name, {})
             if curves is None:
@@ -246,10 +242,21 @@ def compute_pure_normal_mask(
         turbine_meta = turbine_meta[plant_name]
 
     theo_kw = _np.zeros(n)
-    if mapping and curves and w_col and w_col in df_s.columns and 'Turbine' in df_s.columns:
+    if curves and w_col and w_col in df_s.columns and 'Turbine' in df_s.columns:
         try:
-            for turb, pc in mapping.items():
-                if pc in curves and turb in df_s['Turbine'].values:
+            mapping = mapping or {}
+            norm_map = {}
+            for mk, mv in mapping.items():
+                nk = _norm_turb_alias(mk)
+                if nk:
+                    norm_map.setdefault(nk, mv)
+            for turb in _pd.unique(df_s['Turbine'].dropna()):
+                pc = mapping.get(turb)
+                if pc not in curves:
+                    pc = norm_map.get(_norm_turb_alias(turb))
+                if pc not in curves:
+                    pc = (resolve_turbine_meta(turbine_meta, turb) or {}).get('power_curve')
+                if pc in curves:
                     c = curves[pc]
                     t_mask = (df_s['Turbine'] == turb).values
                     c_w = c.iloc[:, 0].values
@@ -422,11 +429,7 @@ def build_daily_summary(
     # Power Curve ve Metadata yükleme (verilmemişse)
     if mapping is None or curves is None:
         try:
-            try:
-                from config.data_paths import oku_ortak as _dp_ortak
-                m_all, c_all = load_power_curve_master(str(_dp_ortak('PowerCurveMaster.xlsx')))
-            except Exception:
-                m_all, c_all = load_power_curve_master('data/PowerCurveMaster.xlsx')
+            m_all, c_all = load_power_curve_master()
             if mapping is None:
                 mapping = m_all.get(plant_name, {})
             if curves is None:
@@ -450,11 +453,22 @@ def build_daily_summary(
     df_s['Theo_kW'] = 0.0
     df_s['Theo_kW_IEC'] = 0.0
 
-    if mapping and curves and w_col and w_col in df_s.columns:
+    if curves and w_col and w_col in df_s.columns and 'Turbine' in df_s.columns:
         from loaders.meteo_service import fill_missing_temp_from_local_cache
         has_any_temp_col = bool(temp_col and temp_col in df_s.columns)
-        for turb, pc in mapping.items():
-            if pc in curves and turb in df_s['Turbine'].values:
+        mapping = mapping or {}
+        norm_map = {}
+        for mk, mv in mapping.items():
+            nk = _norm_turb_alias(mk)
+            if nk:
+                norm_map.setdefault(nk, mv)
+        for turb in pd.unique(df_s['Turbine'].dropna()):
+            pc = mapping.get(turb)
+            if pc not in curves:
+                pc = norm_map.get(_norm_turb_alias(turb))
+            if pc not in curves:
+                pc = (resolve_turbine_meta(turbine_meta, turb) or {}).get('power_curve')
+            if pc in curves:
                 c = curves[pc]
                 t_mask = df_s['Turbine'] == turb
                 c_w = c.iloc[:, 0].values
@@ -1079,6 +1093,14 @@ def _ppc_provenance_deps():
         deps.append(_dep_yat)
     except Exception:
         pass
+    try:
+        from loaders.metadata_loader import (
+            load_power_curve_master as _dep_pc_load,
+            _enrich_mapping_with_aliases as _dep_pc_alias,
+        )
+        deps.extend([_dep_pc_load, _dep_pc_alias])
+    except Exception:
+        pass
     return deps
 
 
@@ -1376,6 +1398,78 @@ def _complete_day_turbine_grid(daily_full):
     return out
 
 
+_DAILY_POISON_MIN_PROD_MWH = 10.0
+_DAILY_POISON_MAX_THEO_MWH = 0.01
+
+
+def _daily_summary_totals_poisoned(prod_mwh, theo_mwh, theo_iec_mwh):
+    """Prod > 10 MWh iken Theo_MWh veya Theo_MWh_IEC <= 0.01 MWh ise zehirli/bozuk."""
+    try:
+        if prod_mwh is None or not np.isfinite(prod_mwh) or float(prod_mwh) <= _DAILY_POISON_MIN_PROD_MWH:
+            return False
+    except Exception:
+        return False
+    for val in (theo_mwh, theo_iec_mwh):
+        if val is None:
+            continue
+        try:
+            if float(val) <= _DAILY_POISON_MAX_THEO_MWH:
+                return True
+        except Exception:
+            pass
+    return False
+
+
+def _daily_summary_df_is_poisoned(df_daily):
+    """Bellekteki günlük özetin zehirli (Theo=0 ama Prod>0) olup olmadığını döner."""
+    if df_daily is None or getattr(df_daily, "empty", True):
+        return False
+    try:
+        prod_col = None
+        for c in ('Prod_Clip_MWh', 'Prod_MWh'):
+            if c in df_daily.columns:
+                prod_col = c
+                break
+        if prod_col is None:
+            return False
+        prod_total = float(pd.to_numeric(df_daily[prod_col], errors='coerce').fillna(0.0).sum())
+        theo_total = (
+            float(pd.to_numeric(df_daily['Theo_MWh'], errors='coerce').fillna(0.0).sum())
+            if 'Theo_MWh' in df_daily.columns else None
+        )
+        theo_iec_total = (
+            float(pd.to_numeric(df_daily['Theo_MWh_IEC'], errors='coerce').fillna(0.0).sum())
+            if 'Theo_MWh_IEC' in df_daily.columns else None
+        )
+        return _daily_summary_totals_poisoned(prod_total, theo_total, theo_iec_total)
+    except Exception:
+        return False
+
+
+def _daily_summary_cache_is_poisoned(cache_path):
+    """Diskteki daily_summary.parquet'i yalnızca gerekli sütunlarla okuyup zehir kontrolü yapar."""
+    try:
+        import pyarrow.parquet as _pq
+        names = set(_pq.ParquetFile(cache_path).schema_arrow.names)
+        need = [c for c in ('Prod_Clip_MWh', 'Prod_MWh', 'Theo_MWh', 'Theo_MWh_IEC') if c in names]
+        if not any(c in need for c in ('Prod_Clip_MWh', 'Prod_MWh')):
+            return False
+        if not any(c in need for c in ('Theo_MWh', 'Theo_MWh_IEC')):
+            return False
+        df_chk = pd.read_parquet(cache_path, columns=need, use_threads=False)
+        return _daily_summary_df_is_poisoned(df_chk)
+    except Exception:
+        return False
+
+
+def _log_poisoned_daily_cache(plant_name):
+    logger.warning(
+        "Gunluk ozet onbellegi bozuk/zehirlenmis (%s): Prod > %.1f MWh iken "
+        "Theo_MWh veya Theo_MWh_IEC <= %.2f MWh; yeniden uretilecek.",
+        plant_name, _DAILY_POISON_MIN_PROD_MWH, _DAILY_POISON_MAX_THEO_MWH,
+    )
+
+
 def is_daily_summary_cache_fresh(
     plant_name,
     use_curtailment: bool = False,
@@ -1398,7 +1492,6 @@ def is_daily_summary_cache_fresh(
         str(oku_event(plant_name)),
         str(oku_ortak("power_curves.parquet")),
         str(oku_ortak("pc_mapping.parquet")),
-        str(oku_ortak("PowerCurveMaster.xlsx")),
         str(oku_ortak("turbine_metadata.json")),
     ]
     shared_dep_paths = [
@@ -1438,6 +1531,9 @@ def is_daily_summary_cache_fresh(
             return False
     except Exception as _ex_prov:
         logger.debug("Provenance dogrulamasi atlandi (%s): %s", plant_name, _ex_prov)
+    if _daily_summary_cache_is_poisoned(cache_path):
+        _log_poisoned_daily_cache(plant_name)
+        return False
     return True
 
 
@@ -1650,11 +1746,7 @@ def _build_daily_summary_from_parquet_low_mem(
     _curt_intervals = load_curtailment_intervals(plant_name) if use_curtailment else None
     if not mapping or not curves:
         try:
-            try:
-                from config.data_paths import oku_ortak as _dp_ortak
-                m_all, c_all = load_power_curve_master(str(_dp_ortak('PowerCurveMaster.xlsx')))
-            except Exception:
-                m_all, c_all = load_power_curve_master('data/PowerCurveMaster.xlsx')
+            m_all, c_all = load_power_curve_master()
             if not mapping:
                 mapping = m_all.get(plant_name, {})
             if not curves:
@@ -1882,7 +1974,6 @@ def get_or_load_daily_summary(plant_name, _df_scada=None, _df_event=None, _pc_ma
     dep_paths = [scada_path, event_path,
                  str(oku_ortak("power_curves.parquet")),
                  str(oku_ortak("pc_mapping.parquet")),
-                 str(oku_ortak("PowerCurveMaster.xlsx")),
                  str(oku_ortak("turbine_metadata.json"))]
     shared_dep_paths = [
         str(oku_ortak("curtailment_intervals.parquet")),
@@ -1933,7 +2024,10 @@ def get_or_load_daily_summary(plant_name, _df_scada=None, _df_event=None, _pc_ma
     if is_valid:
         try:
             df_daily = pd.read_parquet(cache_path, use_threads=False)
-            if not df_daily.empty:
+            if _daily_summary_df_is_poisoned(df_daily):
+                _log_poisoned_daily_cache(plant_name)
+                is_valid = False
+            elif not df_daily.empty:
                 return df_daily
         except Exception as ex_c:
             logger.debug(f"Günlük özet parquet okunamadı, yeniden üretilecek: {ex_c}")

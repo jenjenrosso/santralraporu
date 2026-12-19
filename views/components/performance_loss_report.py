@@ -52,7 +52,7 @@ WIND_BIN_LABELS = [
 
 
 def _resolve_pc_curves_and_mapping(active_plant: str):
-    """Session state veya diskten PowerCurveMaster eğrilerini ve eşleşmelerini çözer."""
+    """Session state veya diskten power_curves.parquet / pc_mapping.parquet eğrilerini ve eşleşmelerini çözer."""
     pc_mapping = st.session_state.get('pc_mapping', {})
     pc_curves = st.session_state.get('pc_curves', {})
     if not pc_curves or not pc_mapping:

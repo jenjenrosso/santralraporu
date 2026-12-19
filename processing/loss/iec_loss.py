@@ -1,6 +1,6 @@
 """
 Ortak IEC 61400-12 Hava Yoğunluğu Düzeltmeli Üretim Kaybı (Lost kWh) Hesaplama Modülü.
-Ana uygulamadaki turbine_metadata.json ve PowerCurveMaster.xlsx verilerinden beslenir;
+Ana uygulamadaki turbine_metadata.json, power_curves.parquet ve pc_mapping.parquet verilerinden beslenir;
 sabit saha/eğri tablosu içermez. Eğrisi veya metadatası eksik türbinler için sessiz 0 yazmaz,
 açık uyarı üretir.
 """
@@ -20,7 +20,7 @@ from calculators.atmospheric import (
 
 
 def _prepare_curve_arrays(df_curve: pd.DataFrame) -> Optional[Tuple[np.ndarray, np.ndarray]]:
-    """PowerCurveMaster DataFrame'inden cut-in/cut-out korumalı (wind, power) NumPy dizileri üretir."""
+    """Güç eğrisi DataFrame'inden cut-in/cut-out korumalı (wind, power) NumPy dizileri üretir."""
     if df_curve is None or df_curve.empty or df_curve.shape[1] < 2:
         return None
     ws = pd.to_numeric(df_curve.iloc[:, 0], errors="coerce").values

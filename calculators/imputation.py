@@ -108,10 +108,9 @@ def get_imputed_scada_with_possible_power(
         if curve_loader_fn is None:
             from loaders.metadata_loader import load_power_curve_master as curve_loader_fn
         try:
-            from config.data_paths import oku_ortak as _dp_ortak
-            m_all, curves = curve_loader_fn(str(_dp_ortak("PowerCurveMaster.xlsx")))
+            m_all, curves = curve_loader_fn()
         except Exception:
-            m_all, curves = curve_loader_fn("data/PowerCurveMaster.xlsx")
+            m_all, curves = {}, {}
         mapping = m_all.get(plant_name, {}) if isinstance(m_all, dict) else {}
     elif isinstance(mapping, dict) and any(isinstance(v, dict) for v in mapping.values()):
         mapping = mapping.get(plant_name, {})

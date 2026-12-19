@@ -300,7 +300,7 @@ Bu sayfadaki otomatik anomali tespit algoritmaları, çoklu alt sistem SCADA ver
 * **Kanat Açısı Anomalisı:** `Blade Pitch Angle (A/B/C) Avg. (°)` vs `WindSpeed`
 * **Rotor ve Jeneratör Devri:** `Rotor Speed (RPM)` vs `Generator Speed (RPM)`
 * **Termal Isınma Sınırları:** Yatak ve sargı sıcaklıkları ($T_{\text{gen}} > 90^\circ\text{C}$, $T_{\text{gear}} > 75^\circ\text{C}$)
-* **Katalog Eğrileri:** `PowerCurveMaster.xlsx` ($PC_1 - PC_{25}$)
+* **Katalog Eğrileri:** `power_curves.parquet / pc_mapping.parquet` ($PC_1 - PC_{25}$)
 
 ---
 

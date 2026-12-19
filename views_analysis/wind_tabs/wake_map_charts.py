@@ -386,7 +386,7 @@ Bu ekrandaki **Brüt Potansiyel**, **Net Üretim**, **Santral Wake Kaybı** ve *
    $$\delta_{\text{toplam}} = \min\left(0.60,\ \sqrt{\delta_{\text{wake}}^2 + \delta_{\text{arazi}}^2}\right)$$
 
 4. **Efektif Rüzgar ve Resmi Güç Eğrisi İnterpolasyonu:**
-   Her türbinin gördüğü efektif rüzgar $v_{\text{efektif}} = v_0 \cdot (1 - \delta_{\text{toplam}})$ olarak bulunur. Her türbinin kendi resmi güç eğrisinden (`PowerCurveMaster.xlsx`) hem **Brüt Güç** $P_i(v_0)$ hem de **Net Güç** $P_i(v_{\text{efektif}})$ interpole edilir.
+   Her türbinin gördüğü efektif rüzgar $v_{\text{efektif}} = v_0 \cdot (1 - \delta_{\text{toplam}})$ olarak bulunur. Her türbinin kendi resmi güç eğrisinden (`power_curves.parquet / pc_mapping.parquet`) hem **Brüt Güç** $P_i(v_0)$ hem de **Net Güç** $P_i(v_{\text{efektif}})$ interpole edilir.
 
 5. **Santral Özet KPI Formülleri:**
    * **Brüt Potansiyel (MW):** $\sum_i P_i(v_0) / 1000$

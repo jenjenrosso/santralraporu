@@ -1178,7 +1178,7 @@ def _reconciler_shared_pc_sig() -> Tuple:
         from config.data_paths import oku_ortak as _dp_o
         return tuple(
             _reconciler_stat_sig(str(_dp_o(fname)))
-            for fname in ("power_curves.parquet", "pc_mapping.parquet", "PowerCurveMaster.xlsx", "turbine_metadata.json")
+            for fname in ("power_curves.parquet", "pc_mapping.parquet", "turbine_metadata.json")
         )
     except Exception:
         return ()

@@ -1,6 +1,6 @@
 """
 Faz 3 Doğrulama Testleri:
-- Ortak IEC 61400-12 Kayıp Modülü (turbine_metadata.json + PowerCurveMaster.xlsx)
+- Ortak IEC 61400-12 Kayıp Modülü (turbine_metadata.json + power_curves.parquet / pc_mapping.parquet)
 - Standalone Gamesa portalı ile Kıyıköy paritesi (< 0.01 kWh fark)
 - Vestas V136 (WTG15) desteği
 - Eğrisi olmayan/tanınmayan türbin için sessiz 0 yazmama kuralı

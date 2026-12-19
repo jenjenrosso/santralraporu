@@ -412,7 +412,7 @@ def render(**ctx):
             d_pc = _curves[m_pc].copy()
             has_theo = True
 
-    # session_state + merkezi PowerCurveMaster fallback
+    # session_state + merkezi power_curves.parquet / pc_mapping.parquet fallback
     if not has_theo:
         from services.plant_data_service import ensure_plant_power_curve_state
 

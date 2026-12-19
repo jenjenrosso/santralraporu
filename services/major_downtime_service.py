@@ -89,26 +89,29 @@ _PC_MASTER_CACHE: Dict[tuple, tuple] = {}
 _PC_MASTER_CACHE_MAX = 4
 
 
-def _load_pc_master_cached(master_xlsx: str) -> tuple:
-    """PowerCurveMaster.xlsx ayrıştırmasını (path, mtime) anahtarıyla önbellekler.
+def _load_pc_master_cached() -> tuple:
+    """pc_mapping.parquet + power_curves.parquet ayrıştırmasını (path, mtime) anahtarıyla önbellekler.
 
-    compute_major_downtime_loss her kayıtta bu dosyayı openpyxl ile yeniden
-    açıyordu (yüzlerce kayıtta on saniyeler). mtime değişince otomatik tazelenir.
-    Dönen sözlükler salt-okunur kabul edilir (çağıranlar yalnızca okur).
+    compute_major_downtime_loss her kayıtta güç eğrisi eşlemesine ihtiyaç duyar;
+    mtime değişince otomatik tazelenir. Dönen sözlükler salt-okunur kabul edilir.
     """
     try:
+        from config.data_paths import oku_ortak
         from loaders.metadata_loader import load_power_curve_master
     except Exception:
         return {}, {}
     try:
-        _mt = float(os.path.getmtime(master_xlsx)) if os.path.exists(master_xlsx) else -1.0
+        _paths = (str(oku_ortak("pc_mapping.parquet")), str(oku_ortak("power_curves.parquet")))
+        _sig = tuple(
+            float(os.path.getmtime(p)) if os.path.exists(p) else -1.0 for p in _paths
+        )
     except Exception:
-        _mt = -1.0
-    _key = (str(master_xlsx), _mt)
+        _paths, _sig = (), ()
+    _key = (_paths, _sig)
     _hit = _PC_MASTER_CACHE.get(_key)
     if _hit is not None:
         return _hit
-    pc_map_all, pc_curves = load_power_curve_master(master_xlsx)
+    pc_map_all, pc_curves = load_power_curve_master()
     try:
         if len(_PC_MASTER_CACHE) >= _PC_MASTER_CACHE_MAX:
             _PC_MASTER_CACHE.pop(next(iter(_PC_MASTER_CACHE)))
@@ -124,13 +127,9 @@ def _resolve_turbine_power_curve(
 ) -> Tuple[Optional[np.ndarray], Optional[np.ndarray], float]:
     """Türbinin kendi güç eğrisini (wind_m/s, power_kw) ve anma gücünü döner."""
     try:
-        from config.data_paths import oku_ortak
         from loaders.metadata_loader import load_turbine_metadata, resolve_turbine_meta
 
-        master_xlsx = str(oku_ortak("PowerCurveMaster.xlsx"))
-        if not os.path.exists(master_xlsx):
-            master_xlsx = "data/PowerCurveMaster.xlsx"
-        pc_map_all, pc_curves = _load_pc_master_cached(master_xlsx)
+        pc_map_all, pc_curves = _load_pc_master_cached()
         plant_map = pc_map_all.get(plant_id, {}) or {}
         curve_name = plant_map.get(turbine)
         if not curve_name:

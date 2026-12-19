@@ -453,7 +453,7 @@ Bu sayfadaki mühendislik sekmeleri aşağıdaki SCADA parametrelerini ve refera
 * **Güç & Rüzgar:** `Active Power Avg. (kW)`, `Ambient WindSpeed Avg. (m/s)`, `Ambient Temp. Avg. (°C)`
 * **Aerodinamik & Pitch:** `Blade Pitch Angle (A/B/C) Avg. (°)` (LVDT Hidrolik veya Elektrik Encoder)
 * **Yön & Yaw Hizalaması:** `Wind Direction (°)` (Nacelle rüzgar gülü), `Nacelle Position (°)` (Kule yön açısı)
-* **Katalog Referansı:** `PowerCurveMaster.xlsx` ($PC_1 - PC_{25}$)
+* **Katalog Referansı:** `power_curves.parquet / pc_mapping.parquet` ($PC_1 - PC_{25}$)
 
 ---
 

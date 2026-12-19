@@ -27,25 +27,19 @@ logger = logging.getLogger("PlantDataService")
 
 def get_power_curve_metadata() -> Tuple[Dict[str, Any], Dict[str, Any], List[str]]:
     """
-    PowerCurveMaster.xlsx dosyasını okuyarak santral eşleşmelerini ve güç eğrilerini döner.
+    power_curves.parquet + pc_mapping.parquet dosyalarını okuyarak santral eşleşmelerini
+    ve güç eğrilerini döner.
     """
-    pc_master_path = os.path.join(os.getcwd(), 'data', 'PowerCurveMaster.xlsx')
-    try:
-        from config.data_paths import oku_ortak as _dp_ortak
-        pc_master_path = str(_dp_ortak('PowerCurveMaster.xlsx'))
-    except Exception:
-        pass
     mapping_dict_all, curves_dict = {}, {}
     site_list = plant_config.get_all_plants()
 
-    if os.path.exists(pc_master_path):
-        try:
-            mapping_dict_all, curves_dict = load_power_curve_master(pc_master_path)
-            for s in mapping_dict_all.keys():
-                if s not in site_list:
-                    site_list.append(s)
-        except Exception as ex_pc:
-            logger.debug(f"Power curve master okuma atlandı: {ex_pc}")
+    try:
+        mapping_dict_all, curves_dict = load_power_curve_master()
+        for s in mapping_dict_all.keys():
+            if s not in site_list:
+                site_list.append(s)
+    except Exception as ex_pc:
+        logger.debug(f"Power curve master okuma atlandı: {ex_pc}")
 
     return mapping_dict_all, curves_dict, sort_plant_names(site_list)
 

@@ -547,17 +547,13 @@ def render_login_overlay(users: dict):
 
     try:
         from data_processor import load_power_curve_master
-        try:
-            from config.data_paths import oku_ortak as _dp_ortak2
-            pc_master_path = str(_dp_ortak2('PowerCurveMaster.xlsx'))
-        except Exception:
-            pc_master_path = os.path.join(os.getcwd(), 'data', 'PowerCurveMaster.xlsx')
-        if os.path.exists(pc_master_path):
-            mapping_all, curves_all = load_power_curve_master(pc_master_path)
+        mapping_all, curves_all = load_power_curve_master()
+        if mapping_all:
             st.session_state['pc_mapping_all'] = mapping_all
+        if curves_all:
             st.session_state['pc_curves'] = curves_all
-            if user_plant in mapping_all:
-                st.session_state['pc_mapping'] = mapping_all[user_plant]
+        if user_plant in mapping_all:
+            st.session_state['pc_mapping'] = mapping_all[user_plant]
     except Exception as ex_pc:
         logger.warning(f"PowerCurve master önbellekleme uyarısı: {ex_pc}")
 

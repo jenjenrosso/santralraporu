@@ -110,12 +110,8 @@ def _load_portfolio_perf_cached(
     pc_curves: Dict[str, Any] = {}
     turbine_meta_all: Dict[str, Any] = {}
     try:
-        from config.data_paths import oku_ortak
         from loaders.metadata_loader import load_power_curve_master, load_turbine_metadata
-        mx = str(oku_ortak("PowerCurveMaster.xlsx"))
-        if not os.path.exists(mx):
-            mx = "data/PowerCurveMaster.xlsx"
-        pc_mapping_all, pc_curves = load_power_curve_master(mx)
+        pc_mapping_all, pc_curves = load_power_curve_master()
         turbine_meta_all = load_turbine_metadata()
     except Exception:
         pass

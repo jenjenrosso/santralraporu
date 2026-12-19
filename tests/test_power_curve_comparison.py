@@ -264,3 +264,167 @@ def test_enrich_mapping_resolves_balabanli_serial_numbers_to_wtg():
     b_map = enriched["1 - Balabanli WPP"]
     assert b_map.get("WTG01") == "PC16"
     assert b_map.get("WTG09") == "PC16"
+
+
+def test_pc_mapping_parquet_is_wtgxx_ssot_for_all_10_plants():
+    """data/ortak/pc_mapping.parquet 10 santral / 212 türbinin tamamı WTGxx ve eğrisi geçerli olmalı."""
+    import re
+
+    repo_root = Path(__file__).resolve().parents[1]
+    mapping = pd.read_parquet(repo_root / "data" / "ortak" / "pc_mapping.parquet")
+    curves = pd.read_parquet(repo_root / "data" / "ortak" / "power_curves.parquet")
+
+    expected = {
+        "1 - Balabanli WPP": 31,
+        "2 - Bandirma WPP": 29,
+        "3 - Fuat WPP": 10,
+        "4 - Harmanlik WPP": 16,
+        "5 - Kartaldagi WPP": 19,
+        "6 - Kiyikoy WPP": 34,
+        "7 - Koru WPP": 16,
+        "8 - Mut WPP": 16,
+        "9 - Saros WPP": 27,
+        "10 - Pelit WPP": 14,
+    }
+    assert list(mapping.columns) == ["Plant", "Turbine", "Power_Curve"]
+    assert len(mapping) == 212
+    assert mapping["Plant"].nunique() == 10
+    counts = mapping.groupby("Plant")["Turbine"].nunique().to_dict()
+    assert counts == expected
+    assert all(re.match(r"^WTG\d+$", str(t)) for t in mapping["Turbine"])
+    assert not mapping.duplicated(subset=["Plant", "Turbine"]).any()
+    valid_curves = set(curves["Power_Curve"].astype(str))
+    assert len(valid_curves) == 25
+    assert set(mapping["Power_Curve"].astype(str)).issubset(valid_curves)
+
+    for plant in ("1 - Balabanli WPP", "9 - Saros WPP", "10 - Pelit WPP"):
+        site = mapping[mapping["Plant"] == plant]
+        assert len(site) == expected[plant]
+        assert site["Turbine"].is_unique
+        assert site["Power_Curve"].notna().all()
+
+
+def test_load_power_curve_master_auto_migrates_serial_mapping_to_wtgxx(tmp_path, monkeypatch, caplog):
+    """Seri numaralı sahte pc_mapping.parquet otomatik WTGxx'e normalize edilip atomik kaydedilmeli."""
+    import logging
+    import re
+
+    import config.data_paths as dp
+
+    repo_root = Path(__file__).resolve().parents[1]
+    fake_mapping = tmp_path / "pc_mapping.parquet"
+    pd.DataFrame(
+        [
+            ("1 - Balabanli WPP", "db26wea94469", "PC24"),
+            ("9 - Saros WPP", "53197366.0", "PC9"),
+            ("10 - Pelit WPP", "2307378", "PC25"),
+        ],
+        columns=["Plant", "Turbine", "Power_Curve"],
+    ).to_parquet(fake_mapping, index=False)
+
+    real_oku_ortak = dp.oku_ortak
+
+    def _fake_oku_ortak(name):
+        if name == "pc_mapping.parquet":
+            return fake_mapping
+        return real_oku_ortak(name)
+
+    monkeypatch.setattr(dp, "oku_ortak", _fake_oku_ortak)
+
+    from loaders.metadata_loader import load_power_curve_master
+
+    with caplog.at_level(logging.INFO, logger="loaders.metadata_loader"):
+        mapping_all, curves = load_power_curve_master()
+
+    assert len(mapping_all) == 10
+    assert "PC9" in curves and "PC24" in curves and "PC25" in curves
+    assert mapping_all["9 - Saros WPP"].get("WTG01") == "PC9"
+    assert mapping_all["1 - Balabanli WPP"].get("WTG01") == "PC16"
+    assert mapping_all["10 - Pelit WPP"].get("WTG01") == "PC25"
+
+    saved = pd.read_parquet(fake_mapping)
+    assert list(saved.columns) == ["Plant", "Turbine", "Power_Curve"]
+    assert len(saved) == 212
+    assert saved["Plant"].nunique() == 10
+    assert all(re.match(r"^WTG\d+$", str(t)) for t in saved["Turbine"])
+    assert set(saved["Turbine"]) == {f"WTG{i:02d}" for i in range(1, 35)}
+    assert saved[saved["Plant"] == "9 - Saros WPP"]["Turbine"].nunique() == 27
+    assert saved[saved["Plant"] == "10 - Pelit WPP"]["Turbine"].nunique() == 14
+    assert "goc" in caplog.text.lower()
+
+
+def test_get_or_load_daily_summary_rejects_poisoned_cache_and_regenerates(tmp_path, monkeypatch, caplog):
+    """Prod > 10 MWh iken Theo_MWh ve Theo_MWh_IEC ~0 olan bozuk önbellek reddedilip yeniden üretilmeli."""
+    import json
+    import logging
+
+    import config.data_paths as dp
+    from loaders.daily_summary_builder import (
+        daily_build_provenance,
+        get_or_load_daily_summary,
+        is_daily_summary_cache_fresh,
+    )
+
+    cache_path = tmp_path / "daily_summary_TestPlant.parquet"
+    prov_path = tmp_path / "daily_summary_TestPlant_provenance.json"
+    scada_path = tmp_path / "scada.parquet"
+    event_path = tmp_path / "event.parquet"
+    monkeypatch.setattr(dp, "oku_daily", lambda plant, suffix="": cache_path)
+    monkeypatch.setattr(dp, "oku_provenance", lambda plant, suffix="": prov_path)
+    monkeypatch.setattr(dp, "oku_scada", lambda plant: scada_path)
+    monkeypatch.setattr(dp, "oku_event", lambda plant: event_path)
+    monkeypatch.setattr(dp, "oku_ortak", lambda name: tmp_path / name)
+
+    mapping = {"WTG01": "C1"}
+    ws = np.linspace(0.0, 25.0, 26)
+    pw = np.clip((ws - 3.0) * 350.0, 0.0, 3450.0)
+    pw[ws < 3.0] = 0.0
+    curves = {"C1": pd.DataFrame({"WindSpeed": ws, "Power_kW": pw})}
+    meta = {"WTG01": {"capacity_kw": 3450.0, "oem": "Vestas", "total_hub_altitude_m": 500.0}}
+
+    pd.DataFrame(
+        {
+            "Date": [pd.Timestamp("2026-01-01")],
+            "Turbine": ["WTG01"],
+            "Prod_Clip_MWh": [5000.0],
+            "Prod_MWh": [5000.0],
+            "Theo_MWh": [0.0],
+            "Theo_MWh_IEC": [0.0],
+        }
+    ).to_parquet(cache_path, index=False)
+    prov = daily_build_provenance("TestPlant", mapping, curves, meta)
+    prov["major_override"] = "uygulandi"
+    prov_path.write_text(json.dumps(prov), encoding="utf-8")
+
+    assert is_daily_summary_cache_fresh(
+        "TestPlant", _pc_mapping=mapping, _pc_curves=curves, _turbine_meta=meta
+    ) is False
+
+    ts = pd.date_range("2026-01-01 00:00", periods=144, freq="10min")
+    df_scada = pd.DataFrame(
+        {
+            "PCTimeStamp": ts,
+            "Turbine": "WTG01",
+            "ActivePower_kW": 1500.0,
+            "WindSpeed_ms": 8.0,
+            "AmbientTemp_C": 15.0,
+        }
+    )
+    with caplog.at_level(logging.WARNING, logger="loaders.daily_summary_builder"):
+        df_daily = get_or_load_daily_summary(
+            "TestPlant",
+            _df_scada=df_scada,
+            _df_event=pd.DataFrame(),
+            _pc_mapping=mapping,
+            _pc_curves=curves,
+            _turbine_meta=meta,
+        )
+
+    assert df_daily is not None and not df_daily.empty
+    assert float(df_daily["Theo_MWh"].sum()) > 0.0
+    assert "bozuk" in caplog.text.lower()
+
+    saved = pd.read_parquet(cache_path)
+    assert float(saved["Theo_MWh"].sum()) > 0.0
+    assert float(saved["Theo_MWh_IEC"].sum()) > 0.0
+    assert float(saved["Prod_Clip_MWh"].sum()) != 5000.0

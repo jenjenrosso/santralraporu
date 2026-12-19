@@ -544,12 +544,8 @@ def ingest_event_dataframe(
 
 def _load_pc_and_meta_for_plant(plant_name: str):
     """Santralin PowerCurve mapping, eğrileri ve turbine_metadata sözlüğünü diskten yükler."""
-    from config.data_paths import oku_ortak
     from loaders.metadata_loader import load_power_curve_master, load_turbine_metadata
-    mx = str(oku_ortak("PowerCurveMaster.xlsx"))
-    if not os.path.exists(mx):
-        mx = "data/PowerCurveMaster.xlsx"
-    mapping_all, curves = load_power_curve_master(mx)
+    mapping_all, curves = load_power_curve_master()
     meta_all = load_turbine_metadata()
     plant_map = mapping_all.get(plant_name, mapping_all) if isinstance(mapping_all, dict) else {}
     plant_meta = meta_all.get(plant_name, {}) if isinstance(meta_all, dict) else {}
