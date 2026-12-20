@@ -198,7 +198,7 @@ def upsert_major_downtime(
                     status,
                 )
                 if preserve_audit:
-                    conn.execute(
+                    cur = conn.execute(
                         """
                         UPDATE major_downtimes
                            SET plant_id = ?,
@@ -222,7 +222,7 @@ def upsert_major_downtime(
                         (*_base_vals, int(rec_id)),
                     )
                 else:
-                    conn.execute(
+                    cur = conn.execute(
                         """
                         UPDATE major_downtimes
                            SET plant_id = ?,
@@ -252,6 +252,9 @@ def upsert_major_downtime(
                             int(rec_id),
                         ),
                     )
+                if cur.rowcount == 0:
+                    # Sessizce rec_id döndürme: çağıran taraf başarı sanmasın.
+                    raise ValueError(f"Majör duruş kaydı bulunamadı: id={rec_id}")
                 conn.commit()
                 return int(rec_id)
             else:

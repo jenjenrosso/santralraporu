@@ -145,11 +145,12 @@ def upsert_asset(data: Dict[str, Any], username: str = "sistem", db_path: Option
     if isinstance(specs, dict):
         specs_str = json.dumps(specs, ensure_ascii=False)
     else:
-        specs_str = str(specs or "{}").strip() or "{}"
+        specs_str = str(specs if specs is not None else "{}").strip() or "{}"
         try:
             json.loads(specs_str)
-        except Exception:
-            specs_str = "{}"
+        except Exception as exc:
+            # Geçersiz JSON sessizce "{}" yapılmaz (şablon tarafıyla tutarlı: hata fırlat).
+            raise ValueError(f"specs_json geçerli bir JSON olmalıdır: {exc}") from exc
 
     with _DB_LOCK, _conn_ctx(db_path) as conn:
         if not aid:
@@ -160,6 +161,22 @@ def upsert_asset(data: Dict[str, Any], username: str = "sistem", db_path: Option
             aid = ex["asset_id"] if ex else str(uuid.uuid4())
         if parent_id == aid:
             raise ValueError("Bir varlık kendi kendisinin üst varlığı olamaz.")
+        if parent_id:
+            # Çok adımlı döngü koruması (A -> B -> A): yeni ebeveynden yukarı
+            # yürünürken bu varlığa geri dönülüyorsa atama reddedilir.
+            _seen: set[str] = set()
+            _cur_parent = parent_id
+            while _cur_parent and _cur_parent not in _seen:
+                if _cur_parent == aid:
+                    raise ValueError(
+                        "Varlık hiyerarşisinde döngü olamaz: seçilen üst varlık bu varlığın alt ekipmanıdır."
+                    )
+                _seen.add(_cur_parent)
+                _prow = conn.execute(
+                    "SELECT parent_asset_id FROM assets WHERE asset_id = ?",
+                    (_cur_parent,),
+                ).fetchone()
+                _cur_parent = str(_prow["parent_asset_id"] or "").strip() if _prow else ""
         conn.execute(
             """
             INSERT INTO assets (
@@ -219,7 +236,7 @@ def delete_asset_subtree(asset_id: str, db_path: Optional[str] = None) -> int:
             """
             WITH RECURSIVE sub(id) AS (
                 SELECT asset_id FROM assets WHERE asset_id = ?
-                UNION ALL
+                UNION
                 SELECT a.asset_id FROM assets a JOIN sub s ON a.parent_asset_id = s.id
             )
             SELECT id FROM sub
@@ -230,6 +247,9 @@ def delete_asset_subtree(asset_id: str, db_path: Optional[str] = None) -> int:
         if not ids:
             return 0
         placeholders = ",".join("?" for _ in ids)
+        # Silinen varlıkların geçmiş kayıtları da aynı transaction içinde temizlenir
+        # (FK/cascade yok; yetim asset_history satırı bırakılmaz).
+        conn.execute(f"DELETE FROM asset_history WHERE asset_id IN ({placeholders})", tuple(ids))
         cur = conn.execute(f"DELETE FROM assets WHERE asset_id IN ({placeholders})", tuple(ids))
         return cur.rowcount
 
@@ -441,6 +461,12 @@ def save_lookup_matrix_df(df_matrix: pd.DataFrame, username: str = "sistem", db_
                 seen.add(val)
                 clean_vals.append(val)
 
+            # Bu matris sütununda önceki kayıtlı değerler (kontrollü temsilcilik düşümü için)
+            prev_rows = conn.execute(
+                "SELECT value FROM master_lookup_values WHERE category = ?", (cat,)
+            ).fetchall()
+            prev_values = [str(r["value"]) for r in prev_rows]
+
             conn.execute("DELETE FROM master_lookup_values WHERE category = ?", (cat,))
             for idx, val in enumerate(clean_vals):
                 conn.execute(
@@ -453,11 +479,21 @@ def save_lookup_matrix_df(df_matrix: pd.DataFrame, username: str = "sistem", db_
             counts[cat] = len(clean_vals)
 
             if cat == "Temsilcilikler":
-                conn.execute("DELETE FROM representative_types")
+                # TÜM representative_types tablosunu silme: mevcut kayıtların açıklamaları
+                # ve başka yoldan eklenen temsilcilikler korunur. Yalnızca yeni değerler
+                # eklenir; bu matris sütunundan çıkarılan (önceki lookup değerlerinde olup
+                # yeni listede bulunmayan) temsilcilikler kontrollü olarak düşürülür.
                 for val in clean_vals:
                     conn.execute(
                         "INSERT OR IGNORE INTO representative_types (rep_name, created_by, created_at) VALUES (?, ?, ?)",
                         (val, username, _now_str()),
+                    )
+                removed = [v for v in prev_values if v not in seen]
+                if removed:
+                    placeholders = ",".join("?" for _ in removed)
+                    conn.execute(
+                        f"DELETE FROM representative_types WHERE rep_name IN ({placeholders})",
+                        tuple(removed),
                     )
     return counts
 

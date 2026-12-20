@@ -54,6 +54,7 @@ def _conn_ctx(db_path: Optional[str] = None) -> Generator[sqlite3.Connection, No
     conn.row_factory = sqlite3.Row
     conn.execute("PRAGMA journal_mode=WAL;")
     conn.execute("PRAGMA busy_timeout=8000;")
+    conn.execute("PRAGMA synchronous=NORMAL;")
     try:
         yield conn
         conn.commit()
@@ -204,7 +205,7 @@ def restore_dismissed_substation_alert(alert_key: str, db_path: Optional[str] = 
         _ensure_dismissals_table(conn)
         cur = conn.execute(
             "DELETE FROM substation_alert_dismissals WHERE alert_key = ?",
-            (str(alert_key),),
+            (str(alert_key).strip(),),
         )
         return cur.rowcount > 0
 
@@ -221,17 +222,24 @@ def classify_substation_event(description: str) -> tuple[str, str, str]:
         voltage = "154 kV"
 
     # Kategori & Planlı/Plansız
+    _equip_keys = ("KABLO BAŞLIĞ", "KABLO BASLIG", "AKIM TRAFO", "KESİCİ", "KESICI", "İZOLATÖR", "IZOLATOR", "HYDRAN")
     if "ŞALT BAKIM" in txt or "SALT BAKIM" in txt:
         return "Planlı Şalt Bakımı", "Planlı Bakım / Çalışma", voltage
-    if any(k in txt for k in ("MESAFE KOR", "RÖLE", "ROLE", "AÇMA", "ACMA", "AÇTI", "ACTI", "FİBER", "FIBER", "PATLADI", "ARIZA")):
-        if any(k in txt for k in ("KABLO BAŞLIĞ", "KABLO BASLIG", "AKIM TRAFO", "KESİCİ", "KESICI", "İZOLATÖR", "IZOLATOR", "HYDRAN")):
+    if any(k in txt for k in ("MESAFE KOR", "RÖLE", "ROLE", "AÇMA", "ACMA", "AÇTI", "ACTI", "FİBER", "FIBER", "PATLADI")):
+        if any(k in txt for k in _equip_keys):
+            return "Şalt Ekipman Arıza / Değişim", "Plansız Arıza / Açma", voltage
+        return "ENH / Koruma Rölesi Açması", "Plansız Arıza / Açma", voltage
+    # TEİAŞ/AKÇALAR/TM ÇALIŞMA kontrolü genel ARIZA kelimesinden ÖNCE gelir:
+    # "TEİAŞ ENH ... ARIZA" gibi metinler yanlışlıkla koruma rölesi dalına düşmez.
+    if any(k in txt for k in ("TEİAŞ", "TEIAS", "AKÇALAR", "AKCALAR", "TM ÇALIŞMA", "TM CALISMA")):
+        return "TEİAŞ / Şebeke Kesintisi", "Planlı Bakım / Çalışma", voltage
+    if "ARIZA" in txt:
+        if any(k in txt for k in _equip_keys):
             return "Şalt Ekipman Arıza / Değişim", "Plansız Arıza / Açma", voltage
         return "ENH / Koruma Rölesi Açması", "Plansız Arıza / Açma", voltage
     if any(k in txt for k in ("AKIM TRAFO", "İZOLATÖR", "IZOLATOR", "HYDRAN", "DEĞİŞİM", "DEGISIM", "MONTAJ", "KABLO BAŞLIĞ")):
         is_plan = "Planlı Bakım / Çalışma" if any(k in txt for k in ("MONTAJ", "DEĞİŞİM", "DEGISIM")) else "Plansız Arıza / Açma"
         return "Şalt Ekipman Arıza / Değişim", is_plan, voltage
-    if any(k in txt for k in ("TEİAŞ", "TEIAS", "AKÇALAR", "AKCALAR", "TM ÇALIŞMA", "TM CALISMA")):
-        return "TEİAŞ / Şebeke Kesintisi", "Planlı Bakım / Çalışma", voltage
     if any(k in txt for k in ("ENH BAKIM", "ENH", "İRTİBAT", "IRTIBAT", "BAĞLANMA", "BAGLANMA", "İKAZ TOPU", "IKAZ TOPU")):
         return "ENH Bakım / Bağlantı", "Planlı Bakım / Çalışma", voltage
     return "Diğer Şalt Kesintisi", "Plansız Arıza / Açma", voltage
@@ -255,6 +263,7 @@ def list_substation_outages(plant_id: Optional[str] = None, db_path: Optional[st
                 "id", "plant_id", "voltage_level", "event_category", "planned_type",
                 "status", "start_ts", "end_ts", "is_ongoing", "duration_hours",
                 "description", "action_taken", "source", "islem_kaydi_id", "created_by",
+                "created_at", "updated_at",
             ]
         )
     return pd.DataFrame([dict(r) for r in rows])
@@ -274,11 +283,13 @@ def upsert_substation_outage(record: Dict[str, Any], db_path: Optional[str] = No
     is_ongoing = 1 if bool(record.get("is_ongoing")) else 0
     end_ts = None if is_ongoing else record.get("end_ts")
 
-    # Süre otomatik hesapla
+    # Süre otomatik hesapla; bitmemiş (is_ongoing=False) kayıtta end < start reddedilir.
     dur_h = float(record.get("duration_hours") or 0.0)
+    s_dt = pd.to_datetime(record.get("start_ts"), errors="coerce")
+    e_dt = pd.Timestamp(datetime.datetime.now()) if is_ongoing else pd.to_datetime(end_ts, errors="coerce")
+    if (not is_ongoing) and pd.notna(s_dt) and pd.notna(e_dt) and e_dt < s_dt:
+        raise ValueError("Bitiş zamanı başlangıç zamanından önce olamaz.")
     try:
-        s_dt = pd.to_datetime(record["start_ts"], errors="coerce")
-        e_dt = pd.Timestamp(datetime.datetime.now()) if is_ongoing else pd.to_datetime(end_ts, errors="coerce")
         if pd.notna(s_dt) and pd.notna(e_dt) and e_dt >= s_dt:
             dur_h = round((e_dt - s_dt).total_seconds() / 3600.0, 2)
     except Exception:

@@ -97,6 +97,8 @@ def get_table_counts(db_path: Optional[str] = None) -> Dict[str, int]:
             "assets",
             "asset_type_templates",
             "asset_history",
+            "representative_types",
+            "master_lookup_values",
         ):
             out[tbl] = int(conn.execute(f"SELECT COUNT(*) FROM {tbl}").fetchone()[0])
     return out
@@ -298,7 +300,10 @@ def upsert_personnel(data: Dict[str, Any], username: str = "sistem", db_path: Op
     uname = str(data.get("username") or "").strip()
     with _DB_LOCK, _conn_ctx(db_path) as conn:
         if not pid_key and uname:
-            ex = conn.execute("SELECT person_id FROM personnel WHERE username=?", (uname,)).fetchone()
+            # username eşleşmesi de full_name gibi büyük/küçük harfe duyarsız
+            ex = conn.execute(
+                "SELECT person_id FROM personnel WHERE LOWER(username) = LOWER(?)", (uname,)
+            ).fetchone()
             if ex:
                 pid_key = ex["person_id"]
         if not pid_key:
