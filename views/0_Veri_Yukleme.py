@@ -13,6 +13,22 @@ from views.components import upload_widget as _upload_widget
 
 logger = logging.getLogger(__name__)
 
+
+def _audit_expected_slots_and_mask(ts_series, start_date, end_date):
+    """Veri denetimi dilim sayısı ve maskesi (bitiş günü tamamen dahil).
+
+    Seçilen aralık [başlangıç 00:00, bitiş+1 gün 00:00) yarı-açık penceredir;
+    10 dk ızgarada 1 gün = 144 dilim beklenir. Eski `between(start, end)`
+    davranışı bitiş gününü yalnız 00:00 anında sayıp son günü atlatıyordu.
+    """
+    _s_dt = pd.Timestamp(start_date)
+    _e_next = pd.Timestamp(end_date) + pd.Timedelta(days=1)
+    _slots = len(pd.date_range(_s_dt, _e_next, freq='10min', inclusive='left'))
+    _ts = pd.to_datetime(ts_series, errors='coerce')
+    _mask = (_ts >= _s_dt) & (_ts < _e_next)
+    return _slots, _mask
+
+
 inject_corporate_css()
 
 # Aktif seçili santral (app.py tarafından merkezi olarak yönetilir)
@@ -280,8 +296,7 @@ elif active_yukleme_tab == "📥 Veri Yükleme & Saha Özeti":
         else:
             _s_dt = pd.Timestamp(_a_start)
             _e_dt = pd.Timestamp(_a_end)
-            _slots = len(pd.date_range(_s_dt, _e_dt, freq='10min'))
-            _mask_a = _ts_a.between(_s_dt, _e_dt)
+            _slots, _mask_a = _audit_expected_slots_and_mask(_ts_a, _a_start, _a_end)
             _turbs_a = sorted(_df_audit['Turbine'].astype(str).unique().tolist()) if 'Turbine' in _df_audit.columns else []
             _n_t = len(_turbs_a)
             _expected = _slots * _n_t

@@ -416,7 +416,7 @@ def render(**ctx):
     if not has_theo:
         from services.plant_data_service import ensure_plant_power_curve_state
 
-        _ba_plant = active_plant or st.session_state.get('selected_plant', '')
+        _ba_plant = _active_plant_ba or st.session_state.get('selected_plant', '')
         _ss_map, _ss_cur = ensure_plant_power_curve_state(_ba_plant, st.session_state)
         m_pc = _ss_map.get(selected_turbine, 'Teorik') if isinstance(_ss_map, dict) else 'Teorik'
         if m_pc and isinstance(_ss_cur, dict) and m_pc in _ss_cur:
@@ -677,7 +677,7 @@ def render(**ctx):
             save_plant_webhook,
             send_teams_before_after_card,
         )
-        _plant_lbl = _active_plant_ba or str(active_plant or "Santral")
+        _plant_lbl = _active_plant_ba or str(st.session_state.get('selected_plant', '') or 'Santral')
         _wh_url, _wh_src = get_webhook_for_plant(_plant_lbl)
         _src_badge = {
             "plant": f"🏭 Santrale Özel Webhook (`{_plant_lbl}`)",

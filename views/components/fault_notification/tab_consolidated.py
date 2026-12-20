@@ -11,6 +11,18 @@ import base64
 from theme import render_section_header, render_metric_card
 from utils.case_pdf_generator import generate_case_dossier_pdf
 
+
+def _deleted_points_sig(deleted_points) -> tuple:
+    """Önbellek imzası için silinen noktaların deterministik içerik özeti.
+
+    `len(...)` yerine içerik kullanılır: aynı sayıda farklı nokta silindiğinde
+    (ör. {1,2} -> {1,3}) imza değişir ve sonuç bayat kalmaz.
+    """
+    try:
+        return tuple(sorted(map(str, deleted_points or ())))
+    except Exception:
+        return ()
+
 def render_tab_consolidated(
     df_scada,
     time_col,
@@ -59,7 +71,7 @@ def render_tab_consolidated(
                 str(st.session_state.get('yaw_threshold_deg', 5.0)),
                 str(st.session_state.get('pitch_threshold_deg', 2.5)),
                 str(st.session_state.get('avail_threshold_pct', 95.0)),
-                len(st.session_state.get('deleted_points', set()) or []),
+                _deleted_points_sig(st.session_state.get('deleted_points', set())),
                 len(df_scada), str(_ct.min()), str(_ct.max()),
             )
         except Exception:

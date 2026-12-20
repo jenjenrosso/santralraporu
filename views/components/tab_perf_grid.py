@@ -39,6 +39,60 @@ def _get_turbine_rated_mw(t_code, pc_mapping, pc_curves, default_mw=3.45, plant_
 from domain.tab_context import PerformanceTabContext
 
 
+def _df_content_sig(df, time_col=None, power_col=None):
+    """Önbellek imzası için bellek adresinden bağımsız içerik özeti.
+
+    (satır sayısı, zaman min, zaman max, türbin sayısı, toplam güç) döndürür.
+    `id(df)` yerine kullanılır: aynı içerikli yeni DataFrame aynı imzayı verir,
+    içerik değiştiğinde (satır/zaman/türbin/güç) imza değişir.
+    """
+    if df is None or getattr(df, "empty", True):
+        return (0, None, None, 0, 0.0)
+    try:
+        n = int(len(df))
+    except Exception:
+        n = 0
+    tmin = tmax = None
+    t_candidates = []
+    if time_col and time_col in df.columns:
+        t_candidates.append(time_col)
+    for c in ("Date", "Time from", "PCTimeStamp", "Timestamp", "Start_Time", "Start Time"):
+        if c in df.columns and c not in t_candidates:
+            t_candidates.append(c)
+    for c in df.columns:
+        if c not in t_candidates and pd.api.types.is_datetime64_any_dtype(df[c]):
+            t_candidates.append(c)
+    for c in t_candidates:
+        try:
+            ts = pd.to_datetime(df[c], errors="coerce").dropna()
+        except Exception:
+            continue
+        if not ts.empty:
+            tmin, tmax = str(ts.min()), str(ts.max())
+            break
+    n_turb = 0
+    for c in ("Turbine", "Turbine_ID", "Unit"):
+        if c in df.columns:
+            try:
+                n_turb = int(df[c].dropna().astype(str).nunique())
+            except Exception:
+                n_turb = 0
+            break
+    total = 0.0
+    p_cols = []
+    if power_col and power_col in df.columns:
+        p_cols.append(power_col)
+    for c in ("Prod_MWh", "Prod_Clip_MWh", "ActivePower_kW", "ActivePower", "Power_kW"):
+        if c in df.columns and c not in p_cols:
+            p_cols.append(c)
+    for c in p_cols:
+        try:
+            total += float(pd.to_numeric(df[c], errors="coerce").fillna(0.0).sum())
+        except Exception:
+            pass
+    return (n, tmin, tmax, n_turb, round(total, 4))
+
+
 def render(**kwargs):
     ctx = PerformanceTabContext.from_kwargs(
         default_rated_kw=3450.0,
@@ -136,12 +190,10 @@ def render(**kwargs):
             start_date,
             end_date,
             bool(use_density),
-            id(df_daily) if df_daily is not None else 0,
+            _df_content_sig(df_daily, time_col='Date'),
             len(df_daily_sub),
-            id(df_scada_filtered) if df_scada_filtered is not None else 0,
-            len(df_scada_filtered) if df_scada_filtered is not None else 0,
-            id(df_event_filtered) if df_event_filtered is not None else 0,
-            len(df_event_filtered) if df_event_filtered is not None else 0,
+            _df_content_sig(df_scada_filtered, time_col=time_col, power_col=power_col or p_col),
+            _df_content_sig(df_event_filtered, time_col='Time from'),
             tuple(turbines),
         )
         _perf_cache = st.session_state.get('_cache_perf_grid_summary')

@@ -2,6 +2,7 @@
 Sekme 3: Pitch Dinamikleri Anomalileri
 Borusan EnBW Enerji — Ruzgar Santrali Isletme Platformu
 """
+import re
 import streamlit as st
 import pandas as pd
 import numpy as np
@@ -9,7 +10,36 @@ import plotly.express as px
 import plotly.graph_objects as go
 from theme import render_section_header, render_metric_card
 from loaders.column_resolver import resolve_run_counter_col
+from loaders.metadata_loader import resolve_turbine_meta
 from services.performance_pipeline import filter_full_operation_slices
+
+
+def _resolve_pitch_plant(active_plant) -> str:
+    """Pitch meta çözümü için aktif saha: önce fonksiyon parametresi, sonra oturum."""
+    return str(active_plant or st.session_state.get('selected_plant', '') or '')
+
+
+def _resolve_pitch_meta(meta_all_p, active_plant_p, turbine_code) -> dict:
+    """Seçili sahanın türbin metasını `resolve_turbine_meta` ile çözer (seri-no uyumlu)."""
+    plant_meta = meta_all_p.get(active_plant_p, {}) if isinstance(meta_all_p, dict) else {}
+    return resolve_turbine_meta(plant_meta, turbine_code) or {}
+
+
+def _is_hydraulic_pitch_system(m_model: str, plant_lower: str, m_str: str) -> bool:
+    """Pitch sistemi sınıflandırması (hidrolik LVDT mi, elektrikli motor mu).
+
+    'pc1' eşleşmesi tam token olarak aranır (`\\bpc1\\b`); böylece 'pc10'..'pc19'
+    gibi kodlar yanlışlıkla 'pc1' alt-metnine takılmaz.
+    """
+    m_model = str(m_model or '').lower()
+    plant_lower = str(plant_lower or '').lower()
+    m_str = str(m_str or '').lower()
+    return bool(
+        any(k in m_model for k in ['v90', 'v112', 'v126', 'v136', 'vestas', 'g90', 'g97', 'g114', 'sg', 'swt', 'siemens', 'gamesa']) or
+        any(k in plant_lower for k in ['bandirma', 'balabanli', 'kiyikoy', 'fuat', 'pelit']) or
+        any(k in m_str for k in ['vestas', 'v90', 'v112', 'siemens', 'gamesa', 'sgre', 'g90', 'g97', 'sg', 'pc18', 'pc21', 'pc22', 'pc23', 'pc24', 'pc25']) or
+        re.search(r'\bpc1\b', m_str) is not None
+    )
 
 def render_tab_pitch(
     df_scada,
@@ -121,16 +151,12 @@ def render_tab_pitch(
         # Portföy Kuralı: Vestas ve Siemens Gamesa -> Hidrolik Pistonlu (LVDT)
         #                 Nordex ve GE -> Elektrik Motorlu (Encoder/Servo)
         meta_all_p = st.session_state.get('turbine_metadata', {})
-        active_plant_p = st.session_state.get('selected_plant', '')
-        p_meta = meta_all_p.get(active_plant_p, {}).get(t_item, {})
+        active_plant_p = _resolve_pitch_plant(active_plant)
+        p_meta = _resolve_pitch_meta(meta_all_p, active_plant_p, t_item)
         m_model = str(p_meta.get('model', '')).lower()
         plant_lower = str(active_plant_p).lower()
         
-        is_hydraulic = (
-            any(k in m_model for k in ['v90', 'v112', 'v126', 'v136', 'vestas', 'g90', 'g97', 'g114', 'sg', 'swt', 'siemens', 'gamesa']) or
-            any(k in plant_lower for k in ['bandirma', 'balabanli', 'kiyikoy', 'fuat', 'pelit']) or
-            any(k in m_str for k in ['vestas', 'v90', 'v112', 'siemens', 'gamesa', 'sgre', 'g90', 'g97', 'sg', 'pc1', 'pc18', 'pc21', 'pc22', 'pc23', 'pc24', 'pc25'])
-        )
+        is_hydraulic = _is_hydraulic_pitch_system(m_model, plant_lower, m_str)
         p_type = "Hidrolik Pistonlu (LVDT)" if is_hydraulic else "Elektrikli Motorlu (Encoder)"
         brand_label = "Vestas / SGRE" if is_hydraulic else "Nordex / GE"
         

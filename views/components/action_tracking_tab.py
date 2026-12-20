@@ -10,6 +10,7 @@ from datetime import datetime
 import io
 import json
 import logging
+import re
 import pandas as pd
 import streamlit as st
 
@@ -106,7 +107,7 @@ def _render_manual_action_form(active_plant, plants_in_acts: list):
                 if not m_emails or not m_subj:
                     st.error("Lütfen zorunlu alanları (Muhatap e-posta ve Konu) doldurunuz.")
                 else:
-                    r_list = [e.strip() for e in m_emails.split(",") if e.strip()]
+                    r_list = _split_email_recipients(m_emails)
                     t_list = [t.strip() for t in m_turbs.split(",") if t.strip()]
                     new_act = create_action(
                         plant=m_plant,
@@ -122,6 +123,15 @@ def _render_manual_action_form(active_plant, plants_in_acts: list):
                     )
                     st.success(f"✅ [{new_act['id']}] numaralı açık aksiyon '{new_act['target_company']}' ({new_act['target_person']}) için başarıyla oluşturuldu!")
                     st.rerun()
+
+
+def _split_email_recipients(raw) -> list:
+    """E-posta alıcılarını virgül (,) ve noktalı virgül (;) ile ayırır.
+
+    `action_detail_panel` ile tutarlı: kullanıcılar Outlook alışkanlığıyla
+    noktalı virgülle ayrılmış liste yapıştırabilir.
+    """
+    return [e.strip() for e in re.split(r"[;,]", str(raw or "")) if e.strip()]
 
 
 def _tracking_see_all_plants() -> bool:

@@ -265,6 +265,8 @@ def render(**kwargs):
                         updated_master = pd.concat([updated_master, new_rows_clean], ignore_index=True)
 
                     # Parquet dosyasına atomik ve güvenli olarak kaydet
+                    # (yalnızca görünüm için üretilen 'Calculated Lost kWh (Selected)' diskte tutulmaz)
+                    updated_master = updated_master.drop(columns=['Calculated Lost kWh (Selected)'], errors='ignore')
                     save_parquet_atomic(updated_master, target_path)
 
                     # Session state'i güncelle
@@ -367,6 +369,8 @@ def render(**kwargs):
                             updated_master = updated_master.drop(index=secondary_indices).reset_index(drop=True)
 
                             # Parquet dosyasına atomik ve güvenli kaydet
+                            # (yalnızca görünüm için üretilen 'Calculated Lost kWh (Selected)' diskte tutulmaz)
+                            updated_master = updated_master.drop(columns=['Calculated Lost kWh (Selected)'], errors='ignore')
                             save_parquet_atomic(updated_master, target_path)
 
                             # Session state ve önbelleği güncelle
