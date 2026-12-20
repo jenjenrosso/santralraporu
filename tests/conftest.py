@@ -90,8 +90,9 @@ def isolated_prod_stores(tmp_path, monkeypatch):
     _temp_json(_tracker, "ACTIONS_FILE", _tracker.ACTIONS_FILE)
     monkeypatch.setattr(_tracker, "_actions_db_initialized", False)
 
-    # Manuel anomaliler: klonla.
+    # Manuel anomaliler: klonla (JSON aynası da izole edilir; canlı data/ yazılmaz).
     _temp_db(_anom, "ANOMALIES_DB_FILE", _anom.ANOMALIES_DB_FILE)
+    _temp_json(_anom, "MANUAL_ANOMALIES_FILE", _anom.MANUAL_ANOMALIES_FILE)
     monkeypatch.setattr(_anom, "_initialized", False)
 
     yield

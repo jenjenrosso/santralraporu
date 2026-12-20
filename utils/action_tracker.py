@@ -4,7 +4,6 @@ import sqlite3
 import threading
 import logging
 import hashlib
-import datetime
 from datetime import datetime, timedelta
 
 logger = logging.getLogger(__name__)
@@ -405,6 +404,27 @@ def _merge_period_report(act, new_impact, new_period, new_deviation_pct, user_na
     return act
 
 
+def _next_daily_action_id(actions, now_dt) -> str:
+    """Gün içi mevcut en yüksek `ACT-YYYYMMDD-NNN` sıra numarasının +1'ini üretir.
+
+    Mevcut kayıt sayımına dayanmadığı için aradan bir kayıt silindiğinde
+    mevcut bir ID'yi yeniden üretip `INSERT OR REPLACE` ile ezmez.
+    """
+    prefix = f"ACT-{now_dt.strftime('%Y%m%d')}-"
+    max_seq = 0
+    for act in actions or []:
+        if not isinstance(act, dict):
+            continue
+        aid = str(act.get("id") or "")
+        if not aid.startswith(prefix):
+            continue
+        tail = aid[len(prefix):]
+        seq_part = tail.split("-", 1)[0]
+        if seq_part.isdigit():
+            max_seq = max(max_seq, int(seq_part))
+    return f"{prefix}{max_seq + 1:03d}"
+
+
 def create_action(    plant,
     turbines,
     anomaly_type,
@@ -446,7 +466,7 @@ def create_action(    plant,
         
         n_turbs = len(turb_list)
         even_loss = round(impact_mwh / n_turbs, 1) if n_turbs > 0 else 0.0
-        batch_id = f"ACT-{now.strftime('%Y%m%d')}-{len(actions) + 1:03d}"
+        batch_id = _next_daily_action_id(actions, now)
         
         for idx, t in enumerate(turb_list):
             t_info = details_map.get(t, {})
@@ -537,7 +557,7 @@ def create_action(    plant,
             save_actions(actions)
             return _match_single
         # Tekil veya toplu standart aksiyon kaydı
-        action_id = f"ACT-{now.strftime('%Y%m%d')}-{len(actions) + 1:03d}"
+        action_id = _next_daily_action_id(actions, now)
         new_record = {
             "id": action_id,
             "plant": plant,

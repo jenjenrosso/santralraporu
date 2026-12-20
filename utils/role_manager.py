@@ -360,8 +360,9 @@ def save_role_permissions(permissions_dict):
     _ROLE_PERMS_CACHE["data"] = None
 
 def get_user_overrides():
+    """Kullanıcı override sözlüğünün derin kopyasını döner; çağıran önbelleği bozamaz."""
     perms = _load_role_permissions_cached_ro()
-    return perms.get("_user_overrides", {})
+    return _copy.deepcopy(perms.get("_user_overrides", {}))
 
 def get_user_override(username):
     if not username:
@@ -390,12 +391,19 @@ def remove_user_override(username):
         save_role_permissions(perms)
 
 def _company_allows(module_id: str) -> bool:
-    """Sirket seviyesi anahtar (company.yaml > modules). Kapaliysa rol ne olursa olsun gizlenir."""
+    """Sirket seviyesi anahtar (company.yaml > modules). Kapaliysa rol ne olursa olsun gizlenir.
+
+    Okuma hatasında fail-closed: modül kapalı (False) kabul edilir.
+    """
     try:
         from config.company import get_module_enabled
         return bool(get_module_enabled(module_id))
-    except Exception:
-        return True
+    except Exception as e:
+        logger.warning(
+            "company modül anahtarı okunamadı (%s); erişim fail-closed kapatıldı: %s",
+            module_id, e,
+        )
+        return False
 
 
 def can_access_module(role, module_id, username=None):
@@ -607,15 +615,30 @@ def filter_authorized_plants(plants, role: str = None, user_plant: str = None):
 
 
 def filter_df_by_authorized_plants(df, plant_col: str, role: str = None, user_plant: str = None):
-    """Veri çerçevesini yetkili sahalara süzer (satır bazında fail-closed)."""
-    import pandas as _pd
+    """Veri çerçevesini yetkili sahalara süzer (satır bazında fail-closed).
 
-    if df is None or getattr(df, "empty", True) or plant_col not in getattr(df, "columns", []):
+    - `df` boşsa/None ise olduğu gibi döner.
+    - Tüm-saha yetkisi olan kullanıcı için çerçeve olduğu gibi döner.
+    - Tüm-saha yetkisi OLMAYAN kullanıcı için `plant_col` kolonu yoksa veri
+      sızdırmamak için boş çerçeve (`df.iloc[0:0]`) döner ve uyarı loglanır.
+    """
+    if df is None:
         return df
     if role is None and user_plant is None:
         _u = _read_session_user()
         role = _u.get("role", "")
         user_plant = _u.get("plant", "")
+    if getattr(df, "empty", True):
+        return df
+    if plant_col not in getattr(df, "columns", []):
+        if has_all_plants_access(role, user_plant):
+            return df
+        logger.warning(
+            "filter_df_by_authorized_plants: '%s' kolonu bulunamadı; "
+            "kısıtlı kullanıcı için boş çerçeve döndürülüyor (fail-closed).",
+            plant_col,
+        )
+        return df.iloc[0:0]
     if has_all_plants_access(role, user_plant):
         return df
     mask = df[plant_col].astype(str).map(lambda v: is_plant_authorized(v, role=role, user_plant=user_plant))
@@ -667,7 +690,8 @@ PTF_VIEW_ROLES = set(ALL_PLANTS_ROLES) | {"Şef Teknisyen"}
 def can_update_financial_ptf(role: str = None, user_plant: str = None, username: str = None) -> bool:
     """Global PTF güncelleme yetkisi — yalnızca owner + tüm-saha yöneticileri.
 
-    `Şef Teknisyen` dahil tüm tek sahalı rollerde fail-closed False döner.
+    `Şef Teknisyen` dahil tüm tek sahalı rollerde `user_plant` 'Tümü'/'Tüm Santraller'
+    olsa bile fail-closed False döner.
     """
     if role is None and user_plant is None and username is None:
         _u = _read_session_user()
@@ -682,8 +706,6 @@ def can_update_financial_ptf(role: str = None, user_plant: str = None, username:
     if is_owner_user(username):
         return True
     if (role or "").strip() in ALL_PLANTS_ROLES:
-        return True
-    if str(user_plant or "").strip() in ("Tümü", "Tüm Santraller") and bool(str(username or "").strip()):
         return True
     return False
 

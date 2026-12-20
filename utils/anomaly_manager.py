@@ -143,6 +143,28 @@ def load_manual_anomalies(plant=None):
                     logger.warning("Legacy JSON fallback okuma uyarısı: %s", ex_j)
             return []
 
+def _next_manual_anomaly_id(all_anomalies, now_dt=None) -> str:
+    """Gün içi mevcut en yüksek `MAN-YYYYMMDD-NNN` sıra numarasının +1'ini üretir.
+
+    Kayıt sayımına dayanmadığı için aradan bir kayıt silindiğinde mevcut bir
+    ID'yi yeniden üretip `INSERT` ile ezmez.
+    """
+    now_dt = now_dt or datetime.now()
+    prefix = f"MAN-{now_dt.strftime('%Y%m%d')}-"
+    max_seq = 0
+    for a in all_anomalies or []:
+        if not isinstance(a, dict):
+            continue
+        aid = str(a.get("id") or "")
+        if not aid.startswith(prefix):
+            continue
+        tail = aid[len(prefix):]
+        seq_part = tail.split("-", 1)[0]
+        if seq_part.isdigit():
+            max_seq = max(max_seq, int(seq_part))
+    return f"{prefix}{max_seq + 1:03d}"
+
+
 def save_manual_anomaly(
     plant: str,
     turbine: str,
@@ -156,17 +178,18 @@ def save_manual_anomaly(
     detected_by: str = "Mühendis",
     notes: str = ""
 ):
-    """Yeni bir manuel anomali kaydı oluşturur, SQLite WAL tablosuna ve atomik JSON'a kaydeder."""
+    """Yeni bir manuel anomali kaydı oluşturur, SQLite WAL tablosuna ve atomik JSON'a kaydeder.
+
+    SQLite yazımı başarısız olursa sahte başarı döndürmez; `None` döner.
+    """
     _init_db()
     with _lock:
         all_anomalies = load_manual_anomalies()
-        today_str = datetime.now().strftime("%Y%m%d")
-        count_today = sum(1 for a in all_anomalies if a.get('id', '').startswith(f"MAN-{today_str}")) + 1
-        new_id = f"MAN-{today_str}-{count_today:03d}"
-        
+        new_id = _next_manual_anomaly_id(all_anomalies)
+
         if not detection_timestamp:
             detection_timestamp = datetime.now().strftime("%d.%m.%Y %H:%M:%S")
-            
+
         created_at = datetime.now().strftime("%d.%m.%Y %H:%M:%S")
         
         rec = {
@@ -190,7 +213,7 @@ def save_manual_anomaly(
         try:
             with _get_db() as conn:
                 conn.execute("""
-                    INSERT OR REPLACE INTO manual_anomalies (
+                    INSERT INTO manual_anomalies (
                         id, plant, turbine, category, diagnosis, action,
                         impact_mwh, deviation_desc, severity, detection_type,
                         detection_method, detection_timestamp, detected_by, notes, created_at
@@ -204,22 +227,30 @@ def save_manual_anomaly(
                 ))
         except Exception as e:
             logger.error("save_manual_anomaly SQLite write error: %s", e)
-            
+            return None
+
         full_list = load_manual_anomalies()
         _sync_to_json_atomic(full_list)
         return rec
 
-def delete_manual_anomaly(anomaly_id: str):
-    """Belirtilen ID'ye sahip manuel anomali kaydını SQLite ve JSON'dan siler."""
+def delete_manual_anomaly(anomaly_id: str) -> bool:
+    """Belirtilen ID'ye sahip manuel anomali kaydını SQLite ve JSON'dan siler.
+
+    Dönüş: gerçekten bir satır silindiyse `True`; kayıt yoksa veya SQLite
+    hatası oluşursa `False`.
+    """
     _init_db()
     with _lock:
         try:
             with _get_db() as conn:
-                conn.execute("DELETE FROM manual_anomalies WHERE id = ?", (anomaly_id,))
+                cur = conn.execute("DELETE FROM manual_anomalies WHERE id = ?", (anomaly_id,))
+                deleted = bool(cur.rowcount is not None and cur.rowcount > 0)
         except Exception as e:
             logger.error("delete_manual_anomaly SQLite error: %s", e)
-            
-        full_list = load_manual_anomalies()
-        _sync_to_json_atomic(full_list)
-        return True
+            return False
+
+        if deleted:
+            full_list = load_manual_anomalies()
+            _sync_to_json_atomic(full_list)
+        return deleted
 

@@ -40,11 +40,12 @@ def send_teams_operation_notification(op, event_type="OPEN", user_str=""):
     Microsoft Teams kanalına zengin formatlı bildirim kartı iletir.
     Kurumsal SSL Proxy ve Power Platform Workflows tam uyumludur.
     """
-    cfg = get_teams_config()
-    if not cfg.get("enabled", True):
+    cfg = get_teams_config() or {}
+    # `enabled` anahtarı yoksa fail-closed kapalı kabul edilir.
+    if not cfg.get("enabled", False):
         return False, "Teams bildirimleri devre dışı bırakılmış."
-        
-    webhook_url = cfg.get("webhook_url", "").strip()
+
+    webhook_url = str(cfg.get("webhook_url") or "").strip()
     is_open = (event_type.upper() == "OPEN")
     
     # Kart Başlığı ve Renkleri
@@ -230,16 +231,23 @@ def send_teams_operation_notification(op, event_type="OPEN", user_str=""):
             else:
                 return False, f"Teams Webhook Yanıt Hatası (HTTP {response.status_code}): {response.text[:120]}"
         else:
-            # Simülasyon Modu
-            log_activity(
-                modul="Santral İşletme Modülü",
-                menu="İşlem Kaydı",
-                sekme="Teams Bildirimi",
-                islem_tipi="💬 Teams Bildirimi",
-                detay=f"[Teams Simülasyonu] {event_type} bildirimi oluşturuldu: [{op.get('santral')}] {op.get('sistem')} ({op.get('olay')})",
-                saha=op.get('santral', '-')
+            # Boş ya da geçersiz/yanlış yazılmış URL: gerçek gönderim yapılmadı,
+            # başarı izlenimi vermeden açık hata döndür (fail-closed).
+            try:
+                log_activity(
+                    modul="Santral İşletme Modülü",
+                    menu="İşlem Kaydı",
+                    sekme="Teams Bildirimi",
+                    islem_tipi="💬 Teams Bildirimi",
+                    detay=f"[Teams Gönderilmedi] Geçersiz/boş webhook URL nedeniyle {event_type} bildirimi iletilemedi: [{op.get('santral')}] {op.get('sistem')} ({op.get('olay')})",
+                    saha=op.get('santral', '-')
+                )
+            except Exception as ex_log:
+                logger.warning("Teams gönderilemedi log kaydı yazılamadı: %s", ex_log)
+            return False, (
+                "Teams bildirimi gönderilmedi: geçerli bir Webhook URL tanımlı değil "
+                "(URL boş, http(s) değil veya desteklenen bir Teams/Power Automate adresi değil)."
             )
-            return True, "Teams bildirim kartı oluşturuldu ve loglandı (Webhook URL girildiğinde doğrudan kanala basılacaktır)."
     except Exception as e:
         return False, f"Teams gönderim hatası: {e}"
 

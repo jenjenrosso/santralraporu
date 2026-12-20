@@ -564,7 +564,7 @@ def render_login_overlay(users: dict):
 
     st.session_state.show_overlay = False
     st.session_state.logged_in = True
-    st.session_state.user = users[st.session_state.username]
+    st.session_state.user = users.get(st.session_state.username, {})
     st.session_state.user['username'] = st.session_state.username
     st.query_params["u"] = st.session_state.username
     st.rerun()
@@ -572,6 +572,26 @@ def render_login_overlay(users: dict):
 def send_admin_registration_alert(r_name, r_username, r_email, r_phone, r_role, r_plant, users):
     """Sunucu modunda otomatik e-posta bildirimi devre dışıdır."""
     return False, "Sunucu modunda otomatik e-posta bildirimi devre dışıdır."
+
+
+def _resolve_sso_auto_login_user(detected_os_user, users):
+    """SSO otomatik giriş hedefi: yalnızca sistemde kayıtlı OS kullanıcısı.
+
+    Kayıtlı olmayan OS kullanıcısı için `None` döner; `admin` gibi başka bir
+    hesaba kesinlikle yönlendirilmez (fail-closed).
+    """
+    if not isinstance(users, dict):
+        return None
+    raw = str(detected_os_user or "").strip()
+    if not raw:
+        return None
+    if detected_os_user in users:
+        return detected_os_user
+    low = raw.lower()
+    for key in users.keys():
+        if str(key).strip().lower() == low:
+            return key
+    return None
 
 def render_login_page(users: dict):
     """Renders the corporate login page with SSO button, login form, and registration expander."""
@@ -785,13 +805,16 @@ def render_login_page(users: dict):
             btn_ms_sso = st.button("🔷 Kurumsal Hesap ile Giriş Yap (Microsoft 365 / SSO)", type="primary", use_container_width=True, key="btn_ms_sso_unified_action")
             if btn_ms_sso:
                 if getattr(settings, "allow_sso_auto_login", False):
-                    target_auth_user = detected_os_user if detected_os_user in users else "admin"
-                    st.session_state.show_overlay = True
-                    st.session_state.username = target_auth_user
-                    st.session_state["active_module"] = None
-                    st.session_state["sidebar_menu_radio"] = "📊 Filo Özeti"
-                    st.session_state.pop("nav_page_target", None)
-                    st.rerun()
+                    target_auth_user = _resolve_sso_auto_login_user(detected_os_user, users)
+                    if not target_auth_user:
+                        st.error("Kurumsal kullanıcı sistemde tanımlı değil.")
+                    else:
+                        st.session_state.show_overlay = True
+                        st.session_state.username = target_auth_user
+                        st.session_state["active_module"] = None
+                        st.session_state["sidebar_menu_radio"] = "📊 Filo Özeti"
+                        st.session_state.pop("nav_page_target", None)
+                        st.rerun()
                 else:
                     st.info("ℹ️ Güvenlik Politikası: Kurumsal SSO geçici olarak devre dışıdır. Lütfen aşağıdaki formdan şifrenizle giriş yapınız.")
 

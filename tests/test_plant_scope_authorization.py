@@ -74,8 +74,10 @@ def test_filter_df_by_authorized_plants_fail_closed():
     # Tumu yetkili -> aynen.
     out3 = rm.filter_df_by_authorized_plants(df, "plant_id", "Sistem Yöneticisi", "")
     assert len(out3) == 4
-    # Kolon yoksa / bos df aynen doner.
-    assert rm.filter_df_by_authorized_plants(df, "yok", "X", "Y") is df
+    # Kolon yoksa: kisitli kullanici bos cerceve alir (fail-closed); tum-saha yetkilisi aynen alir.
+    out_col = rm.filter_df_by_authorized_plants(df, "yok", "X", "Y")
+    assert out_col.empty and list(out_col.columns) == list(df.columns)
+    assert rm.filter_df_by_authorized_plants(df, "yok", "Sistem Yöneticisi", "") is df
     assert rm.filter_df_by_authorized_plants(pd.DataFrame(), "plant_id", "X", "Y").empty
 
 
