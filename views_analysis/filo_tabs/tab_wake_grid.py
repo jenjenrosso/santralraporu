@@ -10,6 +10,20 @@ from data_processor import calculate_iec_turbulence_metrics
 from views.components.turbine_viz import draw_turbine_2d
 
 
+def _pick_max_wake_turbine(df_turb_geo):
+    """Özet bandı için gerçek en yüksek wake kaybına sahip türbini (sıralamadan bağımsız) döner."""
+    if df_turb_geo is None or getattr(df_turb_geo, "empty", True) or "Wake_Deficit_Pct" not in getattr(df_turb_geo, "columns", []):
+        return "Yok", 0.0
+    _s = pd.to_numeric(df_turb_geo["Wake_Deficit_Pct"], errors="coerce").dropna()
+    if _s.empty:
+        return "Yok", 0.0
+    _idx = _s.idxmax()
+    _val = float(_s.loc[_idx])
+    if _val > 0.5:
+        return str(df_turb_geo.loc[_idx, "Turbine"]), _val
+    return "Yok", _val
+
+
 def render_wake_grid(
     df_scada_raw: pd.DataFrame,
     plant_meta: dict,
@@ -239,8 +253,8 @@ def render_wake_grid(
     
     # Özet Durum Bandı
     total_affected = int((df_turb_geo['Wake_Deficit_Pct'] > 0.5).sum()) if not df_turb_geo.empty else 0
-    max_wake_t = df_turb_geo.iloc[0]['Turbine'] if not df_turb_geo.empty and df_turb_geo.iloc[0]['Wake_Deficit_Pct'] > 0.5 else "Yok"
-    max_wake_val = df_turb_geo.iloc[0]['Wake_Deficit_Pct'] if not df_turb_geo.empty else 0.0
+    # Sıralama kullanıcı tarafından değiştirilse bile özet gerçek maksimum wake kaybını gösterir
+    max_wake_t, max_wake_val = _pick_max_wake_turbine(df_turb_geo)
     
     st.markdown(f"""
     <div style='background: #f8fafc; border: 1px solid #e2e8f0; border-left: 5px solid #0284c7; border-radius: 8px; padding: 10px 16px; margin: 12px 0 16px 0; font-size: 13px; color: #334155;'>

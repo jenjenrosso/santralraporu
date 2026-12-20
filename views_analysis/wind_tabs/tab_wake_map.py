@@ -27,6 +27,18 @@ from views_analysis.wind_tabs.wake_map_charts import (
 logger = logging.getLogger(__name__)
 
 
+def _wake_efficiency_pct(gross_power_kw, net_power_kw):
+    """Santral wake verimi (%); brüt potansiyel 0/geçersizse NaN döner (yanıltıcı %100 değil)."""
+    try:
+        g = float(gross_power_kw)
+        n = float(net_power_kw)
+    except (TypeError, ValueError):
+        return float("nan")
+    if pd.isna(g) or pd.isna(n) or g <= 0:
+        return float("nan")
+    return (n / g) * 100.0
+
+
 @st.dialog("🌪️ Filo Topoğrafik & Wake Etkisi [Deneysel Model]", width="large")
 def _open_topo_wake_grid_dialog(
     df_scada: pd.DataFrame,
@@ -167,7 +179,7 @@ def render_wake_map_tab(
 
     wake_loss_kw = max(0.0, gross_power_kw - net_power_kw)
     wake_loss_pct = (wake_loss_kw / gross_power_kw * 100.0) if gross_power_kw > 0 else 0.0
-    farm_wake_efficiency = (net_power_kw / gross_power_kw * 100.0) if gross_power_kw > 0 else 100.0
+    farm_wake_efficiency = _wake_efficiency_pct(gross_power_kw, net_power_kw)
 
     st.markdown("<br>", unsafe_allow_html=True)
     col_wk1, col_wk2, col_wk3, col_wk4 = st.columns(4)
@@ -178,7 +190,8 @@ def render_wake_map_tab(
     with col_wk3:
         render_metric_card("Santral Wake Kaybı", f"{wake_loss_kw/1000.0:,.1f} MW", f"%{wake_loss_pct:.1f} Kayıp", "red" if wake_loss_pct > 10 else "orange")
     with col_wk4:
-        render_metric_card("Santral Wake Verimi", f"%{farm_wake_efficiency:.1f}", f"Etkilenen: {int((df_sim['Deficit_Pct'] > 2).sum())} Türbin", "purple")
+        _eff_disp = f"%{farm_wake_efficiency:.1f}" if pd.notna(farm_wake_efficiency) else "—"
+        render_metric_card("Santral Wake Verimi", _eff_disp, f"Etkilenen: {int((df_sim['Deficit_Pct'] > 2).sum())} Türbin", "purple")
 
     render_gis_wake_map(
         df_turb_geo=df_sim,

@@ -218,7 +218,7 @@ def render_strategy_and_balance_tab(
             render_metric_card(
                 "GÖP Altı Kalan Saat",
                 f"%{sim_under:.1f}",
-                f"Önceki: %{raw_under:.1f} saat",
+                f"Önceki: %{raw_under:.1f}",
                 "green" if sim_under < raw_under else "orange",
                 info_text="Gerçekleşen üretimin GÖP tahmininin altında kaldığı saatlerin yüzdesidir. Düşük olması eksik üretim (negatif dengesizlik) riskinin azaldığını gösterir.",
             )

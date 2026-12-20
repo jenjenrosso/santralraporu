@@ -7,6 +7,21 @@ import numpy as np
 import plotly.graph_objects as go
 
 
+def _pitch_grid_fine_summary(fine_zone, pit_col_name):
+    """4-9 m/s Fine Pitch özeti: veri yoksa 0.0 değil NaN + 'Veri Yok' rozeti döner."""
+    if fine_zone is None or getattr(fine_zone, "empty", True):
+        return float("nan"), "⚪ Veri Yok", "#64748b", "#f1f5f9"
+    val = pd.to_numeric(fine_zone[pit_col_name], errors="coerce").mean()
+    if pd.isna(val):
+        return float("nan"), "⚪ Veri Yok", "#64748b", "#f1f5f9"
+    val = float(val)
+    if abs(val) <= 1.0:
+        return val, "🟢 Optimal 0°", "#16a34a", "#f0fdf4"
+    if abs(val) <= 2.5:
+        return val, "🟡 Hafif Sapma", "#d97706", "#fef3c7"
+    return val, "🔴 Erken Açılma / Ofset", "#dc2626", "#fee2e2"
+
+
 def render_pitch_grid(
     df_scada_filtered: pd.DataFrame,
     turbines: list,
@@ -56,14 +71,7 @@ def render_pitch_grid(
                 st.caption(f"{t_name} için yeterli pitch verisi yok.")
                 continue
             fine_zone = grp_pit[(grp_pit['Wind_Bin'] >= 4.0) & (grp_pit['Wind_Bin'] <= 9.0)]
-            fine_pitch_avg = fine_zone[pit_col_name].mean() if not fine_zone.empty else 0.0
-            
-            if abs(fine_pitch_avg) <= 1.0:
-                p_stat, p_clr, p_bg = "🟢 Optimal 0°", "#16a34a", "#f0fdf4"
-            elif abs(fine_pitch_avg) <= 2.5:
-                p_stat, p_clr, p_bg = "🟡 Hafif Sapma", "#d97706", "#fef3c7"
-            else:
-                p_stat, p_clr, p_bg = "🔴 Erken Açılma / Ofset", "#dc2626", "#fee2e2"
+            fine_pitch_avg, p_stat, p_clr, p_bg = _pitch_grid_fine_summary(fine_zone, pit_col_name)
                 
             fig_pit = go.Figure()
             fig_pit.add_trace(go.Scatter(
@@ -84,7 +92,11 @@ def render_pitch_grid(
                 annotations=[
                     dict(
                         x=0.98, y=1.12, xref="paper", yref="paper",
-                        text=f"<b>Pitch 0: {fine_pitch_avg:+.1f}°</b>",
+                        text=(
+                            f"<b>Pitch 0: {fine_pitch_avg:+.1f}°</b>"
+                            if pd.notna(fine_pitch_avg)
+                            else "<b>Pitch 0: Veri Yok</b>"
+                        ),
                         showarrow=False,
                         font=dict(color=p_clr, size=11),
                         bgcolor=p_bg, bordercolor=p_clr, borderwidth=1, borderpad=3

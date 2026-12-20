@@ -60,7 +60,14 @@ def render(**kwargs):
     except Exception as e:
         st.error(f"Tahmin logları okunamadı: {e}")
         return
-        
+
+    if df_logs is None or getattr(df_logs, "empty", True):
+        st.info("ℹ️ Henüz kaydedilmiş bir tahmin geçmişi bulunmuyor. Sistem '1. Türbin Mikro-Üretim Tahmini' sayfasına her girişinizde tüm irtifaları otomatik olarak arşivlemektedir.")
+        return
+    if "Plant" not in getattr(df_logs, "columns", []):
+        st.info("ℹ️ Tahmin arşivinde 'Plant' kolonu bulunmuyor; santral bazlı doğrulama yapılamıyor.")
+        return
+
     df_logs = df_logs[df_logs["Plant"] == plant_id]
     if df_logs.empty:
         st.info(f"ℹ️ '{plant_id}' santrali için henüz arşivlenmiş tahmin verisi bulunmamaktadır.")
@@ -249,12 +256,11 @@ def render(**kwargs):
 
     # Bellek optimizasyonu: geçici çerçeveleri serbest bırak ve OS RAM'ini geri ver
     import gc
-    for _var in ['df_eval_logs', 'df_plant_logs', 'df_logs', 'df_scada', 'df_merged']:
-        if _var in locals():
-            try:
-                del locals()[_var]
-            except Exception:
-                pass
+    df_eval_logs = None
+    df_plant_logs = None
+    df_logs = None
+    df_scada = None
+    df_merged = None
     gc.collect()
     try:
         from utils.state_manager import release_os_memory

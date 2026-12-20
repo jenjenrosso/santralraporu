@@ -7,6 +7,22 @@ import numpy as np
 from theme import render_section_header, render_metric_card
 from loaders.metadata_loader import resolve_turbine_meta
 
+# Pitch sapması karar ağacı ve kart eşiği tek sabit (derece)
+_RCA_PITCH_OFFSET_THRESHOLD_DEG = 2.5
+
+
+def _turbine_model_label(plant_meta, t_code) -> str:
+    """Türbinin kendi model etiketi; bilinmiyorsa '—' döner."""
+    try:
+        meta = resolve_turbine_meta(plant_meta, t_code) or {}
+        raw = meta.get("model")
+        if raw is None or pd.isna(raw):
+            return "—"
+        s = str(raw).strip()
+        return s or "—"
+    except Exception:
+        return "—"
+
 
 def render_rca_diagnostic_tab(
     df_scada: pd.DataFrame,
@@ -170,7 +186,7 @@ def render_rca_diagnostic_tab(
         confidence_pct = 90
         status_color = "green"
         
-        if pitch_off >= 2.5 or (pd.notna(base_p) and base_p >= 5.5):
+        if pitch_off >= _RCA_PITCH_OFFSET_THRESHOLD_DEG or (pd.notna(base_p) and base_p >= 5.5):
             root_cause_tag = "🔴 Pitch 0 Kalibrasyon Hatası (Erken Kapanma)"
             root_cause_type = "Donanım / Sensör Hatası (Aksiyon Gerekli)"
             rec_action = "Vestas hidrolik silindir Zero-Pin (0 pimi) ve LVDT sensör sıfır kalibrasyonu yapılmalıdır."
@@ -209,7 +225,7 @@ def render_rca_diagnostic_tab(
             
         all_diagnostics.append({
             "Turbine": t_code,
-            "Model": model_cur,
+            "Model": _turbine_model_label(plant_meta_rc, t_code),
             "Base_Pitch": base_p,
             "Pitch_Offset": pitch_off,
             "Wind_Delta": w_delta,
@@ -266,7 +282,7 @@ def render_rca_diagnostic_tab(
     with c_e1:
         p_val_str = f"{cur_diag['Base_Pitch']:.2f}°" if pd.notna(cur_diag['Base_Pitch']) else "—"
         p_off_str = f"{cur_diag['Pitch_Offset']:+.2f}°"
-        c_p_card = "red" if cur_diag['Pitch_Offset'] >= 2.0 else "green"
+        c_p_card = "red" if cur_diag['Pitch_Offset'] >= _RCA_PITCH_OFFSET_THRESHOLD_DEG else "green"
         render_metric_card("Taban Pitch Açısı (4-9 m/s)", p_val_str, f"Sapma: {p_off_str}", c_p_card)
         
     with c_e2:
@@ -285,10 +301,10 @@ def render_rca_diagnostic_tab(
         render_metric_card("Negatif Sektör Sayısı", sec_wake_str, "Düşük Üretim Olan Yönler", c_wk_card)
 
     # -------------------------------------------------------------
-    # 3. TÜM SANTRAL 29 TÜRBİN OTOMATİK TEŞHİS TABLOSU
+    # 3. TÜM SANTRAL TÜRBİN OTOMATİK TEŞHİS TABLOSU
     # -------------------------------------------------------------
     st.markdown("<br>", unsafe_allow_html=True)
-    render_section_header("📋 Santral Geneli 360° Kök Neden Teşhis Matrisi (29 Türbin)")
+    render_section_header(f"📋 Santral Geneli 360° Kök Neden Teşhis Matrisi ({len(df_diag_all)} Türbin)")
     
     df_disp_diag = df_diag_all[['Turbine', 'Model', 'Base_Pitch', 'Pitch_Offset', 'Wind_Delta', 'High_Spikes', 'Power_Delta_kW', 'Root_Cause', 'Action']].copy()
     df_disp_diag.columns = ['Türbin', 'Model', 'Taban Pitch (°)', 'Pitch Sapması (Δ°)', 'Rüzgar Sapması (ΔV)', 'Yüksek Hız Spike', 'Güç Sapması (kW)', 'Otomatik Kök Neden Teşhisi', 'Önerilen Aksiyon']

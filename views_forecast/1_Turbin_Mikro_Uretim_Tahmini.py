@@ -22,6 +22,36 @@ from services.forecast_service import (
     compute_icing_realization_matrix,
 )
 
+
+def _safe_reference_density(raw_value, fallback: float = 1.225) -> float:
+    """Referans hava yoğunluğu: NaN/Inf/<=0/geçersiz değerlerde güvenli 1.225 döner."""
+    try:
+        val = float(raw_value)
+    except (TypeError, ValueError):
+        return fallback
+    if not np.isfinite(val) or val <= 0:
+        return fallback
+    return val
+
+
+def _apply_v2_plant_power_alignment(df_fc, df_v2_pre):
+    """v2 gerçekçi üretim varsa Plant_Power_MWh ve Plant_Power_kW birlikte v2'ye hizalanır.
+
+    v1 katalog üretimi `V1_Catalog_MWh` kolonunda ayrıca korunur; v2 yoksa v1 değerleri kalır.
+    """
+    if "V1_Catalog_MWh" not in df_fc.columns and "Plant_Power_MWh" in df_fc.columns:
+        df_fc["V1_Catalog_MWh"] = pd.to_numeric(df_fc["Plant_Power_MWh"], errors="coerce").astype(float)
+    if (
+        df_v2_pre is not None
+        and not getattr(df_v2_pre, "empty", True)
+        and "V2_Realistic_MWh" in getattr(df_v2_pre, "columns", [])
+    ):
+        _v2 = pd.to_numeric(df_v2_pre["V2_Realistic_MWh"], errors="coerce").fillna(0.0).to_numpy(dtype=float)
+        df_fc["Plant_Power_MWh"] = _v2
+        df_fc["Plant_Power_kW"] = _v2 * 1000.0
+    return df_fc
+
+
 def render(**kwargs):
     _fh1, _fh2 = st.columns([7, 3])
     with _fh1:
@@ -186,12 +216,12 @@ def render(**kwargs):
         # Raw micro wind (for comparison)
         t_wind_raw = base_raw_wind * t_ratios
 
-        # Turbin-bazli referans yogunlugu (v2 motoruyla ayni kural; yoksa 1.225).
+        # Turbin-bazli referans yogunlugu (v2 motoruyla ayni kural; yoksa/gecersizse 1.225).
         try:
             from domain.operational_limits import resolve_reference_density as _rrd_fc
             from loaders.metadata_loader import resolve_turbine_meta as _rtm_fc
             _pmeta_fc = (st.session_state.get('turbine_metadata', {}) or {}).get(plant_id, {}) or {}
-            _rho_ref_t = float(_rrd_fc((_rtm_fc(_pmeta_fc, str(t)) or {}))) or 1.225
+            _rho_ref_t = _safe_reference_density(_rrd_fc((_rtm_fc(_pmeta_fc, str(t)) or {})))
         except Exception:
             _rho_ref_t = 1.225
         _air_d = pd.to_numeric(df_fc["air_density"], errors="coerce").fillna(1.225).to_numpy(dtype=float)
@@ -263,8 +293,9 @@ def render(**kwargs):
         icing_matrix_df=v2_icing_matrix_df,
         use_icing_calibration=True,
     )
-    if df_v2_pre is not None and not df_v2_pre.empty and "V2_Realistic_MWh" in df_v2_pre.columns:
-        df_fc["Plant_Power_kW"] = (df_v2_pre["V2_Realistic_MWh"].to_numpy(dtype=float) * 1000.0)
+    # v2 gerçekçi üretim varsa Plant_Power_MWh ve Plant_Power_kW birlikte v2'ye hizalanır;
+    # v1 katalog üretimi V1_Catalog_MWh kolonunda ayrıca korunur.
+    df_fc = _apply_v2_plant_power_alignment(df_fc, df_v2_pre)
 
     # Auto-log latest v2 forecast
     log_src_power = v2_turb_power if v2_turb_power else turb_power_dict
@@ -273,12 +304,8 @@ def render(**kwargs):
     log_forecast_prediction(plant_id, df_fc, hourly_turb_power)
 
     # Top KPI Metrics — v2 gerçekçi üretim ile hizalı (v1 katalog çelişkisi giderildi)
-    total_v1_mwh = float(df_fc["Plant_Power_MWh"].sum())
-    total_v2_mwh = (
-        float(df_v2_pre["V2_Realistic_MWh"].sum())
-        if (df_v2_pre is not None and not df_v2_pre.empty and "V2_Realistic_MWh" in df_v2_pre.columns)
-        else total_v1_mwh
-    )
+    total_v1_mwh = float(df_fc["V1_Catalog_MWh"].sum())
+    total_v2_mwh = float(df_fc["Plant_Power_MWh"].sum())
     total_raw_mwh = float(df_fc["Raw_Plant_Power_MWh"].sum())
     diff_v2_v1 = total_v2_mwh - total_v1_mwh
     diff_v2_pct = (diff_v2_v1 / total_v1_mwh * 100.0) if total_v1_mwh > 0 else 0.0
