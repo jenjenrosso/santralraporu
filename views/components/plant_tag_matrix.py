@@ -1,10 +1,14 @@
 """Tum santraller icin acilir akordeon (st.expander) yapisiyla aylik tag & event matrisi."""
 
+import logging
+
 import streamlit as st
 
 from loaders.metadata_loader import load_turbine_metadata
 from processing.downtime.tag_coverage import get_plant_month_drilldown, get_plant_monthly_tag_coverage
 from theme import render_section_header
+
+logger = logging.getLogger(__name__)
 
 
 def _build_expander_title(plant_name: str, cov: dict) -> str:
@@ -35,7 +39,17 @@ def render_plant_monthly_tag_matrix() -> None:
     )
 
     meta_all = load_turbine_metadata()
-    plants = list(meta_all.keys())
+    plants = list(meta_all.keys()) if isinstance(meta_all, dict) else []
+    try:
+        from utils.role_manager import filter_authorized_plants
+        plants = filter_authorized_plants(plants)
+    except Exception as exc:
+        # Fail-closed: yetki filtresi çalışamazsa diğer sahaların kapsamını gösterme.
+        logger.warning(
+            "Santral etiket matrisi yetki filtresi uygulanamadı (%s); boş liste ile devam ediliyor.",
+            exc,
+        )
+        plants = []
 
     for plant_name in plants:
         cov = get_plant_monthly_tag_coverage(plant_name)

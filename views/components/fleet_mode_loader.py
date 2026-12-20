@@ -9,6 +9,7 @@ Performans & Üretim Özeti ve Arıza & Duruş Analizi için hafif (SCADA'sız)
 """
 from __future__ import annotations
 
+import logging
 import os
 import re
 from typing import Dict, List, Tuple
@@ -21,6 +22,8 @@ from config.data_paths import oku_event
 from config.plant_registry import list_plants
 # Tek kaynak: kurulu güç sözlüğü services.kpi_engine içinde tutulur.
 from services.kpi_engine import KNOWN_CAPACITIES_MW  # noqa: E402,F401
+
+logger = logging.getLogger(__name__)
 
 
 def _short_plant(pid: str) -> str:
@@ -73,8 +76,13 @@ def list_fleet_wind_plants(apply_auth: bool = False) -> List[str]:
         try:
             from utils.role_manager import filter_authorized_plants
             out = filter_authorized_plants(out)
-        except Exception:
-            pass
+        except Exception as exc:
+            # Fail-closed: yetki filtresi çalışamazsa tüm filoyu açma.
+            logger.warning(
+                "Filo modu yetkili santral filtresi uygulanamadı (%s); boş liste dönülüyor.",
+                exc,
+            )
+            out = []
     return out
 
 

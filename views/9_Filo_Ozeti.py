@@ -202,8 +202,13 @@ def _fleet_authorized_plants_and_sig():
     try:
         from utils.role_manager import filter_authorized_plants
         plants = filter_authorized_plants(plants)
-    except Exception:
-        pass
+    except Exception as exc:
+        # Fail-closed: yetki filtresi çalışamazsa TÜM santralleri gösterme.
+        logger.warning(
+            "Filo Özeti yetkili santral filtresi uygulanamadı (%s); boş liste ile devam ediliyor.",
+            exc,
+        )
+        plants = []
     plants_tuple = tuple(plants)
     sig_parts = [
         (

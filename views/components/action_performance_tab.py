@@ -2,6 +2,7 @@
 Aksiyon Cozum Performansi ve SLA Analitigi Bileseni
 Borusan EnBW Enerji - Ruzgar Santrali Isletme Platformu
 """
+import logging
 import streamlit as st
 import pandas as pd
 import numpy as np
@@ -12,6 +13,21 @@ import plotly.express as px
 import plotly.graph_objects as go
 from theme import render_section_header
 from utils.action_tracker import calculate_performance_metrics
+
+logger = logging.getLogger(__name__)
+
+
+def _performance_see_all_plants() -> bool:
+    """Tüm-saha yetkisini güvenli okur; hata durumunda fail-closed False döner."""
+    try:
+        from utils.role_manager import has_all_plants_access as _haa_perf
+        return bool(_haa_perf())
+    except Exception as exc:
+        logger.warning(
+            "Aksiyon performansı tüm-saha yetkisi denetlenemedi (%s); kısıtlı görünüm uygulanıyor.",
+            exc,
+        )
+        return False
 
 def render_html(html_str: str):
     clean_html = "\n".join(line.strip() for line in html_str.splitlines())
@@ -39,11 +55,7 @@ def render_action_performance_tab(actions, plants_in_acts=None, all_companies=No
     col_p_ctl1, col_p_ctl2, col_p_ctl3 = st.columns([2, 2, 2])
     with col_p_ctl1:
         sla_target_days = st.slider("🎯 Hedef Çözüm Süresi (Gün):", min_value=3, max_value=30, value=7, step=1, help="Aksiyonların bu gün sayısının altında çözülmesi hedeflenir.")
-    try:
-        from utils.role_manager import has_all_plants_access as _haa_perf
-        _perf_see_all = bool(_haa_perf())
-    except Exception:
-        _perf_see_all = True
+    _perf_see_all = _performance_see_all_plants()
     if _perf_see_all:
         _p_opts = ["Tümü"] + plants_in_acts
     else:

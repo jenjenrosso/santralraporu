@@ -54,13 +54,31 @@ def _yat_verisi():
         return None
     if df is None or df.empty:
         return None
-    from utils.role_manager import has_all_plants_access
     _u = st.session_state.get("user") or {}
-    if not has_all_plants_access(_u.get("role", ""), _u.get("plant", "")) and "sheet_name" in df.columns:
+    try:
+        from utils.role_manager import has_all_plants_access
+        _all_access = bool(has_all_plants_access(_u.get("role", ""), _u.get("plant", "")))
+    except Exception as exc:
+        # Fail-closed: yetki denetimi yapılamazsa tüm YAT verisini gösterme.
+        logger.warning("YAT saha yetkisi denetlenemedi (%s); boş veri dönülüyor.", exc)
+        return df.iloc[0:0]
+    if not _all_access:
+        if "sheet_name" not in df.columns:
+            # Kısıtlı kullanıcıda saha filtresi uygulanamıyorsa tüm veriyi döndürme.
+            logger.warning(
+                "YAT saha filtresi uygulanamadı: 'sheet_name' kolonu yok; kısıtlı kullanıcıya boş veri dönülüyor."
+            )
+            return df.iloc[0:0]
         _up = str(_u.get("plant") or "").strip().lower()
         _short = _up.split(" - ")[-1].replace(" wpp", "").strip()
-        if _short:
-            df = df[df["sheet_name"].astype(str).str.lower().str.contains(_short, na=False)].copy()
+        if not _short:
+            logger.warning(
+                "YAT saha filtresi uygulanamadı: kullanıcı saha kısa adı boş; kısıtlı kullanıcıya boş veri dönülüyor."
+            )
+            return df.iloc[0:0]
+        df = df[
+            df["sheet_name"].astype(str).str.lower().str.contains(_short, na=False, regex=False)
+        ].copy()
     return df
 
 

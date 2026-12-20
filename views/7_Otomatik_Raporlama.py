@@ -12,6 +12,7 @@ Borusan EnBW Enerji — Rüzgar & Hibrit Santrali İşletme Platformu
 from __future__ import annotations
 
 import datetime
+import logging
 import re
 from typing import List
 
@@ -29,6 +30,8 @@ from services.report_builder_service import (
     export_bundle_to_excel,
     _plant_short_name,
 )
+
+logger = logging.getLogger(__name__)
 
 inject_corporate_css()
 
@@ -58,7 +61,16 @@ if all_access:
 else:
     up_l = user_plant_raw.lower()
     matched = [p for p in all_plants if _plant_short_name(p).lower() in up_l or up_l in p.lower()]
-    allowed_plants = matched if matched else all_plants
+    # Fail-closed: eşleşme yoksa tüm santralleri açma.
+    allowed_plants = matched
+    if not allowed_plants:
+        logger.warning(
+            "Rapor Oluşturucu: kullanıcı için yetkili santral eşleşmedi (rol=%s, saha=%s); erişim durduruldu.",
+            user_role,
+            user_plant_raw,
+        )
+        st.warning("Yetkili santral bulunamadı.")
+        st.stop()
 
 # ------------------------------------------------------------------------------
 # Session State Başlatma

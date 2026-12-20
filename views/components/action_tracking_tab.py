@@ -124,6 +124,19 @@ def _render_manual_action_form(active_plant, plants_in_acts: list):
                     st.rerun()
 
 
+def _tracking_see_all_plants() -> bool:
+    """Tüm-saha yetkisini güvenli okur; hata durumunda fail-closed False döner."""
+    try:
+        from utils.role_manager import has_all_plants_access as _haa_trk
+        return bool(_haa_trk())
+    except Exception as exc:
+        logger.warning(
+            "Aksiyon takibi tüm-saha yetkisi denetlenemedi (%s); kısıtlı görünüm uygulanıyor.",
+            exc,
+        )
+        return False
+
+
 def render_action_tracking_tab(
     actions,
     active_plant=None,
@@ -145,11 +158,7 @@ def render_action_tracking_tab(
     col_fl1, col_fl2, col_fl3, col_fl4 = st.columns([2, 2, 2, 3])
 
     plants_in_acts = sorted(list({a.get('plant', '') for a in actions if a.get('plant')}))
-    try:
-        from utils.role_manager import has_all_plants_access as _haa_trk
-        _trk_see_all = bool(_haa_trk())
-    except Exception:
-        _trk_see_all = True
+    _trk_see_all = _tracking_see_all_plants()
     if active_plant and active_plant not in plants_in_acts:
         plants_in_acts = sorted(plants_in_acts + [active_plant])
     with col_fl1:
