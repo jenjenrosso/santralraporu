@@ -244,8 +244,8 @@ def _merge_intervals_ns(intervals: List[Tuple[int, int, Optional[float]]]) -> Li
     merged: List[Tuple[int, int, Optional[float]]] = [sorted_iv[0]]
     for s, e, lim in sorted_iv[1:]:
         ps, pe, plim = merged[-1]
-        # Yalnızca aynı kısıt türü birleşir: Tam Duruş (None) Derate'i yutmaz;
-        # 30 dk stop + 2 sa derate iki ayrı parça olarak korunur.
+        # Aynı kısıt türü üst üste binen aralıklar tek parçada birleşir.
+        # Farklı türler (Tam Duruş / Derate) aşağıda ayrıca ele alınır.
         same_kind = (plim is None) == (lim is None)
         if s <= pe and same_kind:
             new_e = max(pe, e)
@@ -256,7 +256,20 @@ def _merge_intervals_ns(intervals: List[Tuple[int, int, Optional[float]]]) -> Li
             merged[-1] = (ps, new_e, new_lim)
         else:
             merged.append((s, e, lim))
-    return merged
+
+    # Farklı türden çakışma: Tam Duruş (lim=None) Derate'e baskındır.
+    # Çakışan dilim Derate aralığından çıkarılır; ayrık parçalar korunur,
+    # böylece aynı türbin/pencere için saat ve enerji çift sayılmaz.
+    stop_ivs = [(s, e) for s, e, lim in merged if lim is None]
+    derate_ivs = [(s, e, lim) for s, e, lim in merged if lim is not None]
+    if not stop_ivs or not derate_ivs:
+        return merged
+    out: List[Tuple[int, int, Optional[float]]] = [(s, e, None) for s, e in stop_ivs]
+    for ds, de, dlim in derate_ivs:
+        for fs, fe in _subtract_intervals_ns([(ds, de)], stop_ivs):
+            out.append((fs, fe, dlim))
+    out.sort(key=lambda x: (x[0], x[1]))
+    return out
 
 
 def _subtract_intervals_ns(

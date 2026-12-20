@@ -27,11 +27,16 @@ def _resolve_ppc_rated_map(turbine_meta):
     for _k, _e in items:
         if not isinstance(_e, dict):
             continue
-        try:
-            _c = float(_e.get("capacity_kw", 0) or 0)
-        except (TypeError, ValueError):
-            _c = 0.0
-        if not np.isfinite(_c) or _c <= 0:
+        _c = None
+        for _rk in ("rated_kw", "rated_power_kw", "capacity_kw"):
+            try:
+                _v = float(_e.get(_rk, 0) or 0)
+            except (TypeError, ValueError):
+                continue
+            if np.isfinite(_v) and _v > 0:
+                _c = _v
+                break
+        if _c is None:
             continue
         seen_caps[id(_e)] = _c
         for _a in (_k, _e.get("turbine"), _e.get("designation")):
@@ -53,6 +58,48 @@ def _resolve_ppc_rated_map(turbine_meta):
                 pass
     plant_mw = (float(sum(seen_caps.values())) / 1000.0) if seen_caps else None
     return rated, plant_mw
+
+
+def _rated_kw_from_meta(turbine_meta, turbine_id):
+    """Türbin meta kaydından anma gücünü (kW) `resolve_turbine_meta` ile çözer.
+
+    Seri-no anahtarlı Saros/Pelit metadata'sı WTGxx sorgusunda bulunur;
+    `rated_kw` / `rated_power_kw` önceliklidir, yoksa `capacity_kw` kullanılır.
+    """
+    try:
+        entry = resolve_turbine_meta(turbine_meta, turbine_id)
+    except Exception:
+        entry = None
+    if not isinstance(entry, dict) or not entry:
+        return None
+    for key in ("rated_kw", "rated_power_kw", "capacity_kw"):
+        if key not in entry:
+            continue
+        try:
+            val = float(entry.get(key) or 0)
+        except (TypeError, ValueError):
+            continue
+        if np.isfinite(val) and val > 0:
+            return val
+    return None
+
+
+def _rated_map_for_turbines(turbine_meta, unique_turbines, fallback):
+    """Benzersiz türbin listesi için tek seferlik {turbin: anma_kW} sözlüğü üretir."""
+    out = {}
+    for t in (unique_turbines if unique_turbines is not None else []):
+        try:
+            if t is None or (isinstance(t, float) and np.isnan(t)):
+                continue
+            if t in out:
+                continue
+        except TypeError:
+            continue
+        val = _rated_kw_from_meta(turbine_meta, t)
+        out[t] = float(val) if val is not None else float(fallback)
+    return out
+
+
 from loaders.metadata_loader import log_unknown_turbines
 from calculators.atmospheric import normalize_wind_speed_iec
 from domain.operational_limits import resolve_reference_density
@@ -278,19 +325,12 @@ def compute_pure_normal_mask(
         from calculators.kpi_metrics import normalize_run_counter_to_seconds
         run_sec = normalize_run_counter_to_seconds(df_s[run_hours_col], run_hours_col)
         run_sec = _np.where(_np.isnan(run_sec), _np.where(run_mask, 600.0, 0.0), run_sec)
-    def _rated_for_mask(t):
-        try:
-            entry = (turbine_meta or {}).get(t)
-            if not entry and isinstance(turbine_meta, dict):
-                for k, v in turbine_meta.items():
-                    if isinstance(v, dict) and (v.get('designation') == t or v.get('turbine') == t or str(k) == str(t)):
-                        entry = v
-                        break
-            v = float((entry or {}).get('capacity_kw', 0) or 0)
-            return v if v > 0 else 3000.0
-        except (TypeError, ValueError):
-            return 3000.0
-    _def_lim_m = _np.array([_rated_for_mask(t) for t in df_s['Turbine'].values], dtype=float) if 'Turbine' in df_s.columns else _np.full(n, 3000.0)
+    if 'Turbine' in df_s.columns:
+        _u_mask_turbs = _pd.unique(df_s['Turbine'].dropna())
+        _rated_mask_map = _rated_map_for_turbines(turbine_meta, _u_mask_turbs, 3000.0)
+        _def_lim_m = _pd.Series(df_s['Turbine'].values).map(_rated_mask_map).fillna(3000.0).to_numpy(dtype=float)
+    else:
+        _def_lim_m = _np.full(n, 3000.0, dtype=float)
     p_lim, has_any_limit = _resolve_effective_power_limit(df_s, limit_col, ext_limit_col, int_limit_col, _def_lim_m)
     d_state = df_s[derate_state_col].fillna(0.0).values if derate_state_col else _np.zeros(n)
     d_time = df_s[derate_time_col].fillna(0.0).values if derate_time_col else _np.zeros(n)
@@ -538,23 +578,15 @@ def build_daily_summary(
     df_s['Alarm_Hours'] = 0.0
     # F4: türbin nominal güç tavanı — sensör sıçraması kayıp/overperf şişirmesin.
     # Meta yoksa tavan uygulanmaz (eski davranış). Üretim toplamları ham kalır.
-    def _rated_for(t):
-        try:
-            entry = (turbine_meta or {}).get(t)
-            if not entry and isinstance(turbine_meta, dict):
-                for k, v in turbine_meta.items():
-                    if isinstance(v, dict) and (v.get('designation') == t or v.get('turbine') == t or str(k) == str(t)):
-                        entry = v
-                        break
-            v = float((entry or {}).get('capacity_kw', 0) or 0)
-            return v if v > 0 else np.inf
-        except (TypeError, ValueError):
-            return np.inf
     _t_codes, _u_turbs = pd.factorize(df_s['Turbine'], sort=False)
+    _rated_lookup = _rated_map_for_turbines(turbine_meta, _u_turbs, np.inf) if len(_u_turbs) > 0 else {}
+    if len(_u_turbs) > 0:
+        _u_rated = np.array([_rated_lookup.get(t, np.inf) for t in _u_turbs], dtype=float)
+    else:
+        _u_rated = np.array([], dtype=float)
     if len(_u_turbs) == 1 and bool((_t_codes == 0).all()):
-        rated_arr = np.full(len(df_s), _rated_for(_u_turbs[0]), dtype=float)
+        rated_arr = np.full(len(df_s), _u_rated[0], dtype=float)
     elif len(_u_turbs) > 0:
-        _u_rated = np.array([_rated_for(t) for t in _u_turbs], dtype=float)
         rated_arr = np.where(_t_codes >= 0, _u_rated[np.maximum(_t_codes, 0)], np.inf)
     else:
         rated_arr = np.empty(len(df_s), dtype=float)

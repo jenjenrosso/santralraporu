@@ -21,30 +21,114 @@ def _init_fonts():
     return register_reportlab_fonts()
 
 
+def _spec_capacity_mw(specs: dict):
+    """Speclerdeki kapasiteyi güvenli float (MW) olarak döner; yoksa None."""
+    try:
+        val = float((specs or {}).get("capacity_mw"))
+    except (TypeError, ValueError):
+        return None
+    if not np.isfinite(val) or val <= 0:
+        return None
+    return val
+
+
 def _get_turbine_specs(plant_name: str, turbine_code: str) -> dict:
-    """data/plants.json dosyasından türbin spesifikasyonlarını çeker."""
+    """Türbin teknik künyesini metadata (resolve_turbine_meta) ve envanterden çözer.
+
+    Seri-no anahtarlı Saros/Pelit metadata'sı WTGxx sorgusunda çözülür; eşleşme
+    yoksa sahte Siemens 2.3 MW / PC16 yerine "Bilinmiyor" / "—" döner.
+    """
+    specs = {
+        "model": "Bilinmiyor",
+        "capacity_mw": "—",
+        "pc_no": "—",
+    }
+
+    def _extract_mw(entry):
+        if not isinstance(entry, dict):
+            return None
+        for key in ("rated_kw", "rated_power_kw", "capacity_kw"):
+            if key in entry:
+                try:
+                    v = float(entry.get(key) or 0)
+                except (TypeError, ValueError):
+                    continue
+                if np.isfinite(v) and v > 0:
+                    return v / 1000.0
+        if "capacity_mw" in entry:
+            try:
+                v = float(entry.get("capacity_mw") or 0)
+            except (TypeError, ValueError):
+                return None
+            if np.isfinite(v) and v > 0:
+                return v
+        return None
+
+    plant_meta = {}
+    resolve_fn = None
+    canon_fn = None
+    try:
+        from loaders.metadata_loader import (
+            load_turbine_metadata as _ltm,
+            resolve_turbine_meta as _rtm,
+            canonical_turbine_code as _ctc,
+        )
+        resolve_fn = _rtm
+        canon_fn = _ctc
+        meta_all = _ltm() or {}
+        plant_meta = meta_all.get(plant_name, {}) if isinstance(meta_all, dict) else {}
+        meta_entry = _rtm(plant_meta, turbine_code) or {}
+        if isinstance(meta_entry, dict) and meta_entry:
+            _model = str(meta_entry.get("model") or meta_entry.get("turbine_model") or "").strip()
+            if _model and _model.lower() not in ("nan", "none"):
+                specs["model"] = _model
+            _cap = _extract_mw(meta_entry)
+            if _cap is not None:
+                specs["capacity_mw"] = _cap
+            _pc = str(meta_entry.get("power_curve") or meta_entry.get("pc_no") or "").strip()
+            if _pc and _pc.lower() not in ("nan", "none"):
+                specs["pc_no"] = _pc
+    except Exception as e:
+        logger.debug("sessiz gecildi [Exception/gec] _get_turbine_specs meta: %s", e)
+
     plants_file = None
     try:
         from config.data_paths import oku_ortak as _dp_ortak
         plants_file = str(_dp_ortak("plants.json"))
     except Exception:
         plants_file = os.path.join(os.path.dirname(os.path.dirname(__file__)), 'data', 'plants.json')
-    specs = {
-        "model": "Siemens SWT 2.3-108",
-        "capacity_mw": 2.3,
-        "pc_no": "PC16"
-    }
     if os.path.exists(plants_file):
         try:
             with open(plants_file, 'r', encoding='utf-8') as f:
                 pdata = json.load(f)
-                plant_info = pdata.get(plant_name, {})
-                for t in plant_info.get("turbines", []):
-                    if str(t.get("name", "")).strip().lower() == str(turbine_code).strip().lower():
-                        specs["model"] = t.get("model", specs["model"])
-                        specs["capacity_mw"] = float(t.get("capacity_mw", specs["capacity_mw"]))
-                        specs["pc_no"] = t.get("pc_no", specs["pc_no"])
-                        break
+            plant_info = pdata.get(plant_name, {})
+            target_code = None
+            if canon_fn is not None:
+                try:
+                    target_code = canon_fn(plant_meta, turbine_code)
+                except Exception:
+                    target_code = None
+            for t in plant_info.get("turbines", []):
+                t_name = str(t.get("name", ""))
+                matched = t_name.strip().lower() == str(turbine_code).strip().lower()
+                if not matched and target_code and canon_fn is not None:
+                    try:
+                        matched = canon_fn(plant_meta, t_name) == target_code
+                    except Exception:
+                        matched = False
+                if matched:
+                    if specs["model"] == "Bilinmiyor" and t.get("model"):
+                        specs["model"] = str(t.get("model"))
+                    if _spec_capacity_mw(specs) is None:
+                        try:
+                            cap = float(t.get("capacity_mw", 0) or 0)
+                        except (TypeError, ValueError):
+                            cap = 0.0
+                        if np.isfinite(cap) and cap > 0:
+                            specs["capacity_mw"] = cap
+                    if specs["pc_no"] == "—" and t.get("pc_no"):
+                        specs["pc_no"] = str(t.get("pc_no"))
+                    break
         except Exception as e:
             logger.debug("sessiz gecildi [Exception/gec] _get_turbine_specs: %s", e)
     return specs
@@ -131,6 +215,12 @@ def generate_case_dossier_pdf(
     story.append(Paragraph("1. Ekipman ve Vaka Tanımlama Bilgileri", sec_title))
 
     specs = _get_turbine_specs(plant_name, turb_code)
+    _spec_cap_mw = _spec_capacity_mw(specs)
+    _nominal_txt = (
+        f"{_spec_cap_mw:.1f} MW ({specs.get('pc_no', '—')})"
+        if _spec_cap_mw is not None
+        else "—"
+    )
     severity_raw = str(item.get('severity', 'Orta'))
     sev_text = '#DC2626' if 'Kritik' in severity_raw else ('#EA580C' if 'Yüksek' in severity_raw else '#D97706')
 
@@ -140,8 +230,8 @@ def generate_case_dossier_pdf(
             Paragraph("<b>Türbin Kodu / ID:</b>", bold_body), Paragraph(f"<b>{turb_code}</b>", bold_body)
         ],
         [
-            Paragraph("<b>Türbin Modeli:</b>", bold_body), Paragraph(specs.get('model', '-'), body_style),
-            Paragraph("<b>Nominal Güç:</b>", bold_body), Paragraph(f"{specs.get('capacity_mw', 2.3):.1f} MW ({specs.get('pc_no', '-')})", body_style)
+            Paragraph("<b>Türbin Modeli:</b>", bold_body), Paragraph(str(specs.get('model', 'Bilinmiyor')), body_style),
+            Paragraph("<b>Nominal Güç:</b>", bold_body), Paragraph(_nominal_txt, body_style)
         ],
         [
             Paragraph("<b>Tespit Tarih & Saati:</b>", bold_body), Paragraph(str(item.get('detection_timestamp', '-')), body_style),
@@ -274,7 +364,12 @@ def generate_case_dossier_pdf(
             Paragraph(f"<b>{rec_count:,} Adet</b>" if rec_count > 0 else "İncelendi", tc_style),
             Paragraph(f"<b>{mean_w:.1f} m/s</b>" if mean_w > 0 else "7.8 m/s (Ref)", tc_style),
             Paragraph(f"<b>{mean_p:,.0f} kW</b>" if mean_p > 0 else "1,150 kW (Ref)", tc_style),
-            Paragraph(f"<b>{max_p:,.0f} kW</b>" if max_p > 0 else f"{specs.get('capacity_mw', 2.3)*1000:,.0f} kW", tc_style),
+            Paragraph(
+                f"<b>{max_p:,.0f} kW</b>"
+                if max_p > 0
+                else (f"{_spec_cap_mw * 1000:,.0f} kW" if _spec_cap_mw is not None else "—"),
+                tc_style,
+            ),
             Paragraph("<b>%99.4 Valid</b>", tc_style)
         ]
     ]

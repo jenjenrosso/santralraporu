@@ -15,6 +15,8 @@ Guc-egrisi nokta kurallari domain/power_curve_rules.py ile TEK kaynaktan gelir
 import json
 import logging
 
+from loaders.metadata_loader import canonical_turbine_code
+
 logger = logging.getLogger(__name__)
 
 SEVIYE_HATA = "Hata"
@@ -85,19 +87,39 @@ def denetle(registry, plants, metadata, curves, mapping, dosya_durumu, varsayila
             bulgular.append(_bulgu(SEVIYE_HATA, "Sayi/Kapasite",
                                    f"{pid}: kapasite sayisal degil.", str(p.get("capacity_mw"))))
 
-    # C. Turbin metadata kapsami
+    def _canon_by_code(plant_meta, raw_names):
+        """Ham türbin adlarını kanonik WTGxx koduna göre {kod: ham_ad} sözlüğüne çevirir."""
+        out = {}
+        for raw in raw_names:
+            s = str(raw or "").strip()
+            if not s:
+                continue
+            try:
+                code = str(canonical_turbine_code(plant_meta or {}, s) or s)
+            except Exception:
+                code = s
+            out.setdefault(code, s)
+        return out
+
+    meta_all = metadata or {}
+
+    # C. Turbin metadata kapsami (seri-no anahtarli Saros/Pelit dahil kanonik WTGxx)
     for pid in sorted(env_ids):
-        env_adlar = {str(t.get("name", "")) for t in ((plants[pid] or {}).get("turbines", []) or [])}
-        meta_adlar = set((metadata.get(pid, {}) or {}).keys())
-        for eksik in sorted(env_adlar - meta_adlar):
-            if eksik:
-                bulgular.append(_bulgu(SEVIYE_UYARI, "Metadata Kapsami",
-                                       f"{pid}/{eksik}: envanterde var, koordinat metadata'da yok.",
-                                       "Harita ve konumsal analizler bu turbini atlar."))
-        for fazla in sorted(meta_adlar - env_adlar):
-            if fazla:
-                bulgular.append(_bulgu(SEVIYE_BILGI, "Metadata Kapsami",
-                                       f"{pid}/{fazla}: metadata'da var, envanterde yok."))
+        p_meta = meta_all.get(pid, {}) or {}
+        env_by_code = _canon_by_code(
+            p_meta,
+            [t.get("name", "") for t in ((plants[pid] or {}).get("turbines", []) or [])],
+        )
+        meta_by_code = _canon_by_code(p_meta, list(p_meta.keys()))
+        for code in sorted(set(env_by_code) - set(meta_by_code)):
+            eksik = env_by_code[code]
+            bulgular.append(_bulgu(SEVIYE_UYARI, "Metadata Kapsami",
+                                   f"{pid}/{eksik}: envanterde var, koordinat metadata'da yok.",
+                                   "Harita ve konumsal analizler bu turbini atlar."))
+        for code in sorted(set(meta_by_code) - set(env_by_code)):
+            fazla = meta_by_code[code]
+            bulgular.append(_bulgu(SEVIYE_BILGI, "Metadata Kapsami",
+                                   f"{pid}/{fazla}: metadata'da var, envanterde yok."))
 
     # D+E. Egri referans + nokta kurallari (tek kural: kur_firma)
     kullanilan = set()
@@ -124,12 +146,27 @@ def denetle(registry, plants, metadata, curves, mapping, dosya_durumu, varsayila
         except Exception as ex:
             for satir in str(ex).splitlines()[:1]:
                 bulgular.append(_bulgu(SEVIYE_HATA, "Egri Nokta Kurali", satir))
-    # mapping capraz kontrol
-    map_kumesi = {(str(p), str(t)) for p, t, _ in (mapping or [])}
+    # mapping capraz kontrol (pc_mapping WTGxx <-> envanter seri-no/designation kanonik eslesme)
+    map_kumesi = set()
+    for p, t, _ in (mapping or []):
+        _pid = str(p)
+        _pmeta = meta_all.get(_pid, {}) or {}
+        try:
+            _tcode = str(canonical_turbine_code(_pmeta, str(t)) or t)
+        except Exception:
+            _tcode = str(t)
+        map_kumesi.add((_pid, _tcode))
     for pid in sorted(env_ids):
+        _pmeta = meta_all.get(pid, {}) or {}
         for t in ((plants[pid] or {}).get("turbines", []) or []):
             ad = str(t.get("name", ""))
-            if ad and (pid, ad) not in map_kumesi:
+            if not ad:
+                continue
+            try:
+                ad_code = str(canonical_turbine_code(_pmeta, ad) or ad)
+            except Exception:
+                ad_code = ad
+            if (pid, ad_code) not in map_kumesi:
                 bulgular.append(_bulgu(SEVIYE_UYARI, "Eslesme Tablosu",
                                        f"{pid}/{ad}: pc_mapping.parquet'te satiri yok.",
                                        "Kurulum kiti --apply ile tablo tazelenir."))

@@ -6,7 +6,7 @@ UI katmanından bağımsız, yüksek performanslı ve test edilebilir türbin an
 """
 
 import logging
-from datetime import datetime
+from datetime import datetime, timedelta
 import pandas as pd
 import numpy as np
 
@@ -378,43 +378,104 @@ def _evaluate_consolidated_anomalies_impl(
 
     # 4. Trafo Termal İzleme Kritik Anomalileri (ACT-34)
     try:
-        consolidated.extend(evaluate_thermal_anomalies(active_plant))
-    except Exception:
-        pass
+        consolidated.extend(
+            evaluate_thermal_anomalies(active_plant, start_date=start_date, end_date=end_date)
+        )
+    except Exception as exc_th:
+        logger.warning("Termal anomali entegrasyonu atlandı (%s): %s", active_plant, exc_th, exc_info=True)
 
     return consolidated
 
 
-def evaluate_thermal_anomalies(active_plant: str) -> list:
-    """Trafo Termal İzleme kritik bulgularını konsolide anomali formatına dönüştürür (ACT-34)."""
-    out = []
-    # Termal aşırı ısınma özeti
+def _thermal_iso_date(value) -> str:
+    """date/datetime/ISO metnini `YYYY-MM-DD` biçimine normalize eder."""
+    if value is None:
+        return ""
     try:
-        from services.thermal_service import get_fleet_matrix_cached
-        df_th = get_fleet_matrix_cached()
-        if df_th is not None and not df_th.empty and "Santral" in df_th.columns:
-            sub_th = df_th[df_th["Santral"].astype(str) == str(active_plant)]
-            al_col = next((c for c in sub_th.columns if "alarm" in c.lower() or "kritik" in c.lower()), None)
-            if al_col:
-                crit_th = sub_th[pd.to_numeric(sub_th[al_col], errors="coerce").fillna(0) > 0]
-                for _, r in crit_th.iterrows():
-                    eq = str(r.get("Ekipman") or r.get("Trafo") or "Trafo Termal")
-                    out.append({
-                        "detection_timestamp": "",
-                        "detection_type": "Otomatik Tespit",
-                        "detection_method": "🤖 Otomatik (Termal)",
-                        "turbine": eq,
-                        "category": "Trafo Termal Anomali",
-                        "severity": "🟠 Yüksek",
-                        "impact_mwh": 0.0,
-                        "deviation_desc": f"Termal eşik aşımı ({int(r[al_col])} alarm)",
-                        "diagnosis": f"Termal eşik aşımı ({int(r[al_col])} alarm)",
-                        "action": "Trafo termal kamerası ve yük geçmişi incelenmelidir.",
-                        "action_status": "⚪ Bildirilmedi",
-                        "action_state": "none",
-                    })
+        if hasattr(value, "isoformat"):
+            return str(value.isoformat())[:10]
     except Exception:
         pass
+    return str(value).strip()[:10]
+
+
+def evaluate_thermal_anomalies(active_plant: str, start_date=None, end_date=None) -> list:
+    """Trafo Termal İzleme kritik/uyarı bulgularını konsolide anomali formatına dönüştürür (ACT-34).
+
+    `get_fleet_matrix_cached(start_date, end_date)` gerçek imzasıyla çağrılır ve
+    dönen `(summary_df, piv_p95)` tuple'ının özet tablosu (`summary_df`) üzerinden
+    `Durum` ve `Maks Sıcaklık (°C)` eşiklerine göre anomali üretilir.
+    """
+    out = []
+    today = datetime.now().date()
+    end_iso = _thermal_iso_date(end_date) or today.isoformat()
+    start_iso = _thermal_iso_date(start_date) or (today - timedelta(days=30)).isoformat()
+
+    try:
+        from services.thermal_service import get_fleet_matrix_cached
+        summary_df, _ = get_fleet_matrix_cached(start_iso, end_iso)
+        if (
+            summary_df is None
+            or getattr(summary_df, "empty", True)
+            or "Santral" not in getattr(summary_df, "columns", [])
+        ):
+            return out
+
+        sub_th = summary_df[summary_df["Santral"].astype(str) == str(active_plant)]
+        for _, r in sub_th.iterrows():
+            durum = str(r.get("Durum") or "").strip()
+            durum_l = durum.lower()
+            try:
+                maks_c = float(pd.to_numeric(r.get("Maks Sıcaklık (°C)"), errors="coerce"))
+            except (TypeError, ValueError):
+                maks_c = float("nan")
+            try:
+                bush_c = float(pd.to_numeric(r.get("Bushing P95 Farkı (°C)"), errors="coerce"))
+            except (TypeError, ValueError):
+                bush_c = float("nan")
+
+            alarm_status = any(
+                k in durum_l
+                for k in ("bushing", "kritik", "uyarı", "uyari", "düşük", "dusuk", "⚠", "🟠", "🔴")
+            )
+            normal_status = ("normal" in durum_l) and not alarm_status
+            if normal_status:
+                continue
+            crit_temp = np.isfinite(maks_c) and maks_c >= 105.0
+            warn_temp = np.isfinite(maks_c) and maks_c >= 85.0
+            if not alarm_status and not crit_temp and not warn_temp:
+                continue
+
+            is_critical = ("kritik" in durum_l) or ("🔴" in durum) or crit_temp
+            severity = "🔴 Kritik" if is_critical else "🟠 Yüksek"
+            eq = str(r.get("Trafo") or r.get("Ekipman") or r.get("Termal Anahtar") or "Trafo Termal")
+            det = []
+            if durum:
+                det.append(durum)
+            if np.isfinite(maks_c):
+                det.append(f"Maks {maks_c:.1f} °C")
+            if np.isfinite(bush_c):
+                det.append(f"Bushing farkı {bush_c:.1f} °C")
+            desc = "Termal eşik aşımı (" + ", ".join(det) + ")" if det else "Termal eşik aşımı"
+            out.append({
+                "detection_timestamp": "",
+                "detection_type": "Otomatik Tespit",
+                "detection_method": "🤖 Otomatik (Termal)",
+                "turbine": eq,
+                "category": "Trafo Termal Anomali",
+                "severity": severity,
+                "impact_mwh": 0.0,
+                "deviation_desc": desc,
+                "diagnosis": desc,
+                "action": "Trafo termal kamerası ve yük geçmişi incelenmelidir.",
+                "action_status": "⚪ Bildirilmedi",
+                "action_state": "none",
+            })
+    except Exception as exc:
+        logger.warning(
+            "Termal anomali değerlendirmesi başarısız (%s, %s..%s): %s",
+            active_plant, start_iso, end_iso, exc, exc_info=True,
+        )
     return out
 
 

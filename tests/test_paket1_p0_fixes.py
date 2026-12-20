@@ -226,14 +226,59 @@ def test_availability_zero_when_low_but_honest(monkeypatch):
     assert len(av) == 1 and av[0]["impact_mwh"] == pytest.approx(12.5)
 
 
-def test_thermal_keys_match_consolidated_schema():
+def test_thermal_keys_match_consolidated_schema(monkeypatch):
+    """Termal anomali ACT-34: get_fleet_matrix_cached(start, end) gerçek çağrı + summary_df'ten anomali."""
+    import datetime as _dt
     import services.anomaly_detection_service as ads
+    import services.thermal_service as ts
+
+    calls = {}
+
+    def _fake_fleet_matrix(start_date, end_date):
+        calls["args"] = (start_date, end_date)
+        summary_df = pd.DataFrame([
+            {
+                "Termal Anahtar": "TEST_T1",
+                "Santral": "Olmayan Test Santrali",
+                "Trafo": "T1",
+                "Marka / MVA": "Test / 50 MVA",
+                "Geçerli Veri (%)": 100.0,
+                "Maks Sıcaklık (°C)": 95.5,
+                "Bushing P95 Farkı (°C)": 7.2,
+                "Durum": "🟠 Bushing İzle",
+            },
+            {
+                "Termal Anahtar": "TEST_T2",
+                "Santral": "Başka Test Santrali",
+                "Trafo": "T2",
+                "Marka / MVA": "Test / 50 MVA",
+                "Geçerli Veri (%)": 100.0,
+                "Maks Sıcaklık (°C)": 70.0,
+                "Bushing P95 Farkı (°C)": 1.0,
+                "Durum": "🟢 Normal",
+            },
+        ])
+        return summary_df, pd.DataFrame()
+
+    monkeypatch.setattr(ts, "get_fleet_matrix_cached", _fake_fleet_matrix)
     out = ads.evaluate_thermal_anomalies("Olmayan Test Santrali")
+
+    # Fonksiyon iki tarih argümanıyla çağrılmalı (varsayılan son 30 gün, ISO string)
+    start_s, end_s = calls["args"]
+    assert _dt.date.fromisoformat(start_s) <= _dt.date.fromisoformat(end_s)
+    assert ( _dt.date.fromisoformat(end_s) - _dt.date.fromisoformat(start_s) ).days == 30
+
+    # Yalnız aktif santralin alarmlı satırı anomali üretmeli
+    assert len(out) == 1
     need = {"detection_timestamp", "detection_type", "detection_method",
             "turbine", "category", "severity", "impact_mwh",
             "deviation_desc", "diagnosis", "action", "action_status"}
     for item in out:
         assert need.issubset(set(item.keys())), f"eksik anahtar: {item.keys()}"
+    assert out[0]["turbine"] == "T1"
+    assert out[0]["category"] == "Trafo Termal Anomali"
+    assert out[0]["severity"] == "🟠 Yüksek"
+    assert "Termal" in out[0]["deviation_desc"]
 
 
 # ---------------------------------------------------------------------------

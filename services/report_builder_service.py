@@ -790,8 +790,8 @@ def _sec_ops(ctx: _BundleCtx) -> None:
 
     if "ops_transformer_health" in sel_set:
         try:
-            from services.thermal_service import get_fleet_heatmap_cached
-            hm = get_fleet_heatmap_cached(start_date.isoformat(), end_date.isoformat())
+            from services.thermal_service import get_fleet_matrix_cached
+            _, hm = get_fleet_matrix_cached(start_date.isoformat(), end_date.isoformat())
             if hm is not None and not hm.empty:
                 hm_reset = hm.reset_index().rename(columns={hm.index.name or "index": "Trafo"})
                 # Seçili santral filtresi
@@ -808,7 +808,7 @@ def _sec_ops(ctx: _BundleCtx) -> None:
                     "chart_spec": None,
                 })
         except Exception as exc:
-            logger.debug("Trafo termal atlandı: %s", exc)
+            logger.warning("Trafo termal bölümü atlandı: %s", exc)
 
 
 def build_report_bundle(

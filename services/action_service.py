@@ -7,7 +7,7 @@ Aksiyon kartlarının yaşam döngüsü (oluşturma, güncelleme, hatırlatma,
 """
 
 import logging
-from typing import Dict, Any, List, Optional
+from typing import Dict, Any, List, Optional, Union
 from repositories.action_repo import get_action_repository
 from services.action_view_service import compute_action_summary
 from utils.action_tracker import create_action as tracker_create_action
@@ -34,26 +34,36 @@ class ActionService:
     def create_action(
         self,
         plant: str,
-        subject: str,
-        target_company: str,
-        target_person: str,
         turbines: List[str],
-        impact_mwh: float = 0.0,
-        notes: str = "",
+        anomaly_type: str,
+        subject: str,
+        recipients: List[str],
+        cc_list: Optional[List[str]] = None,
         created_by: str = "Kullanıcı",
-        anomaly_type: str = "Diğer"
-    ) -> Dict[str, Any]:
-        """Yeni bir aksiyon kartı oluşturur ve kalıcı depolar."""
+        impact_mwh: float = 0.0,
+        deviation_desc: str = "",
+        notes: str = "",
+        analysis_period: str = "",
+        initial_reminder_days: int = 7,
+        split_by_turbine: bool = False,
+        per_turbine_details: Optional[List[Dict[str, Any]]] = None,
+    ) -> Union[Dict[str, Any], List[Dict[str, Any]]]:
+        """Yeni bir aksiyon kartı oluşturur (action_tracker.create_action imzasıyla uyumlu)."""
         card = tracker_create_action(
             plant=plant,
-            subject=subject,
-            target_company=target_company,
-            target_person=target_person,
             turbines=turbines,
-            impact_mwh=impact_mwh,
-            notes=notes,
+            anomaly_type=anomaly_type,
+            subject=subject,
+            recipients=recipients,
+            cc_list=cc_list,
             created_by=created_by,
-            anomaly_type=anomaly_type
+            impact_mwh=impact_mwh,
+            deviation_desc=deviation_desc,
+            notes=notes,
+            analysis_period=analysis_period,
+            initial_reminder_days=initial_reminder_days,
+            split_by_turbine=split_by_turbine,
+            per_turbine_details=per_turbine_details,
         )
         return card
 

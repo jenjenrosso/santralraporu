@@ -95,10 +95,13 @@ def load_summary_context(need_scada=False):
                     _g_p_ctx = st.session_state.get('global_date_picker')
                     if isinstance(_g_p_ctx, (tuple, list)) and len(_g_p_ctx) == 2 and _g_p_ctx[0] and _g_p_ctx[1]:
                         g_start_ctx, g_end_ctx = _g_p_ctx[0], _g_p_ctx[1]
-                st.session_state['df_scada'] = load_parquet_cached(
-                    scada_path, start_date=g_start_ctx, end_date=g_end_ctx, copy=True
-                )
-                st.session_state['_loaded_plant'] = active_plant
+                # Hafif sayfa (need_scada=False) tam SCADA kopyasını oturuma yazmaz;
+                # yalnızca gerçekten SCADA gereken çağrıda oturum çerçevesi doldurulur.
+                if need_scada:
+                    st.session_state['df_scada'] = load_parquet_cached(
+                        scada_path, start_date=g_start_ctx, end_date=g_end_ctx, copy=True
+                    )
+                    st.session_state['_loaded_plant'] = active_plant
                 if os.path.exists(event_path):
                     _df_ev_ctx = load_parquet_cached(event_path, copy=True)
                     try:
@@ -263,7 +266,7 @@ def check_scada_coverage(df_scada_raw, time_col, start_date, end_date, df_event_
     scada_range_str = f"{scada_min_date.strftime('%d.%m.%Y')} – {scada_max_date.strftime('%d.%m.%Y')}" if (scada_min_date and scada_max_date) else "Mevcut Değil"
     sub_outage_note = ""
     try:
-        from repositories.substation_outage_repo import list_outages
+        from repositories.substation_outage_repo import list_substation_outages as list_outages
         _sel_p = st.session_state.get("selected_plant", "")
         if _sel_p:
             _df_sub = list_outages(plant_id=_sel_p)
@@ -273,8 +276,8 @@ def check_scada_coverage(df_scada_raw, time_col, start_date, end_date, df_event_
                 _ov = _df_sub[(_st_s <= end_date) & (_et_s >= start_date)]
                 if not _ov.empty:
                     sub_outage_note = f"<br>• <strong>🔌 İlişkili Şalt Arıza / Bakım Kaydı:</strong> Dönemle kesişen <strong>{len(_ov)}</strong> şalt kesintisi kaydı mevcut."
-    except Exception:
-        pass
+    except Exception as exc_sub:
+        logger.warning("Şalt kesintisi notu hazırlanamadı: %s", exc_sub)
     st.markdown(f"""
     <div style='background: #fffbeb; border: 2px solid #f59e0b; border-radius: 10px; padding: 18px 22px; margin-bottom: 20px;'>
         <div style='display: flex; align-items: center; gap: 10px; margin-bottom: 8px;'>

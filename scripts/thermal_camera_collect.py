@@ -65,8 +65,8 @@ def main():
                 df.to_csv(args.csv, index=False, encoding="utf-8-sig")
                 print(f"CSV yazildi: {args.csv}")
             if args.write and not df.empty:
-                from repositories.thermal_repo import get_thermal_repository
-                repo = get_thermal_repository()
+                from repositories.thermal_repo import ThermalRepository
+                repo = ThermalRepository()
                 for plant_id, group in df.groupby("plant_id"):
                     ok = repo.append(group.reset_index(drop=True), plant_id)
                     logger.info("Termal yazim %s: %s (%d satir)", plant_id, "ok" if ok else "hata", len(group))

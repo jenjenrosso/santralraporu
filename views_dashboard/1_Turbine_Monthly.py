@@ -6,6 +6,7 @@ günlük yığılmış barlar, power curve, ay gezgini. Rozet/yön/pitch Faz B.
 """
 import json
 import html
+import math
 
 import streamlit as st
 import pandas as pd
@@ -29,6 +30,86 @@ def _col(df, base, use_density):
         if cand in df.columns:
             return cand
     return None
+
+
+def _resolve_monthly_turbine_meta(active_plant, turb, meta_all=None, plant_turbines=None):
+    """Aylık türbin görünümü için meta/kapasite/model çözümü.
+
+    Seri-no anahtarlı Saros/Pelit metadata'sı `resolve_turbine_meta` ile WTGxx
+    sorgusuna çözülür; envanterdeki seri-no adları da `canonical_turbine_code`
+    ile eşleştirilir. Dönüş: `(tmeta, capacity_mw, model_raw, farm_mw)`.
+    """
+    from loaders.metadata_loader import resolve_turbine_meta, canonical_turbine_code
+
+    if meta_all is None:
+        try:
+            meta_all = load_turbine_metadata()
+        except Exception:
+            meta_all = {}
+    plant_meta = (meta_all or {}).get(active_plant, {}) if isinstance(meta_all, dict) else {}
+    tmeta = resolve_turbine_meta(plant_meta, turb) or {}
+
+    cap_mw = None
+    if isinstance(tmeta, dict):
+        for key in ("rated_kw", "rated_power_kw", "capacity_kw"):
+            try:
+                val = float(tmeta.get(key) or 0)
+            except (TypeError, ValueError):
+                val = 0.0
+            if math.isfinite(val) and val > 0:
+                cap_mw = val / 1000.0
+                break
+        if cap_mw is None:
+            try:
+                val = float(tmeta.get("capacity_mw") or 0)
+            except (TypeError, ValueError):
+                val = 0.0
+            if math.isfinite(val) and val > 0:
+                cap_mw = val
+
+    model_raw = ""
+    if isinstance(tmeta, dict):
+        for key in ("model", "turbine_model"):
+            val = tmeta.get(key)
+            if val and str(val).strip().lower() not in ("nan", "none"):
+                model_raw = str(val).strip()
+                break
+
+    farm_mw = None
+    if plant_turbines is not None:
+        try:
+            farm_mw = round(sum(float(t.get("capacity_mw", 0) or 0) for t in plant_turbines), 1) or None
+        except (TypeError, ValueError):
+            farm_mw = None
+
+    target_code = None
+    if plant_meta:
+        try:
+            target_code = canonical_turbine_code(plant_meta, turb)
+        except Exception:
+            target_code = None
+
+    for t in (plant_turbines or []):
+        t_name = str(t.get("name", ""))
+        matched = t_name.strip().lower() == str(turb).strip().lower()
+        if not matched and target_code:
+            try:
+                matched = canonical_turbine_code(plant_meta, t_name) == target_code
+            except Exception:
+                matched = False
+        if matched:
+            if not model_raw and t.get("model"):
+                model_raw = str(t.get("model"))
+            if cap_mw is None:
+                try:
+                    cap_val = float(t.get("capacity_mw", 0) or 0)
+                except (TypeError, ValueError):
+                    cap_val = 0.0
+                if math.isfinite(cap_val) and cap_val > 0:
+                    cap_mw = cap_val
+            break
+
+    return tmeta, cap_mw, model_raw, farm_mw
 
 
 def render():
@@ -81,37 +162,20 @@ def render():
     turbs = sorted(df_m["Turbine"].dropna().astype(str).unique().tolist())
     turb = st.selectbox("Türbin:", turbs, key="dash_turb_monthly_sel")
 
-    # Meta: kapasite + model + rakım
+    # Meta: kapasite + model + rakım (seri-no anahtarlı metadata destekli)
     try:
         meta_all = load_turbine_metadata()
     except Exception:
         meta_all = {}
-    from loaders.metadata_loader import resolve_turbine_meta
-    tmeta = resolve_turbine_meta(meta_all.get(active_plant, {}), turb)
-    try:
-        cap_mw = float(tmeta.get("capacity_kw", 0) or 0) / 1000.0 or None
-    except (TypeError, ValueError):
-        cap_mw = None
-    model_raw, farm_mw = "", None
-    try:
-        from loaders.event_processor import normalize_turbine_code as _norm_t
-    except Exception:
-        _norm_t = lambda x: str(x).strip().upper()
     try:
         from config.data_paths import oku_ortak as _dp_ortak_d
         with open(str(_dp_ortak_d("plants.json")), "r", encoding="utf-8") as f:
             plist = json.load(f).get(active_plant, {}).get("turbines", [])
-        for _t in plist:
-            if _norm_t(_t.get("name", "")) == _norm_t(turb):
-                model_raw = str(_t.get("model", ""))
-                if not cap_mw:
-                    try:
-                        cap_mw = float(_t.get("capacity_mw", 0) or 0) or None
-                    except (TypeError, ValueError):
-                        pass
-        farm_mw = round(sum(float(_t.get("capacity_mw", 0) or 0) for _t in plist), 1) or None
     except (OSError, ValueError):
-        pass
+        plist = []
+    tmeta, cap_mw, model_raw, farm_mw = _resolve_monthly_turbine_meta(
+        active_plant, turb, meta_all=meta_all, plant_turbines=plist
+    )
     maker, model = parse_model(model_raw)
     _pc_map = st.session_state.get("pc_mapping", {})
     _pc_cur = st.session_state.get("pc_curves", {})

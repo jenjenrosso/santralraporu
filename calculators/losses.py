@@ -460,8 +460,18 @@ def get_imputed_scada_for_plant(
     _imp_oku = str(oku_imputed(plant_name, density_str))
     if os.path.exists(_imp_oku) and os.path.getmtime(_imp_oku) >= os.path.getmtime(scada_path):
         from infrastructure.memory import prune_dead_scada_cols
-        return prune_dead_scada_cols(
-            parquet_loader_fn(_imp_oku, start_date=start_date, end_date=end_date, columns=columns))
+        try:
+            return prune_dead_scada_cols(
+                parquet_loader_fn(_imp_oku, start_date=start_date, end_date=end_date, columns=columns))
+        except Exception as exc_imp:
+            logger.warning(
+                "Bozuk/yarım imputed parquet okunamadı; silinip ham SCADA'dan yeniden üretilecek (%s): %s",
+                _imp_oku, exc_imp,
+            )
+            try:
+                os.remove(_imp_oku)
+            except OSError as exc_rm:
+                logger.warning("Bozuk imputed parquet silinemedi (%s): %s", _imp_oku, exc_rm)
         
     # Bellek koruması: 24 sütunun tamamını (1+ GiB) okumak yerine yalnızca
     # imputasyonun kullandığı 4 sütunu (zaman, Türbin, rüzgar, sıcaklık) oku.
@@ -480,19 +490,22 @@ def get_imputed_scada_for_plant(
     df_scada = pd.read_parquet(scada_path, columns=_read_cols) if _read_cols else pd.read_parquet(scada_path)
     res = get_imputed_scada_with_possible_power(df_scada, plant_name, use_density=use_density)
     
-    # Disk cache'e kaydet (gelecekteki çağrılar anında yüklensin)
+    # Disk cache'e atomik kaydet (gelecekteki çağrılar anında yüklensin; yarım dosya oluşmaz)
     os.makedirs(os.path.dirname(os.path.abspath(imputed_path)) or ".", exist_ok=True)
+    _write_ok = False
     try:
-        import pyarrow as pa
-        import pyarrow.parquet as pq
-        res_tbl = pa.Table.from_pandas(res)
-        pq.write_table(res_tbl, imputed_path, row_group_size=50000)
-    except Exception:
-        res.to_parquet(imputed_path, index=False)
-    
+        from infrastructure.parquet_store import save_parquet_atomic
+        save_parquet_atomic(res, imputed_path, row_group_size=50000)
+        _write_ok = True
+    except Exception as exc_write:
+        logger.warning("imputed parquet atomik yazılamadı (%s): %s", imputed_path, exc_write)
+
     del df_scada
     gc.collect()
-    
+
+    if not _write_ok:
+        from infrastructure.memory import prune_dead_scada_cols as _prune_fail
+        return _prune_fail(res)
     if start_date or end_date:
         from infrastructure.memory import prune_dead_scada_cols as _prune2
         return _prune2(parquet_loader_fn(imputed_path, start_date=start_date, end_date=end_date))
