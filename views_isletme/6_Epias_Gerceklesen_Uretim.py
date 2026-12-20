@@ -7,6 +7,7 @@ tablo, etkileşimli grafikler, hibrit santral (Saros RES+GES) ayrışımı ve Ex
 """
 
 import io
+import math
 from datetime import date, timedelta
 from pathlib import Path
 from typing import Optional
@@ -472,8 +473,20 @@ def render():
             )
 
         # Gruplama Mantığı
+        _plot_downsample_note = None
         if agg_type == "Saatlik Detay":
-            df_plot = df_filtered.copy()
+            _detail_n = len(df_filtered)
+            _detail_step = int(math.ceil(_detail_n / 5000.0)) if _detail_n > 5000 else 1
+            if _detail_step > 1:
+                # Yalnızca Plotly grafiği için seyreltme; tablo ve Excel indirmeleri tam df_filtered kullanır
+                df_plot = df_filtered.iloc[::_detail_step].copy()
+                _plot_downsample_note = (
+                    f"ℹ️ Grafik performansı için saatlik detay serisi **{_detail_n:,}** satırdan "
+                    f"**{len(df_plot):,}** noktaya seyreltildi (her {_detail_step}. kayıt gösteriliyor; "
+                    "veri tablosu ve Excel/CSV indirmeleri tam veriyi içerir)."
+                )
+            else:
+                df_plot = df_filtered.copy()
             df_plot["Plot_Time"] = df_plot["Timestamp"]
             x_title = "Saat"
         elif agg_type == "Aylık Toplam":
@@ -581,6 +594,8 @@ def render():
             paper_bgcolor="#ffffff"
         )
         st.plotly_chart(fig_ts, width="stretch")
+        if _plot_downsample_note:
+            st.info(_plot_downsample_note)
 
     # -------------------------------------------------------------
     # SEKME 2: Santral Karşılaştırma Matrisi

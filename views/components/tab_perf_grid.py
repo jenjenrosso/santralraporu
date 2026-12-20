@@ -1,3 +1,5 @@
+import hashlib
+import json
 import streamlit as st
 import pandas as pd
 import numpy as np
@@ -91,6 +93,61 @@ def _df_content_sig(df, time_col=None, power_col=None):
         except Exception:
             pass
     return (n, tmin, tmax, n_turb, round(total, 4))
+
+
+def _df_columns_sig(df) -> tuple:
+    """Çerçeve kolon adlarının sıralı demeti (ucuz içerik imzası bileşeni)."""
+    if df is None or not hasattr(df, "columns"):
+        return ()
+    try:
+        return tuple(str(c) for c in df.columns)
+    except Exception:
+        return ()
+
+
+def _pc_mapping_sig(pc_mapping) -> tuple:
+    """pc_mapping sözlüğünün deterministik özeti."""
+    if not isinstance(pc_mapping, dict) or not pc_mapping:
+        return ()
+    try:
+        return tuple(sorted((str(k), str(v)) for k, v in pc_mapping.items()))
+    except Exception:
+        return ()
+
+
+def _pc_curves_sig(pc_curves) -> tuple:
+    """Güç eğrisi sözlüğünün (ad, kolonlar, satır, içerik hash) özeti."""
+    if not isinstance(pc_curves, dict) or not pc_curves:
+        return ()
+    out = []
+    try:
+        for k in sorted(pc_curves.keys(), key=lambda x: str(x)):
+            dfc = pc_curves[k]
+            try:
+                if isinstance(dfc, pd.DataFrame) and not dfc.empty:
+                    h = int(pd.util.hash_pandas_object(dfc, index=False).sum())
+                    out.append((str(k), tuple(str(c) for c in dfc.columns), int(len(dfc)), h))
+                else:
+                    out.append((str(k), repr(dfc)[:200]))
+            except Exception:
+                out.append((str(k), repr(dfc)[:200]))
+    except Exception:
+        return ()
+    return tuple(out)
+
+
+def _plant_meta_sig(plant_meta) -> str:
+    """plant_meta sözlüğünün (türbin meta) içerik hash özeti."""
+    if not plant_meta:
+        return ""
+    try:
+        raw = json.dumps(plant_meta, sort_keys=True, ensure_ascii=False, default=str)
+        return hashlib.md5(raw.encode("utf-8")).hexdigest()
+    except Exception:
+        try:
+            return hashlib.md5(repr(plant_meta).encode("utf-8", errors="replace")).hexdigest()
+        except Exception:
+            return ""
 
 
 def render(**kwargs):
@@ -195,6 +252,12 @@ def render(**kwargs):
             _df_content_sig(df_scada_filtered, time_col=time_col, power_col=power_col or p_col),
             _df_content_sig(df_event_filtered, time_col='Time from'),
             tuple(turbines),
+            _df_columns_sig(df_daily),
+            _df_columns_sig(df_scada_filtered),
+            _df_columns_sig(df_event_filtered),
+            _pc_mapping_sig(pc_mapping),
+            _pc_curves_sig(pc_curves),
+            _plant_meta_sig(plant_meta),
         )
         _perf_cache = st.session_state.get('_cache_perf_grid_summary')
         if _perf_cache and _perf_cache.get('sig') == _perf_sig:

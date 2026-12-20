@@ -15,6 +15,7 @@ from theme import inject_corporate_css, render_page_header, render_section_heade
 from services.master_asset_service import ensure_master_assets_seeded
 from repositories import master_asset_repo as repo
 from utils.role_manager import can_edit_master_assets
+from utils.state_manager import dataframe_content_hash
 from audit_logger import log_activity
 
 
@@ -95,7 +96,11 @@ def render():
                 st.success(f"✅ {len(counts)} sütun kaydedildi! Tüm ekranlardaki açılır listeler artık güncel değerlerden besleniyor.")
                 st.rerun()
         with col_s2:
-            _lkp_sig = (int(len(df_matrix)), tuple(df_matrix.columns.tolist()))
+            _lkp_sig = (
+                int(len(df_matrix)),
+                tuple(df_matrix.columns.tolist()),
+                dataframe_content_hash(df_matrix),
+            )
             _lkp_ready = st.session_state.get("_lkp_xlsx_payload")
             if _lkp_ready is not None and _lkp_ready[0] == _lkp_sig:
                 st.download_button(

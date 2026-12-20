@@ -32,6 +32,8 @@ if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 
 from repositories.forecast_snapshot_repo import (
+    count_plant_snapshot_rows,
+    get_snapshot_run,
     has_snapshot_run,
     list_plant_snapshots,
     list_snapshot_runs,
@@ -50,6 +52,149 @@ SNAPSHOT_SLOT_HOURS: Tuple[int, ...] = (0, 4, 8, 12, 16, 20)
 SNAPSHOT_SLOT_LABELS: Tuple[str, ...] = (SNAPSHOT_SLOT_LABEL,) + tuple(f"{h:02d}:00" for h in SNAPSHOT_SLOT_HOURS)
 LOCK_FILE = PROJECT_ROOT / "data" / "ortak" / ".forecast_snapshot.lock"
 HEARTBEAT_FILE = PROJECT_ROOT / "data" / "ortak" / "forecast_snapshot_heartbeat.json"
+SNAPSHOT_RETRY_STATE_FILE = PROJECT_ROOT / "data" / "ortak" / "forecast_snapshot_retry_state.json"
+# Günlük slot başına ilk çekim + en fazla 3 PARTIAL/ERROR telafi denemesi.
+# Telafi aralıkları: 10 dk -> 30 dk -> 60 dk; 3 telafiden sonra bir sonraki slota kadar durur.
+SNAPSHOT_MAX_RETRIES_PER_DAY: int = 3
+SNAPSHOT_RETRY_BACKOFF_MINUTES: Tuple[int, ...] = (10, 30, 60)
+_SNAPSHOT_MIN_COMPLETE_ROWS: int = 24
+
+
+def _snapshot_retry_state_path(db_path: Optional[Path] = None) -> Path:
+    """Retry sayaç dosyası: DB yolu verilmişse (test/izole) onun yanında, yoksa canlı ortak dizinde."""
+    if db_path is not None:
+        p = Path(db_path)
+        return p.with_name(f"{p.stem}_snapshot_retry_state.json")
+    return SNAPSHOT_RETRY_STATE_FILE
+
+
+def _snapshot_lock_path(db_path: Optional[Path] = None) -> Path:
+    """Kilit dosyası: izole DB yolu verilmişse yanında, canlıda ortak dizindeki sabit kilit."""
+    if db_path is not None:
+        p = Path(db_path)
+        return p.with_name(f".{p.stem}.forecast_snapshot.lock")
+    return LOCK_FILE
+
+
+def _load_snapshot_retry_state(db_path: Optional[Path] = None) -> Dict[str, Any]:
+    try:
+        p = _snapshot_retry_state_path(db_path)
+        if p.exists():
+            data = json.loads(p.read_text(encoding="utf-8"))
+            return data if isinstance(data, dict) else {}
+    except Exception as exc:
+        logger.debug("Snapshot retry durumu okunamadı: %s", exc)
+    return {}
+
+
+def _save_snapshot_retry_state(state: Dict[str, Any], db_path: Optional[Path] = None) -> None:
+    try:
+        p = _snapshot_retry_state_path(db_path)
+        p.parent.mkdir(parents=True, exist_ok=True)
+        tmp = p.with_name(f"{p.name}.tmp.{os.getpid()}")
+        tmp.write_text(json.dumps(state, ensure_ascii=False, indent=2), encoding="utf-8")
+        os.replace(tmp, p)
+    except Exception as exc:
+        logger.debug("Snapshot retry durumu yazılamadı: %s", exc)
+
+
+def _prune_snapshot_retry_state(state: Dict[str, Any], now_ts: float) -> Dict[str, Any]:
+    cutoff = float(now_ts) - 7.0 * 86400.0
+    out: Dict[str, Any] = {}
+    for k, v in state.items():
+        if not isinstance(v, dict):
+            continue
+        try:
+            last = v.get("last_attempt_ts")
+            if last is not None and float(last) < cutoff:
+                continue
+        except Exception:
+            pass
+        out[k] = v
+    return out
+
+
+def get_snapshot_capture_gate(
+    run_date: str,
+    run_slot: str,
+    db_path: Optional[Path] = None,
+    now_ts: Optional[float] = None,
+) -> Dict[str, Any]:
+    """Günlük slot için çekim/telafi kapısı: backoff (10→30→60 dk) ve günlük retry limiti."""
+    now_v = float(now_ts) if now_ts is not None else time.time()
+    state = _prune_snapshot_retry_state(_load_snapshot_retry_state(db_path), now_v)
+    key = f"{str(run_date)}|{str(run_slot)}"
+    entry = state.get(key) or {}
+    attempts = int(entry.get("attempts", 0) or 0)
+    last_ts = entry.get("last_attempt_ts")
+    next_allowed = None
+    if attempts > 0 and last_ts is not None:
+        idx = min(max(attempts - 1, 0), len(SNAPSHOT_RETRY_BACKOFF_MINUTES) - 1)
+        backoff_sec = float(SNAPSHOT_RETRY_BACKOFF_MINUTES[idx] * 60)
+        next_allowed = float(last_ts) + backoff_sec
+    if attempts > SNAPSHOT_MAX_RETRIES_PER_DAY:
+        return {
+            "allowed": False,
+            "reason": "retry_limit",
+            "attempts": attempts,
+            "max_retries": SNAPSHOT_MAX_RETRIES_PER_DAY,
+            "retry_after_sec": 0.0,
+            "last_attempt_ts": last_ts,
+        }
+    if next_allowed is not None and now_v < next_allowed:
+        return {
+            "allowed": False,
+            "reason": "retry_backoff",
+            "attempts": attempts,
+            "max_retries": SNAPSHOT_MAX_RETRIES_PER_DAY,
+            "retry_after_sec": round(max(0.0, next_allowed - now_v), 1),
+            "last_attempt_ts": last_ts,
+        }
+    return {
+        "allowed": True,
+        "reason": None,
+        "attempts": attempts,
+        "max_retries": SNAPSHOT_MAX_RETRIES_PER_DAY,
+        "retry_after_sec": 0.0,
+        "last_attempt_ts": last_ts,
+    }
+
+
+def _mark_snapshot_attempt_start(
+    run_date: str,
+    run_slot: str,
+    db_path: Optional[Path] = None,
+    now_ts: Optional[float] = None,
+) -> int:
+    now_v = float(now_ts) if now_ts is not None else time.time()
+    state = _prune_snapshot_retry_state(_load_snapshot_retry_state(db_path), now_v)
+    key = f"{str(run_date)}|{str(run_slot)}"
+    entry = dict(state.get(key) or {})
+    attempts = int(entry.get("attempts", 0) or 0) + 1
+    entry.update({"attempts": attempts, "last_attempt_ts": now_v, "status": "RUNNING"})
+    state[key] = entry
+    _save_snapshot_retry_state(state, db_path)
+    return attempts
+
+
+def _mark_snapshot_attempt_result(
+    run_date: str,
+    run_slot: str,
+    status: str,
+    db_path: Optional[Path] = None,
+    failed_plants: Optional[List[str]] = None,
+) -> None:
+    state = _load_snapshot_retry_state(db_path)
+    key = f"{str(run_date)}|{str(run_slot)}"
+    if str(status) == "OK":
+        state.pop(key, None)
+    else:
+        entry = dict(state.get(key) or {})
+        entry["status"] = str(status)
+        if failed_plants is not None:
+            entry["failed_plants"] = [str(p) for p in failed_plants[:20]]
+        state[key] = entry
+    _save_snapshot_retry_state(state, db_path)
 
 
 def _write_heartbeat(next_slot_dt: datetime.datetime, extra: Optional[Dict[str, Any]] = None) -> None:
@@ -163,6 +308,7 @@ def compute_plant_24h_snapshot(
     slot_dt: datetime.datetime,
     mapping_all: Optional[dict] = None,
     curves: Optional[dict] = None,
+    force_refresh: bool = True,
 ) -> List[Dict[str, Any]]:
     """
     Tek bir santral için `slot_dt` gününden sonraki GÖP günü (D+1 00:00..23:00, tam 24 saat)
@@ -186,9 +332,12 @@ def compute_plant_24h_snapshot(
     if lat is None or lon is None or not (math.isfinite(float(lat)) and math.isfinite(float(lon))):
         return []
 
-    # Tek çağrı: 7 günlük önbellek D+1 GÖP tahminini de 7 günlük UI disk önbelleğini de tazeler
+    # Tek çağrı: 7 günlük önbellek D+1 GÖP tahminini de 7 günlük UI disk önbelleğini de tazeler.
+    # PARTIAL/ERROR telafilerinde force_refresh=False ile taze disk önbelleğinden beslenir (kota kilidi).
     try:
-        df_raw = fetch_advanced_weather_forecast(float(lat), float(lon), days=7, force_refresh=True)
+        df_raw = fetch_advanced_weather_forecast(
+            float(lat), float(lon), days=7, force_refresh=bool(force_refresh)
+        )
     except TypeError:
         # Geriye dönük uyumluluk (force_refresh parametresi olmayan test/çağrı sarmalayıcıları)
         df_raw = fetch_advanced_weather_forecast(float(lat), float(lon), days=7)
@@ -283,7 +432,7 @@ def compute_plant_24h_snapshot(
         if is_saros_plant(plant_id):
             try:
                 df_ges, cal_ges = fetch_saros_ges_forecast(
-                    days=7, tilt_deg=DEFAULT_TILT_DEG, apply_snapshot_mos=True, force_refresh=True
+                    days=7, tilt_deg=DEFAULT_TILT_DEG, apply_snapshot_mos=True, force_refresh=bool(force_refresh)
                 )
             except TypeError:
                 df_ges, cal_ges = fetch_saros_ges_forecast(days=7, tilt_deg=DEFAULT_TILT_DEG, apply_snapshot_mos=True)
@@ -366,6 +515,13 @@ def capture_all_plants_snapshot(
     `force` geriye dönük uyumluluk için korunur; ancak INSERT OR IGNORE kilidi nedeniyle
     mevcut tahmin satırlarının üzerine asla yazılmaz. Slot zaten OK ise Open-Meteo'ya
     hiç istek atılmadan `skipped=True, reason="already_captured"` döner.
+    PARTIAL/ERROR telafisi:
+    - İlgili `(run_date, run_slot, plant_id)` için 24 satırı zaten yazılmış santraller
+      atlanır; yalnızca eksik santraller hesaplanır.
+    - İlk çekim canlı tazeler (`force_refresh=True`); telafi denemeleri taze disk
+      önbelleğini kullanır (`force_refresh=False`).
+    - Günlük en fazla 3 telafi denemesi (10→30→60 dk backoff) yapılır; limit dolunca
+      bir sonraki slota kadar `skipped=True, reason="retry_limit"` döner.
     """
     if slot_date is None or slot_label is None or slot_dt is None:
         slot_date, slot_label, slot_dt = get_latest_snapshot_slot()
@@ -379,13 +535,25 @@ def capture_all_plants_snapshot(
             "run_slot": slot_label,
         }
 
+    gate = get_snapshot_capture_gate(slot_date, slot_label, db_path=db_path)
+    if not gate.get("allowed"):
+        return {
+            "skipped": True,
+            "reason": gate.get("reason"),
+            "run_date": slot_date,
+            "run_slot": slot_label,
+            "attempts": int(gate.get("attempts") or 0),
+            "retry_after_sec": float(gate.get("retry_after_sec") or 0.0),
+        }
+
+    _lock_path = _snapshot_lock_path(db_path)
     try:
-        LOCK_FILE.parent.mkdir(parents=True, exist_ok=True)
-        if LOCK_FILE.exists():
-            age = time.time() - LOCK_FILE.stat().st_mtime
+        _lock_path.parent.mkdir(parents=True, exist_ok=True)
+        if _lock_path.exists():
+            age = time.time() - _lock_path.stat().st_mtime
             if 0 <= age < 600:
                 return {"skipped": True, "reason": "lock_active", "run_date": slot_date, "run_slot": slot_label}
-        LOCK_FILE.write_text(str(os.getpid()), encoding="utf-8")
+        _lock_path.write_text(str(os.getpid()), encoding="utf-8")
     except Exception:
         pass
 
@@ -397,18 +565,47 @@ def capture_all_plants_snapshot(
         mapping_all, curves = load_power_curve_master()
         run_ts_str = datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
 
+        prev_run = get_snapshot_run(slot_date, slot_label, db_path=db_path)
+        is_retry = str((prev_run or {}).get("status") or "").upper() in ("PARTIAL", "ERROR", "RUNNING")
+        existing_counts: Dict[str, int] = {}
+        for pid in plants:
+            try:
+                existing_counts[pid] = count_plant_snapshot_rows(slot_date, slot_label, pid, db_path=db_path)
+            except Exception:
+                existing_counts[pid] = 0
+        if (not is_retry) and any(c > 0 for c in existing_counts.values()):
+            is_retry = True
+        # İlk çekim 7 günlük disk önbelleğini tazeler; telafiler taze diskten (force_refresh=False) beslenir
+        use_force_refresh = not is_retry
+        attempts = _mark_snapshot_attempt_start(slot_date, slot_label, db_path=db_path)
+
         ok_plants = 0
+        skipped_existing_plants: List[str] = []
+        failed_plants: List[str] = []
         total_rows = 0
         errors: List[str] = []
 
         for pid in plants:
+            if int(existing_counts.get(pid, 0) or 0) >= _SNAPSHOT_MIN_COMPLETE_ROWS:
+                skipped_existing_plants.append(pid)
+                continue
             try:
-                rows = compute_plant_24h_snapshot(
-                    plant_id=pid,
-                    slot_dt=slot_dt,
-                    mapping_all=mapping_all,
-                    curves=curves,
-                )
+                try:
+                    rows = compute_plant_24h_snapshot(
+                        plant_id=pid,
+                        slot_dt=slot_dt,
+                        mapping_all=mapping_all,
+                        curves=curves,
+                        force_refresh=use_force_refresh,
+                    )
+                except TypeError:
+                    # Geriye dönük uyumluluk: force_refresh parametresi olmayan test/çağrı sarmalayıcıları
+                    rows = compute_plant_24h_snapshot(
+                        plant_id=pid,
+                        slot_dt=slot_dt,
+                        mapping_all=mapping_all,
+                        curves=curves,
+                    )
                 if rows:
                     total_rows += save_plant_snapshot_rows(
                         run_date=slot_date,
@@ -419,34 +616,45 @@ def capture_all_plants_snapshot(
                         db_path=db_path,
                     )
                     ok_plants += 1
+                else:
+                    failed_plants.append(pid)
+                    errors.append(f"{pid}: boş snapshot")
             except Exception as ex_p:
+                failed_plants.append(pid)
                 errors.append(f"{pid}: {ex_p}")
                 logger.warning("Snapshot hatası (%s, slot=%s %s): %s", pid, slot_date, slot_label, ex_p)
 
-        status = "OK" if ok_plants == len(plants) else ("PARTIAL" if ok_plants > 0 else "ERROR")
+        completed_plants = len(skipped_existing_plants) + ok_plants
+        status = "OK" if completed_plants == len(plants) else ("PARTIAL" if completed_plants > 0 else "ERROR")
         record_snapshot_run(
             run_date=slot_date,
             run_slot=slot_label,
             run_ts=run_ts_str,
             status=status,
-            plants_count=ok_plants,
+            plants_count=completed_plants,
             rows_count=total_rows,
             notes="; ".join(errors[:5]),
             db_path=db_path,
+        )
+        _mark_snapshot_attempt_result(
+            slot_date, slot_label, status, db_path=db_path, failed_plants=failed_plants
         )
         return {
             "skipped": False,
             "run_date": slot_date,
             "run_slot": slot_label,
             "status": status,
-            "plants_count": ok_plants,
+            "plants_count": completed_plants,
             "rows_count": total_rows,
             "errors": errors,
+            "skipped_existing_plants": len(skipped_existing_plants),
+            "attempts": attempts,
+            "force_refresh_used": bool(use_force_refresh),
         }
     finally:
         try:
-            if LOCK_FILE.exists():
-                LOCK_FILE.unlink()
+            if _lock_path.exists():
+                _lock_path.unlink()
         except Exception:
             pass
 
@@ -926,7 +1134,9 @@ def evaluate_6slot_snapshots(
             .agg(**_d1_agg)
             .sort_values(["target_date", "run_date"], ascending=[False, False])
         )
-        gop_d1_daily["Diff_D1_MWh"] = gop_d1_daily["Pred_D1_MWh"] - gop_d1_daily["Actual_D1_MWh"]
+        # Sapma/Doğruluk yalnızca gerçekleşen üretimi eşleşen saatlerin tahmini üzerinden
+        # hesaplanır (Pred_D1_MWh tam 24 saatin tahmin toplamı olarak korunur).
+        gop_d1_daily["Diff_D1_MWh"] = gop_d1_daily["Pred_D1_Matched_MWh"] - gop_d1_daily["Actual_D1_MWh"]
         gop_d1_daily["Accuracy_D1_Pct"] = np.where(
             gop_d1_daily["Actual_D1_MWh"] > 0.1,
             np.maximum(
@@ -1004,9 +1214,10 @@ def run_snapshot_daemon() -> None:
             if now_dt >= today_slot_dt:
                 slot_key = f"{today_date}_{SNAPSHOT_SLOT_LABEL}"
                 already_ok = has_snapshot_run(today_date, SNAPSHOT_SLOT_LABEL)
+                gate = get_snapshot_capture_gate(today_date, SNAPSHOT_SLOT_LABEL)
                 cooldown_ok = (last_attempt_slot != slot_key) or ((time.monotonic() - last_attempt_mono) >= 600.0)
 
-                if not already_ok and cooldown_ok:
+                if not already_ok and gate.get("allowed") and cooldown_ok:
                     logger.info("Günlük 09:30 slotu yakalandı/telafi ediliyor: %s %s", today_date, SNAPSHOT_SLOT_LABEL)
                     last_attempt_slot = slot_key
                     last_attempt_mono = time.monotonic()
@@ -1017,6 +1228,15 @@ def run_snapshot_daemon() -> None:
                         force=False,
                     )
                     logger.info("Slot sonucu: %s", res)
+                elif not already_ok and not gate.get("allowed"):
+                    logger.debug(
+                        "Snapshot slotu ertelendi (%s %s): reason=%s attempts=%s retry_after=%.0fs",
+                        today_date,
+                        SNAPSHOT_SLOT_LABEL,
+                        gate.get("reason"),
+                        gate.get("attempts"),
+                        float(gate.get("retry_after_sec") or 0.0),
+                    )
 
             _write_heartbeat(next_slot_dt, {"last_slot": last_slot_label})
             rem_sec = max(1.0, (next_slot_dt - datetime.datetime.now()).total_seconds())

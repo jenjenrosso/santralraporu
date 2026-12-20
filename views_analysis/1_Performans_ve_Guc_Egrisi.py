@@ -355,7 +355,24 @@ st.markdown("<div style='margin-bottom: 12px;'></div>", unsafe_allow_html=True)
 # Lazy + tek-yuvali Event Log kirpmasi: yalnizca kullanan sekmelerde hesaplanir
 df_event_filtered = pd.DataFrame()
 if active_perf_tab == "📊 Türbin Bazlı Performans Tablosu" and not df_event_raw.empty:
-    _ev_sig = (active_plant, start_date, end_date, bool(use_density), len(df_event_raw), id(df_event_raw))
+    from views.components.tab_perf_grid import (
+        _df_columns_sig as _ev_cols_sig,
+        _df_content_sig as _ev_content_sig,
+        _pc_curves_sig as _ev_pc_curves_sig,
+        _pc_mapping_sig as _ev_pc_mapping_sig,
+        _plant_meta_sig as _ev_plant_meta_sig,
+    )
+    _ev_sig = (
+        active_plant,
+        str(start_date),
+        str(end_date),
+        bool(use_density),
+        _ev_content_sig(df_event_raw, time_col='Time from'),
+        _ev_cols_sig(df_event_raw),
+        _ev_pc_mapping_sig(_mapping),
+        _ev_pc_curves_sig(_curves),
+        _ev_plant_meta_sig(plant_meta),
+    )
     _ev_cache = st.session_state.get('_cache_an_event_filtered')
     if _ev_cache and _ev_cache.get('sig') == _ev_sig:
         df_event_filtered = _ev_cache['df']

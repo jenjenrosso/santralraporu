@@ -26,6 +26,7 @@ _RESTART_BACKOFF_NORMAL_SEC = 5.0
 _RESTART_BACKOFF_RAPID_SEC = 30.0
 _RAPID_WINDOW_SEC = 300.0
 _RAPID_RESTART_LIMIT = 5
+_SNAPSHOT_MAX_RAPID_RESTARTS = 10  # 5 dk içinde bu kadar çökmede yeniden başlatmayı durdur
 
 
 def _check_streamlit_health(port: int, timeout: float = _HEALTH_TIMEOUT_SEC) -> bool:
@@ -59,6 +60,24 @@ def _compute_restart_delay(restart_timestamps: list[float], now: float) -> float
     recent = [t for t in restart_timestamps if (now - t) <= _RAPID_WINDOW_SEC]
     restart_timestamps[:] = recent
     return _RESTART_BACKOFF_RAPID_SEC if len(recent) >= _RAPID_RESTART_LIMIT else _RESTART_BACKOFF_NORMAL_SEC
+
+
+def _plan_snapshot_restart(
+    snap_restart_times: list[float],
+    now: float,
+) -> tuple[bool, float, int]:
+    """Snapshot daemon için backoff + ust sinir plani dondurur.
+
+    Streamlit ile ayni 5 dk / 5 restart hizli pencere backoff'u (5 sn -> 30 sn)
+    uygulanir; 5 dakikada `_SNAPSHOT_MAX_RAPID_RESTARTS` cokme olursa yeniden
+    baslatma tamamen durdurulur. Doner: (yeniden_baslatilsin_mi, gecikme_sn, recent_sayi).
+    """
+    recent = [t for t in snap_restart_times if (now - t) <= _RAPID_WINDOW_SEC]
+    snap_restart_times[:] = recent
+    if len(recent) >= _SNAPSHOT_MAX_RAPID_RESTARTS:
+        return False, 0.0, len(recent)
+    delay = _compute_restart_delay(snap_restart_times, now)
+    return True, delay, len(recent)
 
 
 def _should_kill_unhealthy(
@@ -124,6 +143,8 @@ def main() -> None:
     last_health_check = st_started_at
     unhealthy_strikes = 0
     st_restart_times: list[float] = []
+    snap_restart_times: list[float] = []
+    snap_restart_disabled = False
     _pw_pid = prewarm_proc.pid if prewarm_proc is not None else "off"
     print(f"[run_app] Snapshot PID={snap_proc.pid} | PreWarm={_pw_pid} | Streamlit PID={st_proc.pid}", flush=True)
 
@@ -138,9 +159,31 @@ def main() -> None:
 
     try:
         while True:
-            if snap_proc.poll() is not None:
-                snap_proc = subprocess.Popen(snapshot_cmd, **kwargs)
-                print(f"[run_app] Snapshot daemon yeniden başlatıldı PID={snap_proc.pid}", flush=True)
+            if snap_proc is not None and snap_proc.poll() is not None:
+                snap_rc = snap_proc.returncode
+                now_snap = time.monotonic()
+                should_restart, snap_delay, snap_recent = _plan_snapshot_restart(
+                    snap_restart_times, now_snap
+                )
+                if not should_restart or snap_restart_disabled:
+                    snap_restart_disabled = True
+                    print(
+                        f"[run_app] Snapshot daemon sonlandı (rc={snap_rc}); 5 dk içinde "
+                        f"{snap_recent} hızlı çökme — otomatik yeniden başlatma durduruldu! "
+                        f"Lütfen services/forecast_snapshot_service.log dosyasını kontrol edin.",
+                        flush=True,
+                    )
+                    snap_proc = None
+                else:
+                    snap_restart_times.append(now_snap)
+                    print(
+                        f"[run_app] Snapshot daemon sonlandı (rc={snap_rc}); "
+                        f"{snap_delay:.0f} sn sonra yeniden başlatılıyor...",
+                        flush=True,
+                    )
+                    time.sleep(snap_delay)
+                    snap_proc = subprocess.Popen(snapshot_cmd, **kwargs)
+                    print(f"[run_app] Snapshot daemon yeniden başlatıldı PID={snap_proc.pid}", flush=True)
 
             now = time.monotonic()
             if st_proc.poll() is not None:

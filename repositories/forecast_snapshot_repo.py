@@ -154,6 +154,39 @@ def has_snapshot_run(
     return str(row["status"] or "") == "OK"
 
 
+def get_snapshot_run(
+    run_date: str,
+    run_slot: str,
+    db_path: Optional[Path] = None,
+) -> Optional[Dict[str, Any]]:
+    """Belirtilen (run_date, run_slot) koşu kaydını sözlük olarak döner; yoksa None."""
+    init_snapshot_db(db_path)
+    with _DB_LOCK, get_connection(db_path) as conn:
+        row = conn.execute(
+            "SELECT run_date, run_slot, run_ts, status, plants_count, rows_count, notes "
+            "FROM snapshot_runs WHERE run_date = ? AND run_slot = ? LIMIT 1",
+            (str(run_date), str(run_slot)),
+        ).fetchone()
+    return dict(row) if row is not None else None
+
+
+def count_plant_snapshot_rows(
+    run_date: str,
+    run_slot: str,
+    plant_id: str,
+    db_path: Optional[Path] = None,
+) -> int:
+    """Bir santralin ilgili slotta dondurulmuş kaç satırı olduğunu döner (PARTIAL telafi kontrolü)."""
+    init_snapshot_db(db_path)
+    with _DB_LOCK, get_connection(db_path) as conn:
+        row = conn.execute(
+            "SELECT COUNT(*) AS n FROM forecast_snapshots "
+            "WHERE run_date = ? AND run_slot = ? AND plant_id = ?",
+            (str(run_date), str(run_slot), str(plant_id)),
+        ).fetchone()
+    return int(row["n"]) if row is not None else 0
+
+
 def save_plant_snapshot_rows(
     run_date: str,
     run_slot: str,
@@ -301,7 +334,10 @@ def list_solar_calibration_snapshots(
               AND run_date >= ?
               AND pred_ges_pot_mwh IS NOT NULL
               AND pred_ges_pot_mwh >= 5.0
-              AND horizon_hours BETWEEN 1 AND 24
+              AND (
+                  (run_slot = '09:30' AND horizon_hours BETWEEN 15 AND 38)
+                  OR (run_slot <> '09:30' AND horizon_hours BETWEEN 1 AND 24)
+              )
             ORDER BY target_ts ASC, horizon_hours ASC
             """,
             conn,

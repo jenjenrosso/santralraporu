@@ -13,6 +13,7 @@ import plotly.express as px
 import plotly.graph_objects as go
 from theme import render_section_header
 from utils.action_tracker import calculate_performance_metrics
+from utils.state_manager import dataframe_content_hash
 
 logger = logging.getLogger(__name__)
 
@@ -466,7 +467,14 @@ def render_action_performance_tab(actions, plants_in_acts=None, all_companies=No
     col_rep_btn, _ = st.columns([2, 2])
     with col_rep_btn:
         if comp_list or pers_list:
-            _ap_sig = (len(c_table_rows), len(p_table_rows), len(bn_rows))
+            _ap_sig = (
+                len(c_table_rows),
+                len(p_table_rows),
+                len(bn_rows),
+                dataframe_content_hash(pd.DataFrame(c_table_rows)) if c_table_rows else "empty",
+                dataframe_content_hash(pd.DataFrame(p_table_rows)) if p_table_rows else "empty",
+                dataframe_content_hash(pd.DataFrame(bn_rows)) if bn_rows else "empty",
+            )
             _ap_ready = st.session_state.get("_action_perf_xlsx_payload")
             if _ap_ready is not None and _ap_ready[0] == _ap_sig:
                 st.download_button(

@@ -19,6 +19,7 @@ import numpy as np
 import pandas as pd
 import streamlit as st
 from utils.role_manager import has_all_plants_access
+from utils.state_manager import dataframe_content_hash
 
 from theme import inject_corporate_css, render_page_header, render_section_header, render_metric_card
 from services.curtailment_service import (
@@ -866,7 +867,15 @@ elif _active_talimat_tab == _talimat_tab_labels[1]:
                     width="stretch"
                 )
             with c_down_xl:
-                _xl_sig = (secili_santral, sec_tur, bool(sadece_fiili), (d1, d2), int(len(df_export)), str(df_export["Tarih"].iloc[0]) if not df_export.empty else "")
+                _xl_sig = (
+                    secili_santral,
+                    sec_tur,
+                    bool(sadece_fiili),
+                    (d1, d2),
+                    int(len(df_export)),
+                    str(df_export["Tarih"].iloc[0]) if not df_export.empty else "",
+                    dataframe_content_hash(df_export),
+                )
                 _xl_ready = st.session_state.get("_talimat_xl_cache")
                 if _xl_ready is not None and _xl_ready[0] == _xl_sig:
                     st.download_button(

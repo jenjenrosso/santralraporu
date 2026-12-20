@@ -34,6 +34,7 @@ from services.solar_forecast_service import (
     _get_saros_solar_mos_cached,
     calibrate_saros_ges_pr_cached,
     fetch_saros_ges_forecast,
+    get_saros_ges_pr_calibration,
     get_saros_solar_mos_calibration,
 )
 from theme import render_metric_card, render_section_header
@@ -114,8 +115,9 @@ def render_hybrid_verification_tab(plant_id: str, days_back: int = 30) -> None:
     hyb_score = res_eval.get("hybrid_scorecard")
     hyb_hr = res_eval.get("hybrid_hourly")
 
-    # 2 Katmanlı GES Kalibrasyon Durumu (her zaman görünür)
-    cal_l1 = calibrate_saros_ges_pr_cached(tilt_deg=DEFAULT_TILT_DEG)
+    # 2 Katmanlı GES Kalibrasyon Durumu (her zaman görünür; render'da yalnız disk okunur,
+    # Open-Meteo Archive canlı çağrısı yalnızca "GES Kalibrasyonunu Yenile" butonuna bağlıdır)
+    cal_l1 = get_saros_ges_pr_calibration(tilt_deg=DEFAULT_TILT_DEG, allow_live=False)
     mos_df, mos_meta = get_saros_solar_mos_calibration(days_back=max(90, int(sel_days)))
 
     ep_max = hyb_sum.get("epias_max_date")
@@ -355,6 +357,10 @@ def render_hybrid_verification_tab(plant_id: str, days_back: int = 30) -> None:
                 calibrate_saros_ges_pr_cached.clear()
                 _get_saros_solar_mos_cached.clear()
                 fetch_saros_ges_forecast.clear()
+                # Açık kullanıcı aksiyonu: PR kalibrasyon disk önbelleğini tazeleyip canlı hesapla
+                get_saros_ges_pr_calibration(
+                    tilt_deg=DEFAULT_TILT_DEG, allow_live=True, force_refresh=True
+                )
             except Exception:
                 pass
             st.success("✅ GES PR + Snapshot Solar MOS önbelleği temizlendi.")

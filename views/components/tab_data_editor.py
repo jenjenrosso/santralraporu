@@ -9,6 +9,7 @@ from data_processor import load_parquet_cached, format_duration_hms
 from audit_logger import log_activity
 from services.ingestion_service import save_parquet_atomic
 from config.plant_registry import get_default_plant_id
+from utils.state_manager import dataframe_content_hash
 
 logger = logging.getLogger(__name__)
 
@@ -25,6 +26,18 @@ def _format_dur_hms(mins):
     if pd.isna(v):
         return "—"
     return format_duration_hms(v / 60.0)
+
+
+def _ensure_aciklama_column(df):
+    """Açıklama sütununu (Comment varsa taşıyarak) yerinde garanti eder."""
+    if 'Açıklama' not in df.columns:
+        if 'Comment' in df.columns:
+            df['Açıklama'] = df['Comment'].fillna("").astype(str)
+        else:
+            df['Açıklama'] = ""
+    else:
+        df['Açıklama'] = df['Açıklama'].fillna("").astype(str)
+    return df
 
 def render(**kwargs):
     active_plant = kwargs.get('active_plant', st.session_state.get('selected_plant') or get_default_plant_id())
@@ -54,47 +67,30 @@ def render(**kwargs):
 
     is_event = "Event Log" in dataset_type
 
+    use_density = st.session_state.get('use_air_density_correction', True)
     if is_event:
         # Event Log Verisi
         if 'df_event' not in st.session_state or st.session_state['df_event'] is None or st.session_state['df_event'].empty:
             st.warning(f"⚠️ '{active_plant}' için yüklü Event Log verisi bulunmuyor. Lütfen önce '📥 Veri Yükleme & Saha Özeti' sekmesinden dosya yükleyiniz.")
             return
 
-        df_master = st.session_state['df_event'].copy()
+        # Salt-okunur kaynak referansı: tam kopya yalnızca filtrelenmiş görünüm + kayıt anında alınır
+        df_master = st.session_state['df_event']
         target_path = event_path
         session_key = 'df_event'
         time_from_col = 'Time from' if 'Time from' in df_master.columns else None
         time_to_col = 'Time to' if 'Time to' in df_master.columns else None
-        
-        # Kullanıcının önerisi: Parquet'te önceden hesaplanan iki kolondan anlık çekim (Sıfır gecikme!)
-        use_density = st.session_state.get('use_air_density_correction', True)
-        if 'Calculated Lost kWh (IEC)' in df_master.columns and 'Calculated Lost kWh (Standart)' in df_master.columns:
-            df_master['Calculated Lost kWh (Selected)'] = df_master['Calculated Lost kWh (IEC)' if use_density else 'Calculated Lost kWh (Standart)']
     else:
         # SCADA Verisi
         if 'df_scada' not in st.session_state or st.session_state['df_scada'] is None or st.session_state['df_scada'].empty:
             st.warning(f"⚠️ '{active_plant}' için yüklü SCADA verisi bulunmuyor. Lütfen önce '📥 Veri Yükleme & Saha Özeti' sekmesinden dosya yükleyiniz.")
             return
 
-        df_master = st.session_state['df_scada'].copy()
+        df_master = st.session_state['df_scada']
         target_path = scada_path
         session_key = 'df_scada'
         time_from_col = df_master.columns[0]
         time_to_col = None
-
-    # Açıklama (Comment / Notes) sütununu en sona ekle/düzenle
-    if 'Açıklama' not in df_master.columns:
-        if 'Comment' in df_master.columns:
-            # Mevcut Comment verisini Açıklama sütununa taşı
-            df_master['Açıklama'] = df_master['Comment'].fillna("").astype(str)
-        else:
-            df_master['Açıklama'] = ""
-    else:
-        df_master['Açıklama'] = df_master['Açıklama'].fillna("").astype(str)
-
-    # Açıklama sütununu her zaman en sona al
-    cols_order = [c for c in df_master.columns if c != 'Açıklama'] + ['Açıklama']
-    df_master = df_master[cols_order]
 
     # 2. Hızlı Filtreleme Kontrolleri
     st.markdown("##### 🔍 Hızlı Arama & Filtreleme")
@@ -150,7 +146,14 @@ def render(**kwargs):
     if is_event and cat_filter != "Tümü" and 'Category' in df_master.columns:
         mask = mask & (df_master['Category'] == cat_filter)
 
-    df_subset = df_master[mask].copy()
+    # Boolean maske zaten yeni çerçeve döndürür; ek .copy() zinciri yok.
+    df_subset = df_master[mask]
+    # Türetilmiş görünüm sütunları yalnızca filtrelenmiş alt kümeye eklenir (kaynak df_master değişmez)
+    _ensure_aciklama_column(df_subset)
+    if is_event and 'Calculated Lost kWh (IEC)' in df_subset.columns and 'Calculated Lost kWh (Standart)' in df_subset.columns:
+        df_subset['Calculated Lost kWh (Selected)'] = df_subset[
+            'Calculated Lost kWh (IEC)' if use_density else 'Calculated Lost kWh (Standart)'
+        ]
 
     # İstatistik Bilgisi
     st.markdown(f"""
@@ -166,17 +169,6 @@ def render(**kwargs):
 
 
     # 3. İnteraktif Tablo Editörü (st.data_editor)
-    # Tarih sütunlarını Streamlit'in desteklediği datetime formatına çevir
-    for dt_col in [time_from_col, time_to_col]:
-        if dt_col and dt_col in df_subset.columns:
-            if not pd.api.types.is_datetime64_any_dtype(df_subset[dt_col]):
-                df_subset[dt_col] = pd.to_datetime(df_subset[dt_col], errors='coerce')
-
-    # Event Log için satır seçim kutusu (Seç) ekle
-    if is_event:
-        if 'Seç' not in df_subset.columns:
-            df_subset.insert(0, 'Seç', False)
-
     # Column config
     col_config = {
         "Açıklama": st.column_config.TextColumn(
@@ -202,14 +194,28 @@ def render(**kwargs):
         col_config['Category'] = st.column_config.TextColumn("Kategori", width="medium")
 
     editor_key = f"data_editor_widget_{safe_plant}_{'event' if is_event else 'scada'}"
-    
-    # Çok büyük SCADA tablolarında performans için sayfalama veya sınırlama
+
+    # Çok büyük SCADA tablolarında performans için sayfalama veya sınırlama.
+    # Kolon sırası ve türetilmiş görünüm sütunları yalnızca <=5000 satırlık görüntü
+    # dilimine uygulanır; tam df_master/df_subset kopyalanmaz.
     max_editor_rows = 5000
     if len(df_subset) > max_editor_rows:
         st.info(f"ℹ️ Performans optimizasyonu için ilk {max_editor_rows:,} satır düzenleyiciye yüklendi. Diğer satırlar için lütfen üstteki tarih veya türbin filtresini daraltınız.")
         df_display = df_subset.head(max_editor_rows).copy()
     else:
         df_display = df_subset.copy()
+    _cols_order = [c for c in df_display.columns if c != 'Açıklama'] + ['Açıklama']
+    df_display = df_display[_cols_order]
+
+    # Tarih sütunlarını Streamlit'in desteklediği datetime formatına çevir (görüntü dilimi)
+    for dt_col in [time_from_col, time_to_col]:
+        if dt_col and dt_col in df_display.columns:
+            if not pd.api.types.is_datetime64_any_dtype(df_display[dt_col]):
+                df_display[dt_col] = pd.to_datetime(df_display[dt_col], errors='coerce')
+
+    # Event Log için satır seçim kutusu (Seç) yalnızca editör görünümüne eklenir
+    if is_event and 'Seç' not in df_display.columns:
+        df_display.insert(0, 'Seç', False)
 
     # Duration gorunum sutunu (salt okunur): Time to - Time from damgalarindan
     # hesaplanir. Ham 'Duration (Min)' sutunu tabloda gosterilmez (veride korunur).
@@ -249,8 +255,9 @@ def render(**kwargs):
         if st.button("💾 Değişiklikleri Kaydet", type="primary", width="stretch", key="btn_save_final_data"):
             with st.spinner("Değişiklikler sisteme kaydediliyor ve nihai veri güncelleniyor..."):
                 try:
-                    # Düzenlenen alt kümeyi ana dataframe'e geri birleştir
+                    # Düzenlenen alt kümeyi ana dataframe'e geri birleştir (tek kalıcı kopya)
                     updated_master = df_master.copy()
+                    _ensure_aciklama_column(updated_master)
                     if 'Seç' in updated_master.columns:
                         updated_master = updated_master.drop(columns=['Seç'])
                     
@@ -339,8 +346,9 @@ def render(**kwargs):
                             if existing_notes:
                                 combined_note += " | Notlar: " + " ; ".join(dict.fromkeys(existing_notes))
 
-                            # Ana dataframe'i güncelle
+                            # Ana dataframe'i güncelle (tek kalıcı kopya)
                             updated_master = df_master.copy()
+                            _ensure_aciklama_column(updated_master)
                             if 'Seç' in updated_master.columns:
                                 updated_master = updated_master.drop(columns=['Seç'])
 
@@ -397,13 +405,19 @@ def render(**kwargs):
 
     with c_btn2:
         # Excel / CSV Olarak İndir Butonu (1.048.576 Excel Satır Sınırı Koruması)
-        export_df = df_subset.copy()
-        if 'Seç' in export_df.columns:
-            export_df = export_df.drop(columns=['Seç'])
-
+        # Tam kopya yalnızca "Hazırla" tıklanınca üretilir; imza ucuz içerik hash'i içerir.
         file_tag = "EventLog" if is_event else "SCADA"
         excel_limit = 1_048_000
-        _ed_sig = (str(safe_plant), file_tag, int(len(export_df)), tuple(export_df.columns.tolist()))
+        _ed_export_cols = [c for c in df_subset.columns if c not in ('Seç', 'Açıklama')]
+        if 'Açıklama' in df_subset.columns:
+            _ed_export_cols.append('Açıklama')
+        _ed_sig = (
+            str(safe_plant),
+            file_tag,
+            int(len(df_subset)),
+            tuple(_ed_export_cols),
+            dataframe_content_hash(df_subset, columns=_ed_export_cols),
+        )
         _ed_ready = st.session_state.get("_editor_export_payload")
 
         if _ed_ready is not None and _ed_ready[0] == _ed_sig:
@@ -419,7 +433,7 @@ def render(**kwargs):
                 )
             else:
                 st.download_button(
-                    label=f"📥 CSV Olarak İndir ({len(export_df):,} satır)",
+                    label=f"📥 CSV Olarak İndir ({len(df_subset):,} satır)",
                     data=_ed_bytes,
                     file_name=f"{safe_plant}_{file_tag}_NihaiVeri_{datetime.date.today().strftime('%Y%m%d')}.csv",
                     mime="text/csv",
@@ -428,6 +442,7 @@ def render(**kwargs):
                 )
         elif st.button("📊 İndirme Dosyasını Hazırla", width="stretch", key="btn_prep_edited_export"):
             with st.spinner("İndirme dosyası hazırlanıyor..."):
+                export_df = df_subset[_ed_export_cols]
                 if len(export_df) > excel_limit or export_df.empty:
                     _b = export_df.to_csv(index=False).encode('utf-8-sig')
                     st.session_state["_editor_export_payload"] = (_ed_sig, "csv", _b)

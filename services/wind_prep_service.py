@@ -3,9 +3,24 @@ Wind Analysis Data Preparation Service
 Borusan EnBW Enerji — Rüzgar Santrali İşletme Platformu
 """
 
+import os
 import pandas as pd
 import numpy as np
 from typing import Tuple, List, Optional, Any
+
+
+def _ortak_file_sig(fname: str) -> Tuple[int, int]:
+    """Ortak veri dosyasının (mtime_ns, size) imzası; yoksa (0, 0)."""
+    try:
+        from config.data_paths import oku_ortak
+
+        p = str(oku_ortak(fname))
+        if p and os.path.exists(p):
+            stt = os.stat(p)
+            return int(stt.st_mtime_ns), int(stt.st_size)
+    except Exception:
+        pass
+    return (0, 0)
 
 
 def get_sector_angle(deg: float, sector_angles: np.ndarray) -> float:
@@ -49,7 +64,18 @@ def prepare_wind_scada_data(
         _t_c0 = next((c for c in df_scada_input.columns if pd.api.types.is_datetime64_any_dtype(df_scada_input[c])), df_scada_input.columns[0] if len(df_scada_input.columns) else None)
         _t_first = df_scada_input[_t_c0].iloc[0] if (_t_c0 is not None and not df_scada_input.empty) else None
         _t_last = df_scada_input[_t_c0].iloc[-1] if (_t_c0 is not None and not df_scada_input.empty) else None
-        _wp_key = (str(active_plant), bool(use_curt), int(len(df_scada_input)), str(_t_first), str(_t_last))
+        _use_density = bool(_st.session_state.get("use_air_density_correction", True))
+        _wp_key = (
+            str(active_plant),
+            bool(use_curt),
+            bool(_use_density),
+            int(len(df_scada_input)),
+            str(_t_first),
+            str(_t_last),
+            tuple(str(c) for c in df_scada_input.columns),
+            _ortak_file_sig("curtailment_intervals.parquet"),
+            _ortak_file_sig("open_meteo_cache.parquet"),
+        )
         _wp_cached = _st.session_state.get("_wind_prep_cache")
         if _wp_cached is not None and _wp_cached[0] == _wp_key:
             return _wp_cached[1]

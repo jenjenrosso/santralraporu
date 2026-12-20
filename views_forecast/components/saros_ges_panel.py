@@ -60,10 +60,14 @@ def render_saros_ges_forecast_tab(
         if st.button("🔄 Hava Durumunu Manuel Yenile", width="stretch", key="saros_ges_manual_refresh_btn"):
             _force_ges_refresh = True
 
+    # Panel eğimi görsel/yerel seçimdir; canlı GTI çekimi yalnızca manuel buton veya
+    # 09:30 snapshot ile yapılır. Slider değişimi Open-Meteo'ya ASLA canlı istek atmaz:
+    # tahmin kanonik 30° disk önbelleğinden (taze veya 09:30 öncesi disk koruması) okunur.
+    _canonical_tilt_deg = DEFAULT_TILT_DEG
     with st.spinner("Eğik yüzey ışınımı (GTI) ve Saros GES kalibrasyonu hazırlanıyor..."):
         df_ges, cal_info = fetch_saros_ges_forecast(
             days=int(forecast_days),
-            tilt_deg=tilt_deg,
+            tilt_deg=_canonical_tilt_deg,
             force_refresh=_force_ges_refresh,
         )
 
@@ -77,6 +81,12 @@ def render_saros_ges_forecast_tab(
     st.caption(
         f"📡 Meteoroloji verisi: {cal_info.get('cache_ts') or '—'} çekimi (Günde 1 kez 09:30 otomatik güncellenir)"
     )
+    if abs(float(tilt_deg) - float(_canonical_tilt_deg)) >= 0.5:
+        st.caption(
+            f"ℹ️ Panel eğimi **{tilt_deg:.0f}°** görsel seçimdir; canlı çekim yapılmaz, meteorolojik GTI tahmini "
+            f"kanonik **{_canonical_tilt_deg:.0f}°** disk önbelleğinden alınır (canlı güncelleme yalnızca "
+            "**🔄 Hava Durumunu Manuel Yenile** veya 09:30 snapshot ile)."
+        )
     if _force_ges_refresh:
         if cal_info.get("cache_fallback"):
             st.warning(
@@ -89,7 +99,15 @@ def render_saros_ges_forecast_tab(
                 "Kilitli 09:30 GÖP (D+1) kaydı değiştirilmedi."
             )
 
-    if cal_info.get("cache_fallback"):
+    if cal_info.get("before_slot_protection"):
+        _c_ts = cal_info.get("cache_ts") or "—"
+        _c_age = cal_info.get("cache_age_min")
+        _age_txt = f" (~{int(_c_age)} dk önce)" if _c_age is not None else ""
+        st.info(
+            f"ℹ️ Saat 09:30 öncesi olduğu ve disk önbelleği 24 saati aştığı için canlı Open-Meteo çekimi yapılmadı; "
+            f"grafikler **diskteki son kayıtlı tahminden** gösterilmektedir (Son kayıt: **{_c_ts}**{_age_txt})."
+        )
+    elif cal_info.get("cache_fallback"):
         _c_ts = cal_info.get("cache_ts") or "—"
         _c_age = cal_info.get("cache_age_min")
         _age_txt = f" (~{int(_c_age)} dk önce)" if _c_age is not None else ""

@@ -15,7 +15,10 @@ tutarlılık (Golden Parity) sağlar.
 """
 
 from dataclasses import dataclass, field
-from typing import Dict, List, Optional, Set, Tuple
+import hashlib
+import json
+import os
+from typing import Any, Dict, List, Optional, Set, Tuple
 import pandas as pd
 
 from loaders.column_resolver import resolve_run_counter_col, is_run_counter_reliable
@@ -280,6 +283,68 @@ def _filter_suspected_fleet_curtailment(
     return df_out, len(intervals), n_flagged
 
 
+def _perf_file_sig(path: str) -> Tuple[int, int]:
+    try:
+        if path and os.path.exists(path):
+            st = os.stat(path)
+            return int(st.st_mtime_ns), int(st.st_size)
+    except OSError:
+        pass
+    return (0, 0)
+
+
+def _perf_curtailment_sig() -> Tuple[int, int]:
+    """YAT/kısıntı parquet dosya imzası (mtime_ns, size) — içerik değişince önbellek anahtarı değişir."""
+    try:
+        from config.data_paths import oku_ortak
+
+        return _perf_file_sig(str(oku_ortak("curtailment_intervals.parquet")))
+    except Exception:
+        return (0, 0)
+
+
+def _perf_pc_mapping_sig(pc_mapping) -> Tuple[Tuple[str, str], ...]:
+    if not isinstance(pc_mapping, dict) or not pc_mapping:
+        return ()
+    try:
+        return tuple(sorted((str(k), str(v)) for k, v in pc_mapping.items()))
+    except Exception:
+        return ()
+
+
+def _perf_pc_curves_sig(pc_curves) -> Tuple[Any, ...]:
+    if not isinstance(pc_curves, dict) or not pc_curves:
+        return ()
+    out = []
+    try:
+        for k in sorted(pc_curves.keys(), key=lambda x: str(x)):
+            dfc = pc_curves[k]
+            try:
+                if isinstance(dfc, pd.DataFrame) and not dfc.empty:
+                    h = int(pd.util.hash_pandas_object(dfc, index=False).sum())
+                    out.append((str(k), tuple(str(c) for c in dfc.columns), int(len(dfc)), h))
+                else:
+                    out.append((str(k), repr(dfc)[:200]))
+            except Exception:
+                out.append((str(k), repr(dfc)[:200]))
+    except Exception:
+        return ()
+    return tuple(out)
+
+
+def _perf_plant_meta_sig(plant_meta) -> str:
+    if not plant_meta:
+        return ""
+    try:
+        raw = json.dumps(plant_meta, sort_keys=True, ensure_ascii=False, default=str)
+        return hashlib.md5(raw.encode("utf-8")).hexdigest()
+    except Exception:
+        try:
+            return hashlib.md5(repr(plant_meta).encode("utf-8", errors="replace")).hexdigest()
+        except Exception:
+            return ""
+
+
 def build_fleet_performance_snapshot(
     df_scada_period: pd.DataFrame,
     active_plant: str,
@@ -343,10 +408,15 @@ def build_fleet_performance_snapshot(
             str(wind_col),
             str(power_col),
             str(temp_col),
+            str(time_col or ""),
             bool(use_density),
             bool(use_curtailment),
             bool(use_pure_normal),
             tuple(turbines or ()),
+            _perf_curtailment_sig(),
+            _perf_pc_mapping_sig(pc_mapping),
+            _perf_pc_curves_sig(pc_curves),
+            _perf_plant_meta_sig(plant_meta),
         )
         _ss = _get_streamlit_session_state()
         _cached = _ss.get("_perf_snapshot_cache") if _ss is not None else None

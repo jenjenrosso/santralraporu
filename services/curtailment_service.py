@@ -205,6 +205,20 @@ def clear_curtailment_caches():
                 fn.clear()
         except Exception:
             pass
+    # YAT içeriğine bağlı türetilmiş oturum önbellekleri (performans snapshot + rüzgar hazırlık)
+    try:
+        import streamlit as st
+
+        _ss = getattr(st, "session_state", None)
+        if _ss is not None:
+            for _ck in ("_perf_snapshot_cache", "_wind_prep_cache"):
+                try:
+                    if _ck in _ss:
+                        del _ss[_ck]
+                except Exception:
+                    pass
+    except Exception:
+        pass
 
 
 def _find_borusan_plants(santral_adi: str) -> List[Dict[str, Any]]:

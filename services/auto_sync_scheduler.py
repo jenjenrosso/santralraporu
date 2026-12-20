@@ -286,6 +286,56 @@ def _run_sync_subprocess(extra_args: Optional[List[str]] = None) -> bool:
             pass
 
 
+def _maybe_capture_backup_snapshot(now_dt: Optional[datetime.datetime] = None) -> Optional[Dict[str, Any]]:
+    """Harici snapshot daemon ölüyse 09:30 slotu için yedek çekimi tetikler.
+
+    `forecast_snapshot_service.get_snapshot_capture_gate` ile aynı cooldown/backoff
+    (10→30→60 dk) ve günlük retry limiti (3 telafi) kapısı paylaşılır; limit dolunca
+    veya bekleme süresi dolmadan capture çağrılmaz.
+    """
+    try:
+        from services.forecast_snapshot_service import (
+            SNAPSHOT_SLOT_HOUR,
+            SNAPSHOT_SLOT_LABEL,
+            SNAPSHOT_SLOT_MINUTE,
+            capture_all_plants_snapshot,
+            get_snapshot_capture_gate,
+            is_snapshot_daemon_alive,
+        )
+        from repositories.forecast_snapshot_repo import has_snapshot_run
+
+        if is_snapshot_daemon_alive(max_age_seconds=240):
+            return None
+        now_snap = now_dt or datetime.datetime.now()
+        today_slot_dt = now_snap.replace(
+            hour=SNAPSHOT_SLOT_HOUR, minute=SNAPSHOT_SLOT_MINUTE, second=0, microsecond=0
+        )
+        if now_snap < today_slot_dt:
+            return None
+        s_date = now_snap.strftime("%Y-%m-%d")
+        if has_snapshot_run(s_date, SNAPSHOT_SLOT_LABEL):
+            return None
+        gate = get_snapshot_capture_gate(s_date, SNAPSHOT_SLOT_LABEL)
+        if not gate.get("allowed"):
+            logger.debug(
+                "Yedek snapshot ertelendi (%s %s): reason=%s attempts=%s retry_after=%.0fs",
+                s_date,
+                SNAPSHOT_SLOT_LABEL,
+                gate.get("reason"),
+                gate.get("attempts"),
+                float(gate.get("retry_after_sec") or 0.0),
+            )
+            return {"skipped": True, "reason": gate.get("reason"), "run_date": s_date, "run_slot": SNAPSHOT_SLOT_LABEL}
+        return capture_all_plants_snapshot(
+            slot_date=s_date,
+            slot_label=SNAPSHOT_SLOT_LABEL,
+            slot_dt=today_slot_dt,
+        )
+    except Exception as ex_snap:
+        logger.debug("Snapshot yedek kontrolü atlandı: %s", ex_snap)
+        return None
+
+
 def _scheduler_loop() -> None:
     # Uygulama ilk açılışını bloklamamak için 25 sn bekle
     time.sleep(25.0)
@@ -330,31 +380,9 @@ def _scheduler_loop() -> None:
                 _run_sync_subprocess(["--only-meteo"])
 
             # 2b) Yedek Güvenlik: Harici snapshot daemon çalışmıyorsa ve now >= bugün 09:30 ise
-            #     bugünün 09:30 slotu henüz OK değilse tek çekimi tetikle (09:30 öncesi geçmiş güne çekim yok)
-            try:
-                from services.forecast_snapshot_service import (
-                    is_snapshot_daemon_alive,
-                    capture_all_plants_snapshot,
-                    SNAPSHOT_SLOT_HOUR,
-                    SNAPSHOT_SLOT_MINUTE,
-                    SNAPSHOT_SLOT_LABEL,
-                )
-                from repositories.forecast_snapshot_repo import has_snapshot_run
-                if not is_snapshot_daemon_alive(max_age_seconds=240):
-                    now_snap = datetime.datetime.now()
-                    today_slot_dt = now_snap.replace(
-                        hour=SNAPSHOT_SLOT_HOUR, minute=SNAPSHOT_SLOT_MINUTE, second=0, microsecond=0
-                    )
-                    if now_snap >= today_slot_dt:
-                        s_date = now_snap.strftime("%Y-%m-%d")
-                        if not has_snapshot_run(s_date, SNAPSHOT_SLOT_LABEL):
-                            capture_all_plants_snapshot(
-                                slot_date=s_date,
-                                slot_label=SNAPSHOT_SLOT_LABEL,
-                                slot_dt=today_slot_dt,
-                            )
-            except Exception as ex_snap:
-                logger.debug("Snapshot yedek kontrolü atlandı: %s", ex_snap)
+            #     bugünün 09:30 slotu henüz OK değilse tek çekimi tetikle (09:30 öncesi geçmiş güne çekim yok).
+            #     Aynı backoff (10→30→60 dk) ve günlük retry limiti kapısı burada da geçerlidir.
+            _maybe_capture_backup_snapshot()
 
             # 3) Bir sonraki tetiklemeye kadar uyuma süresini hesapla
             now_dt = datetime.datetime.now()

@@ -361,17 +361,49 @@ def is_active_curtailment_row_mask(df):
         raise
 
 
-@safe_cache_data(ttl=3600, max_entries=10)
-def load_curtailment_intervals(plant_name=None):
+@safe_cache_data(ttl=3600, max_entries=64)
+def _load_curtailment_intervals_cached(plant_name: str, parquet_path: str, mtime_ns: int, size: int):
+    """Parquet YAT aralıklarını (yol, mtime_ns, size) imzalı önbellekten okur."""
     import pandas as pd
+
+    _ = (plant_name, parquet_path, mtime_ns, size)
+    try:
+        df_p = pd.read_parquet(parquet_path)
+        p_clean = plant_name.lower().replace('ı', 'i').replace('ğ', 'g').replace('ü', 'u').replace('ş', 's').replace('ö', 'o').replace('ç', 'c')
+
+        # TÜM eşleşen sayfalar birleştirilir: aynı santralin eski kısa adlı sayfası
+        # (örn. "Saros") ile yeni kayıtların yazıldığı uzun adlı sayfası (örn.
+        # "9 - Saros WPP") aynı anda bulunabilir. İlk eşleşen sayfada durmak yeni
+        # talimatları atlatırdı; provenance imzası (_plant_curtailment_signature)
+        # ve uyarı servisi (_plant_matches_sheet) da tüm eşleşen sayfaları kapsar.
+        matched_sheets = []
+        all_sheets = df_p['sheet_name'].unique()
+        for s in all_sheets:
+            s_low = str(s).lower().replace('ı', 'i').replace('ğ', 'g').replace('ü', 'u').replace('ş', 's').replace('ö', 'o').replace('ç', 'c')
+            if p_clean and (s_low in p_clean or p_clean in s_low):
+                matched_sheets.append(s)
+        if not matched_sheets:
+            return []
+
+        sub_df = df_p[df_p['sheet_name'].isin(matched_sheets)]
+        if 'talimat_turu' in sub_df.columns:
+            sub_df = sub_df[is_active_curtailment_row_mask(sub_df).values]
+        return list(zip(pd.to_datetime(sub_df['start_dt']), pd.to_datetime(sub_df['end_dt'])))
+    except Exception as e:
+        logger.warning("Parquet curtailment okunamadı, boş dönülüyor: %s", e)
+        return []
+
+
+def load_curtailment_intervals(plant_name=None):
     import os
+
     if not plant_name:
         try:
             from config.plant_registry import get_default_plant_id
             plant_name = get_default_plant_id()
         except Exception:
             plant_name = ""
-    
+
     try:
         from config.data_paths import oku_ortak as _dp_ortak4
         parquet_path = str(_dp_ortak4("curtailment_intervals.parquet"))
@@ -382,35 +414,16 @@ def load_curtailment_intervals(plant_name=None):
     # Parquet yoksa veya okunamazsa Excel'e düşülmez; temizce [] dönülür.
     if not os.path.exists(parquet_path):
         return []
-    
-    # 1. ÖNCELİK: ULTRA HIZLI VE DÜŞÜK RAM TÜKETİMLİ PARQUET OKUMASI (< 5ms)
-    if os.path.exists(parquet_path):
-        try:
-            df_p = pd.read_parquet(parquet_path)
-            p_clean = plant_name.lower().replace('ı', 'i').replace('ğ', 'g').replace('ü', 'u').replace('ş', 's').replace('ö', 'o').replace('ç', 'c')
+    try:
+        st_p = os.stat(parquet_path)
+        mtime_ns, size = int(st_p.st_mtime_ns), int(st_p.st_size)
+    except OSError:
+        mtime_ns, size = 0, 0
+    return _load_curtailment_intervals_cached(str(plant_name or ""), parquet_path, mtime_ns, size)
 
-            # TÜM eşleşen sayfalar birleştirilir: aynı santralin eski kısa adlı sayfası
-            # (örn. "Saros") ile yeni kayıtların yazıldığı uzun adlı sayfası (örn.
-            # "9 - Saros WPP") aynı anda bulunabilir. İlk eşleşen sayfada durmak yeni
-            # talimatları atlatırdı; provenance imzası (_plant_curtailment_signature)
-            # ve uyarı servisi (_plant_matches_sheet) da tüm eşleşen sayfaları kapsar.
-            matched_sheets = []
-            all_sheets = df_p['sheet_name'].unique()
-            for s in all_sheets:
-                s_low = str(s).lower().replace('ı', 'i').replace('ğ', 'g').replace('ü', 'u').replace('ş', 's').replace('ö', 'o').replace('ç', 'c')
-                if p_clean and (s_low in p_clean or p_clean in s_low):
-                    matched_sheets.append(s)
-            if not matched_sheets:
-                return []
 
-            sub_df = df_p[df_p['sheet_name'].isin(matched_sheets)]
-            if 'talimat_turu' in sub_df.columns:
-                sub_df = sub_df[is_active_curtailment_row_mask(sub_df).values]
-            return list(zip(pd.to_datetime(sub_df['start_dt']), pd.to_datetime(sub_df['end_dt'])))
-        except Exception as e:
-            logger.warning("Parquet curtailment okunamadı, boş dönülüyor: %s", e)
-            return []
-    return []
+# Dış çağıranlar / clear_curtailment_caches `.clear()` API'sini kullanmaya devam eder.
+load_curtailment_intervals.clear = _load_curtailment_intervals_cached.clear
 
 
 def load_bandirma_curtailment_intervals():

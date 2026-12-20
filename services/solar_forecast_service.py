@@ -611,22 +611,109 @@ def _combine_saros_dm_gti(
 _combine_saros_ab_gti = _combine_saros_dm_gti
 
 
-@safe_cache_data(ttl=21600, max_entries=4, show_spinner=False)
-def calibrate_saros_ges_pr_cached(tilt_deg: float = DEFAULT_TILT_DEG) -> Dict[str, object]:
-    """
-    Son 45 günün KESİNLİKLE kırpılmamış (`Toplam < 110 MW`, resmi YAT/Curtailment dışı,
-    açık gökyüzü `Bulut <= %30`, `GTI >= 250 W/m²`) EPİAŞ saatlerinden yalnızca saha kayıp
-    katsayısını (`PR`) kalibre eder.
-    RES önceliğiyle kırpılmış veya kısıntılı saatler eğitime asla alınmaz.
-    Ağ/API erişilemezse güvenli fiziksel standart `DEFAULT_PR = 0.84` döner.
-    """
-    fallback = {
+_SAROS_GES_PR_CAL_DISK_TTL_SEC = 86400  # 24 saat kalibrasyon disk kilidi
+_SAROS_GES_SLOT_HOUR = 9
+_SAROS_GES_SLOT_MINUTE = 30
+
+
+def _saros_ges_pr_cal_cache_path(tilt_deg: float) -> str:
+    """Saros GES PR kalibrasyon disk dosyasının yolunu döner."""
+    fname = f"saros_ges_pr_cal_t{int(round(float(tilt_deg)))}.json"
+    rel = os.path.join("cache", fname)
+    try:
+        from config.data_paths import oku_ortak
+
+        return str(oku_ortak(rel))
+    except Exception:
+        return os.path.join(os.path.dirname(os.path.dirname(__file__)), "data", "ortak", "cache", fname)
+
+
+def _is_before_ges_slot(now: Optional[datetime.datetime] = None) -> bool:
+    """Saat bugün 09:30 öncesi mi? (09:30 öncesi disk koruma kapısı)"""
+    now_dt = now or datetime.datetime.now()
+    return now_dt < now_dt.replace(
+        hour=_SAROS_GES_SLOT_HOUR, minute=_SAROS_GES_SLOT_MINUTE, second=0, microsecond=0
+    )
+
+
+def _saros_ges_pr_fallback(note: Optional[str] = None) -> Dict[str, object]:
+    return {
         "pr": DEFAULT_PR,
         "calibrated": False,
         "sample_hours": 0,
         "mae_mw": None,
-        "note": f"Fiziksel standart PR ({DEFAULT_PR:.2f}) kullanıldı (doğrudan GTI + panel fiziği)",
+        "note": note or f"Fiziksel standart PR ({DEFAULT_PR:.2f}) kullanıldı (doğrudan GTI + panel fiziği)",
     }
+
+
+def _read_saros_ges_pr_cal_disk(tilt_deg: float) -> Tuple[Optional[Dict[str, object]], Optional[float]]:
+    """Kalibrasyon disk önbelleğini okur; (kalibrasyon, yaş_sn) döner; ağ çağrısı yapmaz."""
+    path = _saros_ges_pr_cal_cache_path(tilt_deg)
+    if not path or not os.path.exists(path):
+        return None, None
+    try:
+        import json
+
+        with open(path, "r", encoding="utf-8") as f:
+            data = json.load(f)
+        if not isinstance(data, dict) or data.get("pr") is None:
+            return None, None
+        age_sec = max(0.0, _time.time() - os.path.getmtime(path))
+        return data, age_sec
+    except Exception as exc:
+        logger.debug("Saros GES PR kalibrasyon disk önbelleği okunamadı (%s): %s", path, exc)
+        return None, None
+
+
+def _write_saros_ges_pr_cal_disk(tilt_deg: float, cal: Dict[str, object]) -> None:
+    """Kalibrasyon sonucunu 24 sa TTL'li disk önbelleğine atomik yazar."""
+    if not isinstance(cal, dict) or cal.get("pr") is None:
+        return
+    path = _saros_ges_pr_cal_cache_path(tilt_deg)
+    try:
+        import json
+
+        parent = os.path.dirname(path)
+        if parent:
+            os.makedirs(parent, exist_ok=True)
+        tmp_path = f"{path}.tmp.{os.getpid()}"
+        payload = dict(cal)
+        payload["tilt_deg"] = float(tilt_deg)
+        payload["saved_at"] = datetime.datetime.now().isoformat(timespec="seconds")
+        with open(tmp_path, "w", encoding="utf-8") as f:
+            json.dump(payload, f, ensure_ascii=False, indent=2)
+        os.replace(tmp_path, path)
+    except Exception as exc:
+        logger.debug("Saros GES PR kalibrasyon disk önbelleği yazılamadı (%s): %s", path, exc)
+
+
+def _invalidate_saros_ges_pr_cal_disk(tilt_deg: float) -> None:
+    """Manuel/09:30 zorunlu yenilemede kalibrasyon disk önbelleğini geçersiz kılar."""
+    try:
+        path = _saros_ges_pr_cal_cache_path(tilt_deg)
+        if path and os.path.exists(path):
+            os.remove(path)
+    except Exception as exc:
+        logger.debug("Saros GES PR kalibrasyon disk önbelleği silinemedi: %s", exc)
+
+
+def _load_saros_ges_pr_cal_for_cache(tilt_deg: float) -> Dict[str, object]:
+    """Tahmin disk önbelleği dönüşünde ağ çağrısı yapmadan kalibrasyon bilgisini hazırlar."""
+    disk_cal, disk_age = _read_saros_ges_pr_cal_disk(tilt_deg)
+    if disk_cal is not None:
+        out = dict(disk_cal)
+        out["from_disk_cache"] = True
+        if disk_age is not None:
+            out["cache_age_min"] = round(disk_age / 60.0, 0)
+        return out
+    out = _saros_ges_pr_fallback()
+    out["from_disk_cache"] = False
+    return out
+
+
+def _compute_saros_ges_pr_live(tilt_deg: float) -> Dict[str, object]:
+    """PR kalibrasyonunu Open-Meteo Archive + EPİAŞ verisinden canlı hesaplar."""
+    fallback = _saros_ges_pr_fallback()
     try:
         from config.data_paths import oku_ortak
         from loaders.metadata_loader import load_curtailment_intervals
@@ -717,6 +804,92 @@ def calibrate_saros_ges_pr_cached(tilt_deg: float = DEFAULT_TILT_DEG) -> Dict[st
     except Exception as exc:
         logger.debug("Saros GES PR kalibrasyonu atlandı, fiziksel PR kullanılıyor: %s", exc)
         return fallback
+
+
+@safe_cache_data(ttl=21600, max_entries=4, show_spinner=False)
+def calibrate_saros_ges_pr_cached(
+    tilt_deg: float = DEFAULT_TILT_DEG,
+    force_refresh: bool = False,
+) -> Dict[str, object]:
+    """
+    Son 45 günün KESİNLİKLE kırpılmamış (`Toplam < 110 MW`, resmi YAT/Curtailment dışı,
+    açık gökyüzü `Bulut <= %30`, `GTI >= 250 W/m²`) EPİAŞ saatlerinden yalnızca saha kayıp
+    katsayısını (`PR`) kalibre eder.
+    RES önceliğiyle kırpılmış veya kısıntılı saatler eğitime asla alınmaz.
+    Ağ/API erişilemezse güvenli fiziksel standart `DEFAULT_PR = 0.84` döner.
+
+    Kota kilidi: Sonuç 24 saatlik disk dosyasında (`cache/saros_ges_pr_cal_t{tilt}.json`)
+    tutulur; taze disk kalibrasyonu varsa veya saat 09:30 öncesiyse Open-Meteo Archive'a
+    hiç istek atılmaz. `force_refresh=True` yalnızca manuel/09:30 yenilemesinde canlı çalışır.
+    """
+    tilt_val = float(tilt_deg)
+    if force_refresh:
+        _invalidate_saros_ges_pr_cal_disk(tilt_val)
+    else:
+        disk_cal, disk_age = _read_saros_ges_pr_cal_disk(tilt_val)
+        if disk_cal is not None and disk_age is not None:
+            if disk_age < _SAROS_GES_PR_CAL_DISK_TTL_SEC or _is_before_ges_slot():
+                out = dict(disk_cal)
+                out["from_disk_cache"] = True
+                out["cache_age_min"] = round(disk_age / 60.0, 0)
+                return out
+        if disk_cal is None and _is_before_ges_slot():
+            # 09:30 öncesi disk kalibrasyonu yoksa Archive kotasını harcama; fiziksel PR ile devam et
+            out = _saros_ges_pr_fallback(
+                "09:30 öncesi disk GES PR kalibrasyonu bulunamadı; Open-Meteo Archive kotası korundu."
+            )
+            out["from_disk_cache"] = False
+            out["before_slot_fallback"] = True
+            return out
+
+    result = _compute_saros_ges_pr_live(tilt_val)
+    _write_saros_ges_pr_cal_disk(tilt_val, result)
+    out = dict(result)
+    out["from_disk_cache"] = False
+    return out
+
+
+def get_saros_ges_pr_calibration(
+    tilt_deg: float = DEFAULT_TILT_DEG,
+    allow_live: bool = True,
+    force_refresh: bool = False,
+) -> Dict[str, object]:
+    """GES PR kalibrasyonunu döner.
+
+    - `allow_live=False`: yalnızca disk önbelleğini okur; asla Archive API'ye çıkmaz (UI render).
+    - `allow_live=True`: disk 24 sa kilidi + 09:30 öncesi kapısıyla `calibrate_saros_ges_pr_cached`.
+    - `force_refresh=True` + `allow_live=True`: disk önbelleğini silip canlı kalibrasyonu zorlar
+      (yalnızca açık kullanıcı butonu / 09:30 snapshot).
+    """
+    tilt_val = float(tilt_deg)
+    if allow_live:
+        if force_refresh:
+            _invalidate_saros_ges_pr_cal_disk(tilt_val)
+            try:
+                if hasattr(calibrate_saros_ges_pr_cached, "clear"):
+                    calibrate_saros_ges_pr_cached.clear()
+            except Exception:
+                pass
+        try:
+            return dict(
+                calibrate_saros_ges_pr_cached(tilt_deg=tilt_val, force_refresh=bool(force_refresh))
+            )
+        except TypeError:
+            return dict(calibrate_saros_ges_pr_cached(tilt_deg=tilt_val))
+    disk_cal, disk_age = _read_saros_ges_pr_cal_disk(tilt_val)
+    if disk_cal is not None:
+        out = dict(disk_cal)
+        out["from_disk_cache"] = True
+        if disk_age is not None:
+            out["cache_age_min"] = round(disk_age / 60.0, 0)
+            if disk_age >= _SAROS_GES_PR_CAL_DISK_TTL_SEC and not _is_before_ges_slot():
+                out["stale_disk_cache"] = True
+        return out
+    out = _saros_ges_pr_fallback(
+        "GES PR kalibrasyonu henüz üretilmedi (canlı Open-Meteo Archive çağrısı için ♻️ GES Kalibrasyonunu Yenile butonuna basın)."
+    )
+    out["from_disk_cache"] = False
+    return out
 
 
 def _saros_ges_cache_path(
@@ -811,60 +984,107 @@ def fetch_saros_ges_forecast(
     - Open-Meteo geçici hata/kota verirse boş dönmek yerine diskteki son kayıtlı tahmini döner.
     - Boş/hatalı yanıtları önbelleğe kilitlemez.
     """
-    cal = dict(calibrate_saros_ges_pr_cached(tilt_deg=tilt_deg))
-    pr = float(cal.get("pr") or DEFAULT_PR)
-    mos_df = pd.DataFrame()
-    mos_meta: Dict[str, object] = {"active_cells": 0, "clean_hours": 0, "total_cells": 9}
-    if apply_snapshot_mos:
-        mos_df, mos_meta = get_saros_solar_mos_calibration()
-    cal["mos_active_cells"] = int(mos_meta.get("active_cells") or 0)
-    cal["mos_clean_hours"] = int(mos_meta.get("clean_hours") or 0)
-    cal["mos_note"] = str(mos_meta.get("note") or "")
-    cal["from_cache"] = False
-    cal["cache_fallback"] = False
-    cal["cache_ts"] = None
-    cal["cache_age_min"] = None
-    cal["error_reason"] = None
-
     req_days = max(1, min(7, int(days or 7)))
     api_days = 7
+    tilt_val = float(tilt_deg)
     # Tek kanonik 7 günlük disk dosyası tüm days<=7 isteklerini karşılar
-    cache_path = _saros_ges_cache_path(api_days, tilt_deg, apply_snapshot_mos)
+    cache_path = _saros_ges_cache_path(api_days, tilt_val, apply_snapshot_mos)
 
-    # 1) 24 saat kota kilidi: force_refresh=False iken taze disk önbelleği varsa API'ye gitme
+    def _finalize_cal(cal_obj: Dict[str, object]) -> Tuple[Dict[str, object], pd.DataFrame]:
+        out = dict(cal_obj or {})
+        base_fb = _saros_ges_pr_fallback()
+        out.setdefault("pr", base_fb["pr"])
+        out.setdefault("calibrated", base_fb["calibrated"])
+        out.setdefault("sample_hours", base_fb["sample_hours"])
+        out.setdefault("mae_mw", base_fb["mae_mw"])
+        out.setdefault("note", base_fb["note"])
+        mos_local_df = pd.DataFrame()
+        mos_meta_local: Dict[str, object] = {"active_cells": 0, "clean_hours": 0, "total_cells": 9}
+        if apply_snapshot_mos:
+            try:
+                mos_local_df, mos_meta_local = get_saros_solar_mos_calibration()
+            except Exception as exc_mos:
+                logger.debug("Saros Solar MOS kalibrasyonu okunamadı: %s", exc_mos)
+        out["mos_active_cells"] = int(mos_meta_local.get("active_cells") or 0)
+        out["mos_clean_hours"] = int(mos_meta_local.get("clean_hours") or 0)
+        out["mos_note"] = str(mos_meta_local.get("note") or "")
+        out.setdefault("from_cache", False)
+        out.setdefault("cache_fallback", False)
+        out.setdefault("cache_ts", None)
+        out.setdefault("cache_age_min", None)
+        out.setdefault("error_reason", None)
+        return out, mos_local_df
+
+    # 1) 24 saat kota kilidi + 09:30 öncesi disk koruma kapısı:
+    #    force_refresh=False iken taze disk önbelleği varsa VEYA saat 09:30 öncesiyse
+    #    kalibrasyon/GTI için Open-Meteo'ya ASLA çıkma (RES yoluyla aynı kapı).
     if not force_refresh:
-        cand_paths = [_saros_ges_cache_path(req_days, tilt_deg, apply_snapshot_mos)]
+        cand_paths = [_saros_ges_cache_path(req_days, tilt_val, apply_snapshot_mos)]
         if req_days < api_days:
             cand_paths.append(cache_path)
+        _seen_paths: List[str] = []
         for _cp in cand_paths:
-            if not _cp or not os.path.exists(_cp):
+            if not _cp or _cp in _seen_paths:
+                continue
+            _seen_paths.append(_cp)
+            if not os.path.exists(_cp):
                 continue
             try:
-                age_sec = _time.time() - os.path.getmtime(_cp)
-                if age_sec >= _SAROS_GES_DISK_CACHE_TTL_SEC:
+                age_sec = max(0.0, _time.time() - os.path.getmtime(_cp))
+                fresh = age_sec < _SAROS_GES_DISK_CACHE_TTL_SEC
+                before_slot = _is_before_ges_slot()
+                if (not fresh) and (not before_slot):
                     continue
                 df_fresh = pd.read_parquet(_cp)
                 if df_fresh is None or df_fresh.empty or "Timestamp" not in df_fresh.columns:
                     continue
                 df_fresh["Timestamp"] = pd.to_datetime(df_fresh["Timestamp"], errors="coerce")
                 ts_str = pd.Timestamp.fromtimestamp(os.path.getmtime(_cp)).strftime("%d.%m.%Y %H:%M")
+                cal, _ = _finalize_cal(_load_saros_ges_pr_cal_for_cache(tilt_val))
                 cal["from_cache"] = True
+                cal["cache_fallback"] = bool(not fresh)
+                cal["before_slot_protection"] = bool((not fresh) and before_slot)
                 cal["cache_ts"] = ts_str
-                cal["cache_age_min"] = round(max(0.0, age_sec / 60.0), 0)
+                cal["cache_age_min"] = round(age_sec / 60.0, 0)
+                cal["error_reason"] = "before_0930_disk_protection" if ((not fresh) and before_slot) else None
                 return _slice_ges_days(df_fresh, req_days), cal
             except Exception:
                 continue
 
-    # 2) Canlı Open-Meteo çekimi (her zaman 7 günlük, tek disk dosyasına yazılır)
+    # 2) Canlı çekim öncesi kalibrasyon (disk 24 sa kilidi geçerli; force_refresh tazeler)
+    if force_refresh:
+        _invalidate_saros_ges_pr_cal_disk(tilt_val)
+        try:
+            if hasattr(calibrate_saros_ges_pr_cached, "clear"):
+                calibrate_saros_ges_pr_cached.clear()
+        except Exception:
+            pass
+    try:
+        try:
+            cal_live = dict(calibrate_saros_ges_pr_cached(tilt_deg=tilt_val, force_refresh=bool(force_refresh)))
+        except TypeError:
+            cal_live = dict(calibrate_saros_ges_pr_cached(tilt_deg=tilt_val))
+    except Exception as exc_cal:
+        logger.debug("Saros GES PR kalibrasyonu alınamadı, fiziksel PR kullanılıyor: %s", exc_cal)
+        cal_live = _saros_ges_pr_fallback()
+    cal, mos_df = _finalize_cal(cal_live)
+    cal["from_cache"] = False
+    cal["cache_fallback"] = False
+    cal["cache_ts"] = None
+    cal["cache_age_min"] = None
+    cal["error_reason"] = None
+    pr = float(cal.get("pr") or DEFAULT_PR)
+
+    # 3) Canlı Open-Meteo çekimi (her zaman 7 günlük, tek disk dosyasına yazılır)
     err_reason: Optional[str] = None
     try:
         df_1 = _fetch_open_meteo_gti_single(
             float(SAROS_GES_SITES[0]["lat"]), float(SAROS_GES_SITES[0]["lon"]),
-            tilt_deg=tilt_deg, azimuth_deg=DEFAULT_AZIMUTH_DEG, forecast_days=api_days,
+            tilt_deg=tilt_val, azimuth_deg=DEFAULT_AZIMUTH_DEG, forecast_days=api_days,
         )
         df_2 = _fetch_open_meteo_gti_single(
             float(SAROS_GES_SITES[1]["lat"]), float(SAROS_GES_SITES[1]["lon"]),
-            tilt_deg=tilt_deg, azimuth_deg=DEFAULT_AZIMUTH_DEG, forecast_days=api_days,
+            tilt_deg=tilt_val, azimuth_deg=DEFAULT_AZIMUTH_DEG, forecast_days=api_days,
         )
         df_out = _combine_saros_dm_gti(df_1, df_2, pr=pr)
         if apply_snapshot_mos and not df_out.empty:
@@ -879,8 +1099,8 @@ def fetch_saros_ges_forecast(
         err_reason = str(exc)
         logger.warning("Saros GES Open-Meteo tahmini çekilemedi, disk önbelleği deneniyor: %s", exc)
 
-    # 3) Canlı çekim başarısızsa kalıcı disk önbelleğinden kurtar
-    df_fb, ts_str, age_min = _read_ges_disk_cache(req_days, tilt_deg, apply_snapshot_mos)
+    # 4) Canlı çekim başarısızsa kalıcı disk önbelleğinden kurtar
+    df_fb, ts_str, age_min = _read_ges_disk_cache(req_days, tilt_val, apply_snapshot_mos)
     cal["error_reason"] = err_reason
     if not df_fb.empty:
         cal["from_cache"] = True
