@@ -55,8 +55,11 @@ def init_db():
     with _db_lock:
         if _initialized:
             return
+        conn = None
         try:
-            with get_connection() as conn:
+            # sqlite3 bağlam yöneticisi bağlantıyı kapatmaz; finally'de kesin close().
+            conn = get_connection()
+            with conn:
                 conn.execute("""
                     CREATE TABLE IF NOT EXISTS audit_logs (
                         id TEXT PRIMARY KEY,
@@ -95,7 +98,7 @@ def init_db():
                                         islem_tipi, saha, etkilenen_alan, eski_deger, yeni_deger, detay
                                     ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                                 """, (
-                                    entry.get("id") or f"LOG-LEGACY-{uuid.uuid4().hex[:6].upper()}",
+                                    entry.get("id") or f"LOG-LEGACY-{uuid.uuid4().hex[:12].upper()}",
                                     entry.get("timestamp", datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")),
                                     entry.get("kullanici", "Bilinmeyen"),
                                     entry.get("rol", "-"),
@@ -116,6 +119,12 @@ def init_db():
             _initialized = True
         except Exception as e:
             logger.error(f"Audit DB başlatma hatası: {e}")
+        finally:
+            if conn is not None:
+                try:
+                    conn.close()
+                except Exception:
+                    pass
 
 
 def get_current_user_info():
@@ -138,8 +147,10 @@ def load_audit_logs(limit: int = 2000):
     Geriye dönük %100 uyumluluk için Python list of dicts döner.
     """
     init_db()
+    conn = None
     try:
-        with get_connection() as conn:
+        conn = get_connection()
+        with conn:
             cursor = conn.execute("""
                 SELECT 
                     id, timestamp, kullanici, rol, email, modul, menu, sekme,
@@ -160,6 +171,12 @@ def load_audit_logs(limit: int = 2000):
             except Exception as je:
                 logger.warning(f"Legacy JSON fallback okuma hatası: {je}")
         return []
+    finally:
+        if conn is not None:
+            try:
+                conn.close()
+            except Exception:
+                pass
 
 
 def log_activity(
@@ -187,33 +204,42 @@ def log_activity(
 
         now = datetime.datetime.now()
         now_str = now.strftime("%Y-%m-%d %H:%M:%S")
-        # Benzersiz ve çakışmasız ID üretimi (Tarih + 6 haneli Hex UUID)
-        log_id = f"LOG-{now.strftime('%Y%m%d')}-{uuid.uuid4().hex[:6].upper()}"
+        # Benzersiz ve çakışmasız ID üretimi (Tarih + 12 haneli Hex UUID)
+        log_id = f"LOG-{now.strftime('%Y%m%d')}-{uuid.uuid4().hex[:12].upper()}"
 
         with _db_lock:
-            with get_connection() as conn:
-                conn.execute("""
-                    INSERT INTO audit_logs (
-                        id, timestamp, kullanici, rol, email, modul, menu, sekme,
-                        islem_tipi, saha, etkilenen_alan, eski_deger, yeni_deger, detay
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                """, (
-                    log_id,
-                    now_str,
-                    name,
-                    role,
-                    email,
-                    modul,
-                    menu,
-                    sekme,
-                    islem_tipi,
-                    saha if saha else "-",
-                    etkilenen_alan if etkilenen_alan else "-",
-                    str(eski_deger) if eski_deger is not None else "-",
-                    str(yeni_deger) if yeni_deger is not None else "-",
-                    detay
-                ))
-                conn.commit()
+            conn = None
+            try:
+                conn = get_connection()
+                with conn:
+                    conn.execute("""
+                        INSERT INTO audit_logs (
+                            id, timestamp, kullanici, rol, email, modul, menu, sekme,
+                            islem_tipi, saha, etkilenen_alan, eski_deger, yeni_deger, detay
+                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """, (
+                        log_id,
+                        now_str,
+                        name,
+                        role,
+                        email,
+                        modul,
+                        menu,
+                        sekme,
+                        islem_tipi,
+                        saha if saha else "-",
+                        etkilenen_alan if etkilenen_alan else "-",
+                        str(eski_deger) if eski_deger is not None else "-",
+                        str(yeni_deger) if yeni_deger is not None else "-",
+                        detay
+                    ))
+                    conn.commit()
+            finally:
+                if conn is not None:
+                    try:
+                        conn.close()
+                    except Exception:
+                        pass
 
         # Ekstra Güvenlik: Harici araçlar ve entegrasyonlar için JSON yedeğini periyodik olarak canlı tut.
         # (Her kayıtta 2000 satırlık dosya yeniden yazılmaz; en fazla 5 dakikada bir senkronize edilir.)

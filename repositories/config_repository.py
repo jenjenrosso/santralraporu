@@ -28,14 +28,26 @@ class ConfigRepository(BaseSqliteRepository):
         super().__init__(db_path)
         self._init_storage()
 
+    @staticmethod
+    def _close_quietly(conn) -> None:
+        if conn is not None:
+            try:
+                conn.close()
+            except Exception:
+                pass
+
     def _init_storage(self):
         if self._initialized:
             return
         with self._lock:
             if self._initialized:
                 return
+            conn = None
             try:
-                with self.get_connection() as conn:
+                # sqlite3.Connection bağlam yöneticisi yalnızca commit/rollback yapar,
+                # bağlantıyı kapatmaz; bağlantı her durumda finally'de kapatılır.
+                conn = self.get_connection()
+                with conn:
                     conn.execute("""
                         CREATE TABLE IF NOT EXISTS app_configs (
                             key TEXT PRIMARY KEY,
@@ -77,27 +89,36 @@ class ConfigRepository(BaseSqliteRepository):
 
                 self._initialized = True
             except Exception as e:
-                logger.error(f"ConfigRepository veritabanı başlatma hatası: {e}")
+                # Sessiz yutma yok: başlatma hatası görünür şekilde loglanır, sonraki çağrı yeniden dener.
+                logger.warning("ConfigRepository veritabanı başlatma hatası: %s", e, exc_info=True)
+            finally:
+                self._close_quietly(conn)
 
     def get_config(self, key: str, default: Any = None) -> Any:
         """Belirtilen anahtara ait konfigürasyonu döner."""
         self._init_storage()
+        conn = None
         try:
-            with self.get_connection() as conn:
+            conn = self.get_connection()
+            with conn:
                 cur = conn.execute("SELECT json_payload FROM app_configs WHERE key = ?", (key,))
                 row = cur.fetchone()
                 if row:
                     return json.loads(row['json_payload'])
         except Exception as e:
             logger.error(f"Config okuma hatası ({key}): {e}")
+        finally:
+            self._close_quietly(conn)
         return default
 
     def set_config(self, key: str, value: Any) -> bool:
         """Konfigürasyonu atomik olarak kaydeder."""
         self._init_storage()
+        conn = None
         try:
             payload = json.dumps(value, ensure_ascii=False)
-            with self.get_connection() as conn:
+            conn = self.get_connection()
+            with conn:
                 conn.execute(
                     "INSERT OR REPLACE INTO app_configs (key, json_payload, updated_at) VALUES (?, ?, CURRENT_TIMESTAMP)",
                     (key, payload)
@@ -107,6 +128,8 @@ class ConfigRepository(BaseSqliteRepository):
         except Exception as e:
             logger.error(f"Config yazma hatası ({key}): {e}")
             return False
+        finally:
+            self._close_quietly(conn)
 
     def get_teams_config(self) -> Dict[str, Any]:
         """Teams Webhook yapılandırmasını ortam değişkenleri ve veritabanı önceliğiyle döner."""

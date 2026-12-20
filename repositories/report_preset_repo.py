@@ -9,11 +9,14 @@ from __future__ import annotations
 
 import datetime
 import json
+import logging
 import os
 import sqlite3
 from typing import Any, Dict, List
 
 from config.data_paths import oku_ortak
+
+logger = logging.getLogger(__name__)
 
 DB_FILENAME = "report_presets.db"
 
@@ -28,6 +31,7 @@ def _connect() -> sqlite3.Connection:
     conn = sqlite3.connect(db_path, timeout=15)
     conn.row_factory = sqlite3.Row
     conn.execute("PRAGMA journal_mode=WAL;")
+    conn.execute("PRAGMA busy_timeout=5000;")
     conn.execute("PRAGMA synchronous=NORMAL;")
     conn.execute(
         """
@@ -53,8 +57,9 @@ def list_user_presets(username: str) -> List[Dict[str, Any]]:
     uname = str(username or "").strip().lower()
     if not uname:
         return []
-    conn = _connect()
+    conn = None
     try:
+        conn = _connect()
         rows = conn.execute(
             """
             SELECT id, username, preset_name, plant_mode, plants_json, blocks_json, formats_json, updated_at
@@ -89,8 +94,15 @@ def list_user_presets(username: str) -> List[Dict[str, Any]]:
                 "updated_at": r["updated_at"],
             })
         return out
+    except Exception as exc:
+        logger.warning("Rapor taslakları okunamadı: %s", exc)
+        return []
     finally:
-        conn.close()
+        if conn is not None:
+            try:
+                conn.close()
+            except Exception:
+                pass
 
 
 def save_user_preset(
@@ -111,9 +123,18 @@ def save_user_preset(
     if not blocks:
         return False, "En az bir rapor/grafik bloğu seçmelisiniz."
 
+    # formats tek bir metin olarak geldiyse harflere bölme: ["PDF"] olarak sarmala.
+    if isinstance(formats, str):
+        fmt_list = [formats] if formats.strip() else ["PDF", "HTML", "Excel"]
+    else:
+        fmt_list = list(formats or ["PDF", "HTML", "Excel"])
+    blocks_list = list(blocks or [])
+    plants_list = list(plants or [])
+
     now_iso = datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-    conn = _connect()
+    conn = None
     try:
+        conn = _connect()
         conn.execute(
             """
             INSERT INTO user_report_presets (
@@ -130,18 +151,24 @@ def save_user_preset(
                 uname,
                 pname,
                 str(plant_mode or "single"),
-                json.dumps(list(plants or []), ensure_ascii=False),
-                json.dumps(list(blocks or []), ensure_ascii=False),
-                json.dumps(list(formats or ["PDF", "HTML", "Excel"]), ensure_ascii=False),
+                json.dumps(plants_list, ensure_ascii=False),
+                json.dumps(blocks_list, ensure_ascii=False),
+                json.dumps(fmt_list, ensure_ascii=False),
                 now_iso,
             ),
         )
         conn.commit()
         return True, f"'{pname}' taslağı kaydedildi."
     except Exception as exc:
-        return False, f"Taslak kaydedilemedi: {exc}"
+        # Ham SQLite istisna metni kullanıcıya dönmez; ayrıntı log'a yazılır.
+        logger.warning("Rapor taslağı kaydedilemedi (%s): %s", pname, exc)
+        return False, "Taslak kaydedilemedi. Lütfen tekrar deneyin."
     finally:
-        conn.close()
+        if conn is not None:
+            try:
+                conn.close()
+            except Exception:
+                pass
 
 
 def delete_user_preset(username: str, preset_name: str) -> tuple[bool, str]:
@@ -149,8 +176,9 @@ def delete_user_preset(username: str, preset_name: str) -> tuple[bool, str]:
     pname = str(preset_name or "").strip()
     if not uname or not pname:
         return False, "Geçersiz taslak bilgisi."
-    conn = _connect()
+    conn = None
     try:
+        conn = _connect()
         cur = conn.execute(
             "DELETE FROM user_report_presets WHERE username = ? AND preset_name = ?",
             (uname, pname),
@@ -159,5 +187,12 @@ def delete_user_preset(username: str, preset_name: str) -> tuple[bool, str]:
         if cur.rowcount > 0:
             return True, f"'{pname}' taslağı silindi."
         return False, "Silinecek taslak bulunamadı."
+    except Exception as exc:
+        logger.warning("Rapor taslağı silinemedi (%s): %s", pname, exc)
+        return False, "Taslak silinemedi. Lütfen tekrar deneyin."
     finally:
-        conn.close()
+        if conn is not None:
+            try:
+                conn.close()
+            except Exception:
+                pass
