@@ -2,6 +2,7 @@
 """Saros Hibrit GES Fiziksel Tahmin & RES Öncelikli Dağıtım Birim Testleri."""
 import numpy as np
 import pandas as pd
+import pytest
 
 from services.solar_forecast_service import (
     SAROS_GES_AC_LIMIT_MW,
@@ -49,7 +50,12 @@ def test_combine_saros_ab_gti_weights_74_and_20_mwp():
     df_ana = pd.DataFrame({"Timestamp": ts, "gti_wm2": [900.0, 0.0], "ghi_wm2": [850.0, 0.0], "temp_c": [25.0, 18.0], "cloud_pct": [5.0, 0.0]})
     out = _combine_saros_ab_gti(df_dm1, df_ana, pr=0.84)
     assert len(out) == 2
-    assert out.loc[0, "ges_ana_mw"] > out.loc[0, "ges_dm1_mw"] * 4.0
+    # Ana Trafo (73.45 MWp) / Tali TM DM-1 (20.50 MWp) ağırlık oranı ışınım birleştirmede
+    # gerçekten kullanılmalı (gevşek "> dm1 * 4" eşitsizliği yerine ağırlıklı ortalama).
+    w_ana = 73.45 / (73.45 + 20.50)
+    w_dm1 = 20.50 / (73.45 + 20.50)
+    assert out.loc[0, "gti_wm2"] == pytest.approx(900.0 * w_ana + 500.0 * w_dm1, abs=0.1)
+    assert out.loc[0, "ghi_wm2"] == pytest.approx(850.0 * w_ana + 450.0 * w_dm1, abs=0.1)
     assert abs(out.loc[0, "ges_pot_mw"] - (out.loc[0, "ges_ana_mw"] + out.loc[0, "ges_dm1_mw"])) < 0.05
     assert out.loc[1, "ges_pot_mw"] == 0.0
 

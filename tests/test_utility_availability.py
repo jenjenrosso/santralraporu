@@ -3,6 +3,7 @@
 SSOT: services.kpi_engine.compute_hybrid_turbine_availability +
 services.dashboard_agg.daily_kpis parity.
 """
+import numpy as np
 import pandas as pd
 
 from services.kpi_engine import compute_hybrid_turbine_availability as hybrid
@@ -73,6 +74,26 @@ def test_nocounter_overlap_capped_at_24h():
     out_u, _ = hybrid(df, pd.DataFrame(), 48.0, plant_name="TEST")
     # gun basina min(24, 30) = 24 -> toplam 48/48 -> %0
     assert out_u.iloc[0]["Availability_Pct"] == 0.0
+
+
+def test_availability_nan_when_period_hours_nonpositive():
+    """period_hours <= 0 iken emre amadelik sessizce %100 değil NaN dönmeli."""
+    df = pd.DataFrame({
+        "Turbine": ["WTG01"],
+        "Date": pd.to_datetime(["2026-11-01"]),
+        "Run_Hours": [20.0],
+        "Down_Hours": [0.0],
+        "External_Grid_Hours": [4.0],
+        "Has_Run_Counter": [True],
+    })
+    for period_hours in (0.0, -24.0):
+        out_u, _ = hybrid(df, pd.DataFrame(), period_hours, plant_name="TEST")
+        assert np.isnan(out_u.iloc[0]["Availability_Pct"]), f"period={period_hours}"
+        assert out_u.iloc[0]["Effective_Avail_Hours"] == 0.0
+        out_t, _ = hybrid(
+            df, pd.DataFrame(), period_hours, plant_name="TEST", include_yat_as_downtime=False
+        )
+        assert np.isnan(out_t.iloc[0]["Availability_Pct"]), f"period={period_hours} (teknik)"
 
 
 def test_dashboard_agg_parity_with_kpi_engine():

@@ -26,12 +26,14 @@ def test_loader_executes_isolated_module():
     import tempfile as _tf
     fd, temp_path = _tf.mkstemp(prefix="tmp_loader_probe_", suffix=".py", dir="views")
     os.close(fd)
-    with open(temp_path, "w", encoding="utf-8") as f:
-        f.write("""
+    # Loader yalnızca izinli görünüm dizinlerini kabul ettiği için dosya views/ altında
+    # açılır; yazma veya assert hatası olsa bile temizlik try/finally ile garanti edilir.
+    try:
+        with open(temp_path, "w", encoding="utf-8") as f:
+            f.write("""
 def render(msg="ok"):
     return f"LOADED: {msg}"
 """)
-    try:
         res = render_view(temp_path, msg="hello")
         assert res == "LOADED: hello", "render_view çıktısı beklenen değerle eşleşmeli."
     finally:

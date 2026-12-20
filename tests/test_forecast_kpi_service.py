@@ -208,6 +208,46 @@ def test_summary_math_zero_osos_hours_do_not_blow_up(dataset):
     assert s["has_temp"] is True
 
 
+def test_summary_bias_sign_cancellation_differs_from_mae(tmp_path, monkeypatch):
+    """Karma işaretli sapmalarda bias_mwh saatlik MAE'den farklı olmalı (işaretli ort. vs mutlak ort.)."""
+    db = tmp_path / "kpi_mixed_sign.db"
+    rows, osos = _make_rows(DAY1_RUN, DAY1_TARGET, base_pred=10.0, base_osos=9.0)
+    # 12 saat OSOS 12 (sapma -2), 12 saat OSOS 8 (sapma +2) → net bias 0, MAE 2.0
+    for h, ts in enumerate(_hour_series(DAY1_TARGET)):
+        a = 12.0 if h < 12 else 8.0
+        osos[ts] = {"total": a, "wind": a, "solar": np.nan}
+    _write_plant(db, PLANT, DAY1_RUN, rows)
+    _install_fake_actuals(monkeypatch, osos)
+
+    res = kpi.build_gop_kpi_dataset(PLANT, exclude_yat=True, db_path=db)
+    assert res["has_data"] is True
+    s = res["summary"]
+    assert s["total_pred_mwh"] == pytest.approx(240.0)
+    assert s["total_osos_mwh"] == pytest.approx(240.0)
+    assert s["diff_mwh"] == pytest.approx(0.0)
+    assert s["bias_mwh"] == pytest.approx(0.0)
+    assert s["hourly_mae_mwh"] == pytest.approx(2.0)
+    assert s["bias_mwh"] != pytest.approx(s["hourly_mae_mwh"])
+    assert s["wmape_pct"] == pytest.approx(48.0 / 240.0 * 100.0)
+
+
+def test_summary_wmape_nan_when_total_osos_zero(tmp_path, monkeypatch):
+    """Toplam OSOS 0 iken özet WMAPE sıfıra bölünüp sonsuz üretmemeli; NaN/None dönmeli."""
+    db = tmp_path / "kpi_zero_osos.db"
+    rows, osos = _make_rows(DAY1_RUN, DAY1_TARGET, base_pred=10.0, base_osos=0.0)
+    _write_plant(db, PLANT, DAY1_RUN, rows)
+    _install_fake_actuals(monkeypatch, osos)
+
+    res = kpi.build_gop_kpi_dataset(PLANT, exclude_yat=True, db_path=db)
+    assert res["has_data"] is True
+    s = res["summary"]
+    assert s["total_osos_mwh"] == pytest.approx(0.0)
+    wmape = s["wmape_pct"]
+    assert wmape is None or bool(np.isnan(wmape)), f"WMAPE NaN/None olmalı, mevcut: {wmape!r}"
+    if wmape is not None:
+        assert not np.isinf(wmape)
+
+
 def test_daily_df_values(dataset):
     res = kpi.build_gop_kpi_dataset(PLANT, exclude_yat=True, db_path=dataset)
     daily = res["daily_df"]

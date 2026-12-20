@@ -14,8 +14,18 @@ def test_teams_config_no_hardcoded_leak():
     # Hardcoded eski mock URL bulunmamalıdır
     assert "santral-isletme-operasyon" not in cfg.get("webhook_url", "")
 
-def test_ssl_verify_configuration():
-    """SSL denetiminin güvenli varsayılan (True) veya tanımlı ortam değişkenine göre çalıştığını doğrular."""
-    # Varsayılan durumda True olmalı
-    verify = _get_ssl_verify()
-    assert verify in (True, False) or isinstance(verify, str)
+def test_ssl_verify_configuration(monkeypatch):
+    """SSL denetiminin güvenli varsayılan (True) veya mevcut CA sertifika yoluna göre çalıştığını doğrular."""
+    orig_ca = os.environ.get("REQUESTS_CA_BUNDLE") or os.environ.get("CURL_CA_BUNDLE")
+    monkeypatch.delenv("REQUESTS_CA_BUNDLE", raising=False)
+    monkeypatch.delenv("CURL_CA_BUNDLE", raising=False)
+
+    # Varsayılan durumda SSL doğrulaması kapalı değil, True olmalı.
+    assert _get_ssl_verify() is True
+
+    # Kurumsal CA paketi tanımlıysa boş olmayan ve mevcut bir dosya yolu olmalı.
+    if orig_ca:
+        assert isinstance(orig_ca, str) and orig_ca.strip()
+        assert os.path.isfile(orig_ca)
+        monkeypatch.setenv("REQUESTS_CA_BUNDLE", orig_ca)
+        assert _get_ssl_verify() == orig_ca

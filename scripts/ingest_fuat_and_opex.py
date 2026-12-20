@@ -18,7 +18,7 @@ if PROJECT_ROOT not in sys.path:
 from infrastructure.parquet_store import save_parquet_atomic
 from infrastructure.memory import optimize_dtypes
 from loaders.event_processor import process_event_data, build_daily_summary
-from loaders.metadata_loader import load_power_curve_master
+from loaders.metadata_loader import load_power_curve_master, load_turbine_metadata
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(message)s")
 logger = logging.getLogger("ingest_fuat_and_opex")
@@ -204,14 +204,16 @@ def generate_daily_summary(df_scada, df_event):
         from services.plant_data_service import get_power_curve_metadata
         mapping_dict_all, curves_dict, site_list = get_power_curve_metadata()
         fuat_mapping = mapping_dict_all.get("3 - Fuat WPP", {})
-        
+        fuat_meta = (load_turbine_metadata() or {}).get("3 - Fuat WPP", {})
+
         # Günlük özet tablosunu oluştur
         df_daily = build_daily_summary(
             plant_name="3 - Fuat WPP",
             df_scada=df_scada,
             df_event=df_event,
             mapping=fuat_mapping,
-            curves=curves_dict
+            curves=curves_dict,
+            turbine_meta=fuat_meta
         )
         if df_daily is not None and not df_daily.empty:
             target_daily = os.path.join(PROJECT_ROOT, "data", "santraller", "3 - Fuat WPP", "daily_summary.parquet")

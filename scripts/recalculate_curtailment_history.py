@@ -45,6 +45,22 @@ def _match_ska_limit(sheet_name: str, limit_mw: float) -> bool:
     return False
 
 
+def _safe_float(value, default: float = 0.0) -> float:
+    """Sayısal değeri güvenli float'a çevirir; NaN/Inf/None/geçersizde `default` döner.
+
+    `float(pd.to_numeric(...) or 0.0)` kalıbı NaN'ı yakalamaz (NaN truthy'dir);
+    bu yardımcı açık `np.isfinite` kontrolüyle kilitli kayıp motoruna NaN
+    girmesini engeller.
+    """
+    try:
+        num = float(pd.to_numeric(value, errors="coerce"))
+    except (TypeError, ValueError):
+        return float(default)
+    if not np.isfinite(num):
+        return float(default)
+    return num
+
+
 def transform_curtailment_history(df_in: pd.DataFrame) -> Tuple[pd.DataFrame, Dict[str, object]]:
     """
     Mevcut `curtailment_intervals.parquet` DataFrame'ini kilitli motor kurallarıyla dönüştürür.
@@ -98,15 +114,15 @@ def transform_curtailment_history(df_in: pd.DataFrame) -> Tuple[pd.DataFrame, Di
         else:
             sure = 1.0
 
-        pos = float(pd.to_numeric(r.get("possible_power_mwh"), errors="coerce") or 0.0)
+        pos = _safe_float(r.get("possible_power_mwh"), 0.0)
         kgup_raw = pd.to_numeric(r.get("kgup_mwh"), errors="coerce")
         kgup = float(kgup_raw) if pd.notna(kgup_raw) else np.nan
         yat_raw = pd.to_numeric(r.get("yat_talimati_mwh"), errors="coerce")
         yat = float(yat_raw) if pd.notna(yat_raw) else np.nan
         et_raw = pd.to_numeric(r.get("enerji_ticaret_curtailment_mwh"), errors="coerce")
         et = float(et_raw) if pd.notna(et_raw) else np.nan
-        osos = float(pd.to_numeric(r.get("osos_uretim_mwh"), errors="coerce") or 0.0)
-        old_kay = float(pd.to_numeric(r.get("saatlik_kayip_mwh"), errors="coerce") or 0.0)
+        osos = _safe_float(r.get("osos_uretim_mwh"), 0.0)
+        old_kay = _safe_float(r.get("saatlik_kayip_mwh"), 0.0)
         uyari = str(r.get("uyari") or "").strip()
         if uyari.lower() in ("nan", "none"):
             uyari = ""

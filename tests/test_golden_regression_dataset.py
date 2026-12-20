@@ -99,12 +99,22 @@ def test_golden_idempotency_collision_resistance_1000_samples():
     assert len(keys) == 1000, "Idempotency anahtarlarında çakışma (collision) tespit edildi!"
 
 
-def test_golden_config_and_user_repositories():
+def test_golden_config_and_user_repositories(monkeypatch, tmp_path):
     """
     ConfigRepository ve UserRepository'nin SQLite WAL altyapısını ve
     atomik okuma/yazma döngüsünü doğrular.
+
+    Config deposu monkeypatch + tmp_path ile izole edilir; canlı data/
+    altındaki config.db / legacy JSON dosyalarına yazılmaz.
     """
-    # 1. Teams Config Testi
+    import repositories.config_repository as cfg_repo
+
+    # 1. Teams Config Testi (izole geçici DB)
+    monkeypatch.setattr(cfg_repo, "LEGACY_TEAMS_JSON", str(tmp_path / "legacy_teams.json"))
+    monkeypatch.setattr(cfg_repo, "LEGACY_AUTO_REPORTS_JSON", str(tmp_path / "legacy_auto_reports.json"))
+    temp_repo = cfg_repo.ConfigRepository(str(tmp_path / "config.db"))
+    monkeypatch.setattr(cfg_repo, "_config_repo_instance", temp_repo)
+
     orig_cfg = get_teams_config()
     assert isinstance(orig_cfg, dict)
     assert "enabled" in orig_cfg
@@ -117,8 +127,9 @@ def test_golden_config_and_user_repositories():
     reloaded_cfg = get_teams_config()
     assert reloaded_cfg["channel_name"] == "Birim Test Kanalı"
 
-    # Orijinale geri al
-    save_teams_config(orig_cfg)
+    # Orijinale geri al (izole geçici DB içinde)
+    assert save_teams_config(orig_cfg) is True
+    assert get_teams_config()["channel_name"] == orig_cfg["channel_name"]
 
     # 2. Scheduled Reports Testi
     reports = get_scheduled_reports()

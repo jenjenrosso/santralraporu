@@ -108,6 +108,25 @@ def test_diagnosis_turkish_category_normalization(cat, kwargs, expected):
     assert color.startswith("#")
 
 
+def test_diagnosis_durus_variants_same_inputs_same_severity():
+    """'Duruş' ve 'durus' aynı giriş değerleriyle aynı şiddet etiketi ve rengini döndürmeli."""
+    from services.fault.diagnosis import classify_anomaly_severity
+
+    same_inputs = [
+        {"deviation_pct": 80.0},
+        {"deviation_pct": 90.0},
+        {"deviation_pct": 93.0},
+        {"deviation_pct": 97.0, "downtime_hours": 9.0},
+        {"deviation_pct": 96.0},
+        {"deviation_pct": 99.0, "impact_mwh": 45.0},
+    ]
+    for kwargs in same_inputs:
+        sev_tr, color_tr = classify_anomaly_severity("Duruş", **kwargs)
+        sev_ascii, color_ascii = classify_anomaly_severity("durus", **kwargs)
+        assert sev_tr == sev_ascii, f"Duruş/durus şiddet farkı: {kwargs} → {sev_tr} vs {sev_ascii}"
+        assert color_tr == color_ascii, f"Duruş/durus renk farkı: {kwargs} → {color_tr} vs {color_ascii}"
+
+
 # ---------------------------------------------------------------------------
 # 3) operation_log_service — kapalı statüler birebir string'e bağlı değil
 # ---------------------------------------------------------------------------

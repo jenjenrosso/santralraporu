@@ -141,9 +141,9 @@ def test_mail_builder_all_templates():
     assert "EVT_101" in manual_html
 
 
-def test_attachment_builder_headless():
+def test_attachment_builder_headless(tmp_path):
     """Attachment builder modulu headless matplotlib grafik uretimini test eder."""
-    # Test availability chart
+    # Test availability chart (geçici çıktı tmp_path içine yazılır, canlı data/ kirletilmez)
     df_sample_avail = pd.DataFrame([
         {"Turbine": "T01", "Availability_Pct": 98.0},
         {"Turbine": "T02", "Availability_Pct": 87.5}
@@ -152,42 +152,54 @@ def test_attachment_builder_headless():
         df_avail_res=df_sample_avail,
         avail_threshold=95.0,
         plant_name="Test Plant",
-        chart_img_path="data/test_temp_avail.png"
+        chart_img_path=str(tmp_path / "test_temp_avail.png")
     )
     assert os.path.exists(out_path)
+    assert os.path.dirname(os.path.abspath(out_path)) == os.path.abspath(str(tmp_path))
     assert len(b64_str) > 50
-    if os.path.exists(out_path):
-        os.remove(out_path)
 
 
-def test_action_creator_persistence():
-    """Action creator servisinin aksiyon karti uretimini test eder."""
+def test_action_creator_persistence(monkeypatch, tmp_path):
+    """Action creator servisinin aksiyon karti uretimini izole tmp_path deposunda test eder."""
     import time
-    from utils.action_tracker import delete_action
+    import utils.action_tracker as at
+
+    # Canlı aksiyon deposu/JSON aynası yerine tümüyle geçici dizin kullanılır.
+    monkeypatch.setattr(at, "ACTIONS_DB_FILE", str(tmp_path / "actions.db"))
+    monkeypatch.setattr(at, "ACTIONS_FILE", str(tmp_path / "action_records.json"))
+    monkeypatch.setattr(at, "USERS_FILE", str(tmp_path / "users.json"))
+    monkeypatch.setattr(at, "_actions_db_initialized", False)
+
     uniq = f"Test Anomali {int(time.time() * 1000) % 100000000}"
-    new_act = create_fault_action_item(
-        plant="2 - Bandirma WPP",
-        turbines=["T05"],
-        anomaly_type=uniq,
-        subject="Test Konusu",
-        recipients=["test@borusan.com"],
-        cc_list=["cc@borusan.com"],
-        created_by="Test Runner",
-        impact_mwh=12.5,
-        deviation_desc="Test sapma",
-        notes="Test notu",
-        target_company="Nordex"
-    )
+    new_act = None
     try:
+        new_act = create_fault_action_item(
+            plant="2 - Bandirma WPP",
+            turbines=["T05"],
+            anomaly_type=uniq,
+            subject="Test Konusu",
+            recipients=["test@borusan.com"],
+            cc_list=["cc@borusan.com"],
+            created_by="Test Runner",
+            impact_mwh=12.5,
+            deviation_desc="Test sapma",
+            notes="Test notu",
+            target_company="Nordex"
+        )
         act_data = new_act[0] if isinstance(new_act, list) else new_act
         assert "id" in act_data
         assert act_data["plant"] == "2 - Bandirma WPP"
         assert act_data["impact_mwh"] == 12.5
+        # Gerçekten izole geçici depoya kalıcı yazıldığını doğrula.
+        persisted = [a for a in at.load_actions() if a.get("id") == act_data["id"]]
+        assert len(persisted) == 1
+        assert persisted[0]["target_company"] == "Nordex"
+        assert persisted[0]["impact_mwh"] == 12.5
     finally:
-        items = new_act if isinstance(new_act, list) else [new_act]
+        items = new_act if isinstance(new_act, list) else ([new_act] if new_act else [])
         for it in items:
             try:
-                delete_action(it.get("id"))
+                at.delete_action(it.get("id"))
             except Exception:
                 pass
 

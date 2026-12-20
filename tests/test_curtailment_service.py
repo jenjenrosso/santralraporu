@@ -594,6 +594,42 @@ def test_recalculate_curtailment_history_transform_rules():
     assert st_map["hh59_normalized_to_1h"] == 1
 
 
+def test_recalculate_curtailment_history_nan_inputs_stay_finite():
+    """NaN/Inf possible, OSOS ve eski kayıp değerleri kilitli motora NaN olarak girmemeli."""
+    import numpy as np
+    from scripts.recalculate_curtailment_history import transform_curtailment_history, _safe_float
+
+    for bad in (float("nan"), float("inf"), float("-inf"), None, "gecersiz"):
+        assert _safe_float(bad) == 0.0, f"_safe_float({bad!r}) 0.0 dönmeli"
+    assert _safe_float("12.5") == 12.5
+    assert _safe_float(3.5) == 3.5
+
+    df_in = pd.DataFrame([
+        {
+            "sheet_name": "Bandırma",
+            "start_dt": pd.NaT,
+            "end_dt": pd.NaT,
+            "talimat_turu": "Talimat Yok",
+            "possible_power_mwh": float("nan"),
+            "kgup_mwh": float("nan"),
+            "yat_talimati_mwh": None,
+            "enerji_ticaret_curtailment_mwh": float("nan"),
+            "osos_uretim_mwh": float("nan"),
+            "talimat_suresi_saat": 1.0,
+            "saatlik_kayip_mwh": 5.0,
+            "uyari": None,
+        }
+    ])
+    df_out, st_map = transform_curtailment_history(df_in)
+    for col in ("enerji_ticaret_curtailment_mwh", "saatlik_kayip_mwh", "fiili_kayip_mwh"):
+        val = float(df_out.loc[0, col])
+        assert np.isfinite(val), f"{col} NaN/sonsuz olmamalı: {val}"
+    # OSOS vekili NaN yerine güvenli 0.0 olmalı
+    assert float(df_out.loc[0, "enerji_ticaret_curtailment_mwh"]) == 0.0
+    assert np.isfinite(float(st_map["new_total_mwh"]))
+    assert np.isfinite(float(st_map["new_fiili_mwh"]))
+
+
 def test_empty_form_does_not_trigger_limit_asildi_warning():
     """Form henüz boşken (Possible=0 veya YAT'ta KGÜP=0) OSOS dolu diye sahte limit aşımı uyarısı üretilmemeli."""
     import services.curtailment_service as cs

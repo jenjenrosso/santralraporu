@@ -79,12 +79,15 @@ def test_actions_sqlite_wal_storage():
     save_actions(actions)
     assert not any(a.get("id") == test_act_id for a in load_actions())
 
-def test_strict_ssl_enforcement():
+def test_strict_ssl_enforcement(monkeypatch):
     """Teams bildirimlerinde güvensiz bypass'ın reddedildiğini ve strict SSL uygulandığını doğrular."""
-    # Ortam değişkeni verilse dahi strict SSL False dönmemelidir
-    os.environ["TEAMS_INSECURE_SKIP_VERIFY"] = "true"
+    # Ortam değişkeni verilse dahi strict SSL False dönmemelidir; varsayılan doğrulama açık (True).
+    monkeypatch.delenv("REQUESTS_CA_BUNDLE", raising=False)
+    monkeypatch.delenv("CURL_CA_BUNDLE", raising=False)
+    monkeypatch.setenv("TEAMS_INSECURE_SKIP_VERIFY", "true")
     verify = _get_ssl_verify()
-    del os.environ["TEAMS_INSECURE_SKIP_VERIFY"]
+    assert verify is True, f"Strict SSL varsayılanı True olmalı, mevcut: {verify!r}"
+    assert verify is not False
 
 def test_manual_anomalies_sqlite_wal_storage():
     """Manuel anomali deposunun SQLite WAL modunda çalıştığını ve atomik yazıldığını doğrular."""
