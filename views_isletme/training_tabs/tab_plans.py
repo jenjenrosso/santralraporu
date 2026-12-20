@@ -21,6 +21,26 @@ def _saha_yetkili_mi(saha: str) -> bool:
         return False
 
 
+def _calc_egitime_kalan_gun(start_dt: pd.Series, today_d: datetime.date) -> pd.Series:
+    """Plan başlangıcına kalan gün; geçersiz tarihte NaN (belirsiz) döner."""
+    vals = (start_dt.dt.date - today_d).apply(lambda d: d.days if pd.notna(d) else pd.NA)
+    return pd.to_numeric(vals, errors="coerce")
+
+
+def _format_plan_remaining(k_gun) -> str:
+    """Eğitime kalan süre metni; geçersiz tarih 'Tarih Belirsiz' olarak gösterilir."""
+    if pd.isna(k_gun):
+        return "⚪ Tarih Belirsiz"
+    k_int = int(k_gun)
+    if k_int < 0:
+        return f"Geçti ({abs(k_int)} gün önce)"
+    if k_int <= 7:
+        return f"🔴 {k_int} gün kaldı (1 Hafta Eşiği)"
+    if k_int <= 15:
+        return f"🟠 {k_int} gün kaldı"
+    return f"🟢 {k_int} gün kaldı"
+
+
 def _sonraki_plan_no(plan_data) -> int:
     """Silme sonrası çakışmayı önlemek için mevcut en büyük sayısal ID + 1.
 
@@ -49,8 +69,8 @@ def render_plan_tab(df_certs: pd.DataFrame, cert_data: list, plan_data: list) ->
         df_plans['start_dt'] = pd.to_datetime(df_plans['planlanan_baslangic'], errors='coerce')
         df_plans['end_dt'] = pd.to_datetime(df_plans['planlanan_bitis'], errors='coerce')
 
-        # Eğitime Kalan Gün Hesabı
-        df_plans['egitime_kalan_gun'] = (df_plans['start_dt'].dt.date - today_d).apply(lambda d: d.days if pd.notna(d) else 999)
+        # Eğitime Kalan Gün Hesabı (geçersiz tarih NaN kalır; 1 hafta filtresine girmez)
+        df_plans['egitime_kalan_gun'] = _calc_egitime_kalan_gun(df_plans['start_dt'], today_d)
 
         # 1 Hafta ve daha az kalanlar
         one_week_plans = df_plans[(df_plans['egitime_kalan_gun'] <= 7) & (df_plans['egitime_kalan_gun'] >= 0) & (df_plans['durum'] == '📅 Planlandı')]
@@ -101,15 +121,7 @@ def render_plan_tab(df_certs: pd.DataFrame, cert_data: list, plan_data: list) ->
         # PLANLANAN EĞİTİMLER TABLOSU
         plan_table_rows = []
         for idx, r in df_plans.iterrows():
-            k_gun = r['egitime_kalan_gun']
-            if k_gun < 0:
-                k_str = f"Geçti ({abs(k_gun)} gün önce)"
-            elif k_gun <= 7:
-                k_str = f"🔴 {k_gun} gün kaldı (1 Hafta Eşiği)"
-            elif k_gun <= 15:
-                k_str = f"🟠 {k_gun} gün kaldı"
-            else:
-                k_str = f"🟢 {k_gun} gün kaldı"
+            k_str = _format_plan_remaining(r['egitime_kalan_gun'])
 
             s_tar = r['start_dt'].strftime('%d.%m.%Y') if pd.notna(r['start_dt']) else str(r['planlanan_baslangic'])
             e_tar = r['end_dt'].strftime('%d.%m.%Y') if pd.notna(r['end_dt']) else str(r['planlanan_bitis'])

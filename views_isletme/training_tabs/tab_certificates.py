@@ -22,6 +22,30 @@ def _saha_yetkili_mi(saha: str) -> bool:
         return False
 
 
+def _cert_see_all_plants() -> bool:
+    """Tüm-saha yetkisini güvenli okur; hata durumunda fail-closed False döner."""
+    try:
+        from utils.role_manager import has_all_plants_access as _haa_cert
+        return bool(_haa_cert())
+    except Exception as exc:
+        logger.warning(
+            "Sertifika sekmesi tüm-saha yetkisi denetlenemedi (%s); kısıtlı görünüm uygulanıyor.",
+            exc,
+        )
+        return False
+
+
+def _format_kalan_str(kalan) -> str:
+    """Kalan gün metni; geçersiz/NaT tarih 'nan gün' diye gösterilmez."""
+    if pd.isna(kalan):
+        return "⚪ Belirsiz Tarih"
+    if kalan < 0:
+        return f"🔴 {abs(int(kalan))} gün geçti"
+    if kalan <= 90:
+        return f"🟠 {int(kalan)} gün kaldı"
+    return f"🟢 {int(kalan)} gün kaldı"
+
+
 def _sonraki_sertifika_no(cert_data) -> int:
     """Silme sonrası çakışmayı önlemek için mevcut en büyük sayısal ID + 1.
 
@@ -79,11 +103,7 @@ def render_cert_tab(df_certs: pd.DataFrame, cert_data: list, plan_data: list) ->
     col_pop_saha, col_pop1, col_pop2, col_pop3 = st.columns(4)
 
     all_plants = sorted(df_certs['saha'].unique().tolist()) if not df_certs.empty else []
-    try:
-        from utils.role_manager import has_all_plants_access as _haa_cert
-        _cert_see_all = bool(_haa_cert())
-    except Exception:
-        _cert_see_all = True
+    _cert_see_all = _cert_see_all_plants()
     with col_pop_saha:
         if _cert_see_all:
             selected_plant_filter = st.selectbox("🏭 1. Saha / Santral:", ["Tüm Sahalar"] + all_plants, key="t1_saha_sel")
@@ -147,7 +167,7 @@ def render_cert_tab(df_certs: pd.DataFrame, cert_data: list, plan_data: list) ->
             durum = r['durum']
             is_plan = r.get('planlandi', False)
             plan_str = "✅ Planlandı (Muaf)" if is_plan else "⏳ Planlama Bekliyor"
-            kalan_str = f"🔴 {abs(kalan)} gün geçti" if kalan < 0 else (f"🟠 {kalan} gün kaldı" if kalan <= 90 else f"🟢 {kalan} gün kaldı")
+            kalan_str = _format_kalan_str(kalan)
             b_tar = r['baslangic_dt'].strftime('%d.%m.%Y') if pd.notna(r['baslangic_dt']) else str(r['baslangic_tarihi'])
             son_tar = r['bitis_dt'].strftime('%d.%m.%Y') if pd.notna(r['bitis_dt']) else str(r['bitis_tarihi'])
 

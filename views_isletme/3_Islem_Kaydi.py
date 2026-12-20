@@ -120,6 +120,15 @@ def _highlight_op_status(val: Any) -> str:
     return ""
 
 
+def _resolve_session_role(role) -> str:
+    """Oturumda rol yoksa/boşsa en düşük salt-okunur rol döner (fail-safe).
+
+    Varsayılan 'Sistem Yöneticisi' olsaydı boş oturumda Teams yönetim sekmesi açılırdı.
+    """
+    r = str(role or "").strip()
+    return r or "İzleyici"
+
+
 def render(*args, **kwargs) -> None:
     inject_corporate_css()
     render_page_header_with_plant(
@@ -131,7 +140,7 @@ def render(*args, **kwargs) -> None:
     logs_file = get_operations_file()
     logged_user = st.session_state.get("user", {}) or {}
     user_name = logged_user.get("name", "Mehmet Sait Karaoğlu")
-    user_role = logged_user.get("role", "Sistem Yöneticisi")
+    user_role = _resolve_session_role(logged_user.get("role"))
     user_plant = logged_user.get("plant", "Tümü")
     is_multi_plant_user = has_all_plants_access(user_role, user_plant)
 

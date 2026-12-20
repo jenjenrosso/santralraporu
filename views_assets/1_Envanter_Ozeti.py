@@ -28,11 +28,13 @@ def render():
     df_tr = filter_df_by_authorized_plants(repo.list_transformers(), "plant_id")
     df_sub = filter_df_by_authorized_plants(repo.list_substation_assets(), "plant_id")
     df_per = filter_df_by_authorized_plants(repo.list_personnel(), "plant_id")
+    df_a = filter_df_by_authorized_plants(repo.list_assets(), "plant_id")
     n_plants = counts.get("plants", 0) if can_see_all_inv else len(df_p)
     n_turb = counts.get("turbines", 0) if can_see_all_inv else len(df_t)
     n_tr = counts.get("transformers", 0) if can_see_all_inv else len(df_tr)
     n_sub = counts.get("substation_assets", 0) if can_see_all_inv else len(df_sub)
     n_per = counts.get("personnel", 0) if can_see_all_inv else len(df_per)
+    n_assets = counts.get("assets", 0) if can_see_all_inv else len(df_a)
 
     if can_edit:
         st.success("🔓 **Düzenleme Yetkisi Aktif:** Tüm varlık tablolarında kayıt ekleyebilir, güncelleyebilir ve toplu Excel aktarımı yapabilirsiniz.")
@@ -47,7 +49,7 @@ def render():
     with c3:
         render_metric_card("Güç Trafoları", f"{n_tr}", "ana & tali", "orange")
     with c4:
-        render_metric_card("Varlık Ağacı", f"{counts.get('assets', 0)}", f"{counts.get('asset_type_templates', 0)} şablon", "green")
+        render_metric_card("Varlık Ağacı", f"{n_assets}", f"{counts.get('asset_type_templates', 0)} şablon", "green")
     with c5:
         render_metric_card("Şalt Ekipmanları", f"{n_sub}", "CT / VT / Kesici", "purple")
     with c6:

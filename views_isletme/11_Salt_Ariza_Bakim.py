@@ -130,6 +130,7 @@ def _render_substation_alerts() -> None:
                         st.rerun()
                 with b2:
                     if st.button("✖️ Şalt Kesintisi Değil (Kapat)", key=f"sub_alert_dis_{_kk}"):
+                        _dis_ok = False
                         try:
                             dismiss_substation_alert(
                                 _plant,
@@ -138,12 +139,14 @@ def _render_substation_alerts() -> None:
                                 dismissed_by=_user,
                                 reason="Şalt kesintisi değil (İşletme)",
                             )
+                            _dis_ok = True
                         except Exception as _exc_dis:
+                            # Hata mesajı hemen st.rerun() ile silinmesin; kullanıcı hatayı görsün.
                             _logger.error("Şalt uyarısı kapatılamadı (%s): %s", _akey, _exc_dis)
                             st.error(f"❌ Uyarı kapatılamadı: {_exc_dis}")
+                        if _dis_ok:
+                            st.session_state.pop("sub_alert_prefill", None)
                             st.rerun()
-                        st.session_state.pop("sub_alert_prefill", None)
-                        st.rerun()
                 if st.session_state.get("sub_alert_prefill") == _akey:
                     with st.container(border=True):
                         st.caption("İsterseniz İşlem Kaydı ekranından Teams bildirimli de girebilirsiniz.")

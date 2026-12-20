@@ -5,6 +5,7 @@ Refactored into clean modular architecture using views_isletme.training_tabs
 import streamlit as st
 import pandas as pd
 import datetime
+import logging
 
 from theme import inject_corporate_css, render_horizontal_tabs
 from services.training_service import (
@@ -14,6 +15,8 @@ from services.training_service import (
 )
 from views_isletme.training_tabs import render_cert_tab, render_plan_tab
 from navigation.sidebar import render_page_header_with_plant
+
+logger = logging.getLogger(__name__)
 
 
 def render(*args, **kwargs) -> None:
@@ -31,8 +34,13 @@ def render(*args, **kwargs) -> None:
     try:
         from utils.role_manager import filter_df_by_authorized_plants as _fdf_tr, is_plant_authorized as _ipa_tr
         plan_data = [p for p in (plan_data or []) if isinstance(p, dict) and _ipa_tr(p.get("saha"))]
-    except Exception:
-        pass
+    except Exception as exc:
+        # Fail-closed: yetki filtresi çalışamazsa eğitim planlarını gösterme.
+        logger.warning(
+            "Yetkinlik sayfası eğitim planı yetki filtresi uygulanamadı (%s); boş liste ile devam ediliyor.",
+            exc,
+        )
+        plan_data = []
 
     planned_keys = set()
     for p in plan_data:
@@ -54,8 +62,14 @@ def render(*args, **kwargs) -> None:
         today = datetime.date.today()
         df_certs["baslangic_dt"] = pd.to_datetime(df_certs["baslangic_tarihi"], errors="coerce")
         df_certs["bitis_dt"] = pd.to_datetime(df_certs["bitis_tarihi"], errors="coerce")
-        df_certs["kalan_gun"] = (df_certs["bitis_dt"].dt.date - today).apply(lambda d: d.days if pd.notna(d) else 0)
-        df_certs["durum"] = df_certs["kalan_gun"].apply(determine_cert_status)
+        # Geçersiz/boş bitiş tarihi 0 gün değil; belirsiz (NaN) bırakılır ve "Belirsiz Tarih" etiketi alır.
+        df_certs["kalan_gun"] = pd.to_numeric(
+            (df_certs["bitis_dt"].dt.date - today).apply(lambda d: d.days if pd.notna(d) else pd.NA),
+            errors="coerce",
+        )
+        df_certs["durum"] = df_certs["kalan_gun"].apply(
+            lambda k: "Belirsiz Tarih" if pd.isna(k) else determine_cert_status(k)
+        )
 
         def check_is_planned(row):
             k = (str(row["personel"]).strip().lower(), str(row["egitim_adi"]).strip().lower())
@@ -68,8 +82,13 @@ def render(*args, **kwargs) -> None:
     try:
         from utils.role_manager import filter_df_by_authorized_plants as _fdf_tr2
         df_certs = _fdf_tr2(df_certs, "saha")
-    except Exception:
-        pass
+    except Exception as exc:
+        # Fail-closed: yetki filtresi çalışamazsa sertifikaları gösterme.
+        logger.warning(
+            "Yetkinlik sayfası sertifika yetki filtresi uygulanamadı (%s); boş liste ile devam ediliyor.",
+            exc,
+        )
+        df_certs = df_certs.iloc[0:0] if isinstance(df_certs, pd.DataFrame) else pd.DataFrame()
 
     yetkinlik_tab_options = [
         "📋 Personel Yetkinlik & Sertifika Takibi",

@@ -26,6 +26,42 @@ def _sonraki_termin_no(termin_data) -> int:
             en_yuksek = _v
     return en_yuksek + 1
 
+
+def _resolve_session_role(role) -> str:
+    """Oturumda rol yoksa/boşsa en düşük salt-okunur rol döner (fail-safe)."""
+    r = str(role or "").strip()
+    return r or "İzleyici"
+
+
+def _build_reminder_events(termin_data, df_tf, today):
+    """≤60 gün kalan, planlanmamış termin hatırlatmalarını yalnızca `df_tf`
+    kapsamındaki (yetki süzgecinden geçmiş) santraller için üretir.
+
+    Kısıtlı kullanıcı başka sahaların temsilci adı/e-posta/termin bilgisini görmez.
+    """
+    if not termin_data:
+        return []
+    if df_tf is None or getattr(df_tf, "empty", True) or "santral" not in getattr(df_tf, "columns", []):
+        return []
+    allowed_plants = {str(p) for p in df_tf["santral"].dropna().astype(str).tolist()}
+    if not allowed_plants:
+        return []
+    out = []
+    for t in termin_data:
+        if not isinstance(t, dict):
+            continue
+        if str(t.get("santral", "")) not in allowed_plants:
+            continue
+        if t.get("planlandi", False):
+            continue
+        dt = pd.to_datetime(t.get("termin_tarihi"), errors="coerce")
+        if pd.isna(dt):
+            continue
+        if (dt.date() - today).days <= 60:
+            out.append(t)
+    return out
+
+
 def render(*args, **kwargs):
     inject_corporate_css()
     render_page_header_with_plant("Santral Periyodik Kontrol & Yasal Termin Takibi [Demo / Takip Şablonu]", "İSG, Çevre, IT, Yangın, Elektrik periyodik muayene ve yasal yükümlülüklerin liste takibi (Örnek Şablon Takvimi; otomatik e-posta bu ekranda g\u00f6nderilmez)", "⏱️")
@@ -61,15 +97,21 @@ def render(*args, **kwargs):
             return {}
     users_db = load_users()
     termin_data = load_termin_data()
-    logged_user = st.session_state.get('user', {})
+    logged_user = st.session_state.get('user', {}) or {}
     user_name = logged_user.get('name', 'Mehmet Sait Karaoğlu')
-    user_role = logged_user.get('role', 'Sistem Yöneticisi')
+    # Oturumda rol yoksa admin değil en düşük salt-okunur rol kullanılır (fail-safe).
+    user_role = _resolve_session_role(logged_user.get('role'))
     user_plant = logged_user.get('plant', 'Tümü')
     try:
         from utils.role_manager import has_all_plants_access
         is_multi_plant_user = bool(has_all_plants_access(user_role, user_plant))
-    except Exception:
-        is_multi_plant_user = True
+    except Exception as exc:
+        # Fail-closed: yetki sorgusu çökerse kullanıcı çok sahalı sayılmaz.
+        import logging as _logging
+        _logging.getLogger(__name__).warning(
+            "Periyodik termin çok-saha yetkisi denetlenemedi (%s); tek saha kapsamı uygulanıyor.", exc
+        )
+        is_multi_plant_user = False
     def find_plant_representative(plant_name, representative_role):
         """
         Belirli bir santraldeki ilgili temsilciyi (İSG, Çevre, IT vb.) users_db üzerinden bulur.
@@ -395,15 +437,8 @@ Bildirimler ilgisiz kişilere gönderilmez. Yangın veya İSG ile ilgili muayene
 </div>
 """, unsafe_allow_html=True)
     
-        # Süresi dolan veya yaklaşan kontroller
-        crit_events = [
-            t for t in termin_data 
-            if (
-                pd.to_datetime(t.get('termin_tarihi'), errors='coerce') is not pd.NaT and
-                (pd.to_datetime(t.get('termin_tarihi')).date() - today).days <= 60 and
-                not t.get('planlandi', False)
-            )
-        ]
+        # Süresi dolan veya yaklaşan kontroller — YALNIZCA df_tf kapsamındaki (yetkili) santraller
+        crit_events = _build_reminder_events(termin_data, df_tf, today)
     
         if not crit_events:
             st.success("🎉 Harika! Önümüzdeki 60 gün içerisinde süresi dolacak acil bir periyodik kontrol veya yasal termin bulunmamaktadır.")
