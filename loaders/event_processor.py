@@ -650,20 +650,51 @@ def parse_gamesa_aws_excel(xls_file) -> pd.DataFrame:
     df_all = pd.concat(all_sheets, ignore_index=True)
     
     def fix_dev(d):
+        if pd.isna(d):
+            return None
         d = str(d).strip()
+        if not d or d.lower() in ('nan', 'none', '<na>'):
+            return None
         if d.startswith('T') and len(d) == 3 and d[1:].isdigit():
             return f'WTG{d[1:]}'
         return d
 
-    if 'Device' in df_all.columns:
-        df_all['Turbine'] = df_all['Device'].apply(fix_dev)
+    def _clean_turb_series(s):
+        out = s.astype('string').str.strip()
+        low = out.str.lower()
+        valid = out.notna() & (out != '') & (low != 'nan') & (low != 'none') & (low != '<na>')
+        return out.where(valid)
+
+    has_dev = 'Device' in df_all.columns
+    has_turb = 'Turbine' in df_all.columns
+    if has_dev:
+        _dev_turb = df_all['Device'].map(fix_dev)
+        if has_turb:
+            # Device değeri boş/NaN olan satırlarda mevcut Turbine kolonu korunur.
+            _old_turb = _clean_turb_series(df_all['Turbine'])
+            df_all['Turbine'] = _dev_turb.where(_dev_turb.notna(), _old_turb)
+        else:
+            df_all['Turbine'] = _dev_turb
+    elif has_turb:
+        # Device kolonu yoksa mevcut Turbine kolonu olduğu gibi (temizlenerek) korunur.
+        df_all['Turbine'] = _clean_turb_series(df_all['Turbine'])
+    else:
+        logger.warning(
+            "Gamesa AWS Event raporunda 'Device' veya 'Turbine' kolonu bulunamadı; "
+            "türbin eşlemesi yapılamadığı için boş çerçeve dönülüyor."
+        )
+        return pd.DataFrame()
+
     if 'Start Date' in df_all.columns:
         df_all['Time from'] = pd.to_datetime(df_all['Start Date'], dayfirst=True, errors='coerce')
     if 'End Date' in df_all.columns:
         df_all['Time to'] = pd.to_datetime(df_all['End Date'], dayfirst=True, errors='coerce')
     
     df_all = df_all.dropna(subset=['Time from', 'Time to'])
-    df_all = df_all[df_all['Turbine'].str.startswith('WTG')].copy()
+    if 'Turbine' not in df_all.columns:
+        return pd.DataFrame()
+    _turb_filled = df_all['Turbine'].fillna('').astype(str).str.strip()
+    df_all = df_all[_turb_filled.str.startswith('WTG')].copy()
     
     subev_col = next((c for c in df_all.columns if 'subevent' in str(c).lower()), None)
     re_code = re.compile(r'^(\d+)\s+(.*)')

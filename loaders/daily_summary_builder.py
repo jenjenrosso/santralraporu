@@ -726,7 +726,9 @@ def build_daily_summary(
     # Event Log / YAT kapsamında da bulunmayan dilimler "türbin performans kaybı"
     # sayılmaz; teorik güç ve tüm kayıp kovaları sıfırlanarak enerji bilançosu
     # (Possible Power = Üretim + Kayıp - Overperf) sahte kayıplardan korunur.
-    missing_power_mask = (p_is_nan | gap_filled_arr) & (~event_covered) & (~event_is_grid) & (~in_curt)
+    # Etkin kısıntı maskesi (resmi YAT + otomatik PPC) kullanılır: otomatik PPC ile
+    # açıklanan dilim telemetri kopuğu sayılmaz, kısıntı kovasında kalır.
+    missing_power_mask = (p_is_nan | gap_filled_arr) & (~event_covered) & (~event_is_grid) & (~in_curt_eff)
     if missing_power_mask.any():
         df_s.loc[missing_power_mask, 'Theo_kW'] = 0.0
         df_s.loc[missing_power_mask, 'Theo_kW_IEC'] = 0.0
@@ -784,6 +786,9 @@ def build_daily_summary(
         _fallback_curt = is_curt_loss & (~_either_lim) & (~missing_power_mask)
         _fb_curt_der = _fallback_curt & in_curt_eff
         _fb_der = _fallback_curt & (~in_curt_eff)
+        # Ayrışık yolda da kısıntı/derate kovası maskesi tanımlıdır: dış limit veya
+        # YAT/PPC yedek kısıntısı (Inferred_Curtail şeffaflık hesabı bunu kullanır).
+        b_curt_der = _ext_act | _fb_curt_der
 
         curt_der_loss = _ext_loss + np.where(_fb_curt_der, np.where(curtail_kw > 0, curtail_kw, tot_loss_kw), 0.0)
         # Mükerrer sayım koruması: parça + yedek toplamı dilim kaybını aşamaz.
@@ -830,12 +835,9 @@ def build_daily_summary(
     df_s['Pure_Underperf_kW_IEC'] = np.where(b_under_iec, tot_loss_kw_iec, 0.0) + der_under_loss_iec
 
     # Şeffaflık: SADECE Excel'de kaydı olmayan, otomatik PPC tespitinden gelen
-    # kısıntının kW karşılığı (b_curt_der yalnızca ayrışıksız yolda tanımlıdır;
-    # ayrışık yolda 0 kalır). Excel-YAT dilimleri dahil değildir.
-    try:
-        _bcd_m = np.asarray(b_curt_der, dtype=bool) & inferred_curt & (~np.asarray(in_curt, dtype=bool))
-    except NameError:
-        _bcd_m = np.zeros(len(df_s), dtype=bool)
+    # kısıntının kW karşılığı (b_curt_der her iki limit dalında da tanımlıdır).
+    # Excel-YAT dilimleri dahil değildir.
+    _bcd_m = np.asarray(b_curt_der, dtype=bool) & inferred_curt & (~np.asarray(in_curt, dtype=bool))
     df_s['Inferred_Curtail_Loss_kW'] = np.where(_bcd_m, curt_der_loss, 0.0)
     df_s['Inferred_Curtail_Loss_kW_IEC'] = np.where(_bcd_m, curt_der_loss_iec, 0.0)
     

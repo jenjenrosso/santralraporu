@@ -191,7 +191,15 @@ def get_turbine_operational_limits(turbine_model_or_name: Optional[str] = None) 
         return GENERIC_LIMITS
 
     key = str(turbine_model_or_name).upper().replace("-", "").replace(" ", "").replace("_", "")
-    for reg_key, limits in TURBINE_LIMITS_REGISTRY.items():
+    # En spesifik kural önce denenir. Rakam içeren model kodu anahtarları (örn. N163,
+    # V112, GE5.5) genel üretici anahtarlarından (örn. NORDEX, GAMESA) önce gelir;
+    # kendi grubunda en uzun anahtar en kısadan önce eşleşir. Böylece "Nordex N163"
+    # girdisinde genel "NORDEX" kuralı spesifik "N163" modelini ezmez.
+    for reg_key, limits in sorted(
+        TURBINE_LIMITS_REGISTRY.items(),
+        key=lambda kv: (any(ch.isdigit() for ch in kv[0]), len(kv[0])),
+        reverse=True,
+    ):
         if reg_key.upper() in key:
             return limits
 

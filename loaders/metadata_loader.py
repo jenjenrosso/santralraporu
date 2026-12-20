@@ -353,11 +353,12 @@ def is_active_curtailment_row_mask(df):
         out = (explicit | kgup_hit | loss_hit).astype(bool)
         out.index = idx
         return out
-    except Exception:
-        try:
-            return pd.Series(True, index=df.index)
-        except Exception:
-            return pd.Series([], dtype=bool)
+    except Exception as exc:
+        # Bozuk kolon yapısı gizlenmez: tüm satırları "aktif kısıntı" (True) saymak
+        # sahte YAT aralıkları üretirdi. Görünür log + yeniden fırlat; çağıran
+        # (load_curtailment_intervals) istisnayı uyarı loglayıp boş liste ile döner.
+        logger.warning("is_active_curtailment_row_mask hesaplanamadı (bozuk kolon yapısı): %s", exc)
+        raise
 
 
 @safe_cache_data(ttl=3600, max_entries=10)
@@ -388,17 +389,21 @@ def load_curtailment_intervals(plant_name=None):
             df_p = pd.read_parquet(parquet_path)
             p_clean = plant_name.lower().replace('ı', 'i').replace('ğ', 'g').replace('ü', 'u').replace('ş', 's').replace('ö', 'o').replace('ç', 'c')
 
-            target_sheet = None
+            # TÜM eşleşen sayfalar birleştirilir: aynı santralin eski kısa adlı sayfası
+            # (örn. "Saros") ile yeni kayıtların yazıldığı uzun adlı sayfası (örn.
+            # "9 - Saros WPP") aynı anda bulunabilir. İlk eşleşen sayfada durmak yeni
+            # talimatları atlatırdı; provenance imzası (_plant_curtailment_signature)
+            # ve uyarı servisi (_plant_matches_sheet) da tüm eşleşen sayfaları kapsar.
+            matched_sheets = []
             all_sheets = df_p['sheet_name'].unique()
             for s in all_sheets:
                 s_low = str(s).lower().replace('ı', 'i').replace('ğ', 'g').replace('ü', 'u').replace('ş', 's').replace('ö', 'o').replace('ç', 'c')
                 if p_clean and (s_low in p_clean or p_clean in s_low):
-                    target_sheet = s
-                    break
-            if not target_sheet:
+                    matched_sheets.append(s)
+            if not matched_sheets:
                 return []
 
-            sub_df = df_p[df_p['sheet_name'] == target_sheet]
+            sub_df = df_p[df_p['sheet_name'].isin(matched_sheets)]
             if 'talimat_turu' in sub_df.columns:
                 sub_df = sub_df[is_active_curtailment_row_mask(sub_df).values]
             return list(zip(pd.to_datetime(sub_df['start_dt']), pd.to_datetime(sub_df['end_dt'])))
