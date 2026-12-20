@@ -20,8 +20,9 @@ def _lttb_indices(
 
     Seçim mantığı lttb_downsample ile birebir aynıdır (aynı kova
     sınırları, aynı üçgen-alan kuralı); yalnızca değer yerine indeks
-    biriktirir. Boş kova durumunda eski kodun `continue` davranışı
-    korunur (yuva 0 kalır).
+    biriktirir. Seçilen indeksler dinamik `selected` listesinde toplanır;
+    boş kalan kova atlanır ve önceden sıfırla doldurulmuş bir yuva
+    yüzünden 0 indeksi tekrar edilmez.
     """
     x_arr = np.asarray(x_arr, dtype=float)
     y_arr = np.asarray(y_arr, dtype=float)
@@ -38,11 +39,9 @@ def _lttb_indices(
     if n_points <= threshold or threshold < 3:
         return filt_idx
 
-    sampled = np.zeros(threshold, dtype=np.int64)
-
-    # İlk ve son noktalar doğrudan korunur
-    sampled[0] = 0
-    sampled[-1] = n_points - 1
+    # Seçilen indeksler dinamik listede biriktirilir; boş kova atlandığında
+    # listenin uzunluğu kısaldığı için 0 indeksi tekrar etmez.
+    selected = [0]  # İlk nokta doğrudan korunur
 
     # Kova (Bucket) boyutunu belirle
     bucket_size = (n_points - 2) / (threshold - 2)
@@ -54,6 +53,12 @@ def _lttb_indices(
         curr_start = int(np.floor((i) * bucket_size)) + 1
         curr_end = int(np.floor((i + 1) * bucket_size)) + 1
         curr_end = min(curr_end, n_points - 1)
+
+        b_slice_x = x_arr[curr_start:curr_end]
+        b_slice_y = y_arr[curr_start:curr_end]
+        if len(b_slice_x) == 0:
+            # Boş kova: seçim yapılmaz, önceki A noktası korunur; 0 eklenmez.
+            continue
 
         # 2. Bir sonraki kovanın ortalama noktası (C noktası)
         next_start = int(np.floor((i + 1) * bucket_size)) + 1
@@ -72,12 +77,6 @@ def _lttb_indices(
         a_x = x_arr[a_idx]
         a_y = y_arr[a_idx]
 
-        b_slice_x = x_arr[curr_start:curr_end]
-        b_slice_y = y_arr[curr_start:curr_end]
-
-        if len(b_slice_x) == 0:
-            continue
-
         areas = 0.5 * np.abs(
             (a_x - avg_x) * (b_slice_y - a_y) - (a_x - b_slice_x) * (avg_y - a_y)
         )
@@ -85,10 +84,14 @@ def _lttb_indices(
         max_idx_within_slice = np.argmax(areas)
         best_point_idx = curr_start + max_idx_within_slice
 
-        sampled[i + 1] = best_point_idx
+        selected.append(int(best_point_idx))
         a_idx = best_point_idx
 
-    return filt_idx[sampled]
+    # Son nokta doğrudan korunur (son kova onu içermez; tekrar oluşmaz).
+    if selected[-1] != n_points - 1:
+        selected.append(n_points - 1)
+
+    return filt_idx[np.asarray(selected, dtype=np.int64)]
 
 
 def downsample_lttb(df, x_col: str, y_col: str, threshold: int = 3000):

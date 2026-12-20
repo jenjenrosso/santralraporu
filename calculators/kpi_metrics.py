@@ -201,17 +201,32 @@ def calculate_net_deviations(
 
 
 def calculate_time_based_availability(run_hours: float, period_hours: float) -> float:
-    """Zamana bağlı teknik emre amadelik oranını (%) hesaplar."""
-    if period_hours <= 0:
-        return 100.0
-    return float(np.clip((run_hours / period_hours) * 100.0, 0.0, 100.0))
+    """Zamana bağlı teknik emre amadelik oranını (%) hesaplar.
+
+    Dönem saati <= 0 (veya geçersiz) ise oran tanımsızdır; sessizce %100
+    dönmek yerine NaN döner (FAZ 3 kpi_engine Availability_Pct = NaN kuralı).
+    """
+    try:
+        period = float(period_hours)
+    except (TypeError, ValueError):
+        return float("nan")
+    if not np.isfinite(period) or period <= 0:
+        return float("nan")
+    return float(np.clip((run_hours / period) * 100.0, 0.0, 100.0))
 
 
 def calculate_energy_based_availability(actual_mwh: float, possible_mwh: float) -> float:
-    """Enerjiye bağlı emre amadelik oranını (%) hesaplar."""
-    if possible_mwh <= 0:
-        return 100.0
-    return float(np.clip((actual_mwh / possible_mwh) * 100.0, 0.0, 100.0))
+    """Enerjiye bağlı emre amadelik oranını (%) hesaplar.
+
+    Olası (teorik) enerji <= 0 (veya geçersiz) ise oran tanımsızdır; NaN döner.
+    """
+    try:
+        possible = float(possible_mwh)
+    except (TypeError, ValueError):
+        return float("nan")
+    if not np.isfinite(possible) or possible <= 0:
+        return float("nan")
+    return float(np.clip((actual_mwh / possible) * 100.0, 0.0, 100.0))
 
 
 def calculate_capacity_factor(actual_energy_mwh: float, rated_capacity_mw: float, hours: float) -> float:

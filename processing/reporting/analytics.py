@@ -32,17 +32,19 @@ def compute_executive_analytics(df_events: pd.DataFrame) -> Dict[str, Any]:
         df["_hours"] = 0.0
         df["_min"] = 0.0
 
-    # Kayıplar (MWh cinsine çevir)
-    loss_uncorr_mwh = (
-        pd.to_numeric(df.get("Lost kWh (Düzeltmesiz)", 0), errors="coerce").fillna(0) / 1000.0
-    )
+    # Kayıplar (MWh cinsine çevir). Eksik kolonda skaler 0 değil, indeksli
+    # sıfır serisi kullanılır: aksi halde pd.to_numeric(0).fillna(...) AttributeError verir.
+    uncorr_col = "Lost kWh (Düzeltmesiz)"
+    if uncorr_col in df.columns:
+        loss_uncorr_mwh = pd.to_numeric(df[uncorr_col], errors="coerce").fillna(0.0) / 1000.0
+    else:
+        loss_uncorr_mwh = pd.Series(0.0, index=df.index)
     df["_loss_uncorr_mwh"] = loss_uncorr_mwh
 
-    has_corr = "Lost kWh (Hava Yoğunluğu Düzeltmeli)" in df.columns and not df["Lost kWh (Hava Yoğunluğu Düzeltmeli)"].isna().all()
+    corr_col = "Lost kWh (Hava Yoğunluğu Düzeltmeli)"
+    has_corr = corr_col in df.columns and not df[corr_col].isna().all()
     if has_corr:
-        loss_corr_mwh = (
-            pd.to_numeric(df.get("Lost kWh (Hava Yoğunluğu Düzeltmeli)", 0), errors="coerce").fillna(0) / 1000.0
-        )
+        loss_corr_mwh = pd.to_numeric(df[corr_col], errors="coerce").fillna(0.0) / 1000.0
         df["_loss_corr_mwh"] = loss_corr_mwh
     else:
         df["_loss_corr_mwh"] = None

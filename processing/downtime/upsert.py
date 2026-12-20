@@ -6,6 +6,7 @@ diğer üreticilerin verilerini bit düzeyinde korur, aynı dosya iki kez yükle
 """
 
 import datetime
+import logging
 import os
 import shutil
 from typing import Any, Dict, List, Optional, Tuple
@@ -18,6 +19,8 @@ from config.data_paths import oku_event as _dp_event_oku
 from infrastructure.parquet_store import save_parquet_atomic
 from loaders.event_processor import normalize_turbine_code
 from loaders.metadata_loader import load_turbine_metadata
+
+logger = logging.getLogger(__name__)
 
 
 def _get_oem_turbines(
@@ -43,8 +46,19 @@ def _compute_overlap_mask(
     time_min: pd.Timestamp,
     time_max: pd.Timestamp,
 ) -> pd.Series:
-    if df_old is None or df_old.empty or pd.isna(time_min) or pd.isna(time_max):
+    if df_old is None or df_old.empty:
         return pd.Series(False, index=df_old.index if df_old is not None else [])
+
+    if pd.isna(time_min) or pd.isna(time_max):
+        # Sessiz "hiçbir eski kayıt silinmedi" yerine görünür uyarı: kapsam zamanı
+        # çözülemediğinde mevcut kayıtlar korunur, kapsam temizliği yapılmaz.
+        logger.warning(
+            "Kapsam zamanı geçersiz (time_min=%s, time_max=%s); mevcut kayıtlar korunuyor, "
+            "kapsam temizliği atlandı (silme yapılmadı).",
+            time_min,
+            time_max,
+        )
+        return pd.Series(False, index=df_old.index)
 
     t_col = df_old["Turbine"].apply(normalize_turbine_code)
     t_from = pd.to_datetime(df_old["Time from"], errors="coerce")
@@ -282,7 +296,8 @@ def apply_scoped_upsert(
     backup_path = ""
     if save_to_disk and create_backup and os.path.exists(oku_path):
         _dp_yedek(plant_name, mkdir=True)
-        ts = datetime.datetime.now().strftime("%Y%m%d_%H%M%S")
+        # Mikrosaniye dahil: aynı saniyedeki iki upsert birbirinin yedeğini ezmesin.
+        ts = datetime.datetime.now().strftime("%Y%m%d_%H%M%S_%f")
         backup_path = str(_dp_yedek(plant_name) / f"event_backup_upsert_{oem.lower()}_{ts}.parquet")
         shutil.copyfile(oku_path, backup_path)
 

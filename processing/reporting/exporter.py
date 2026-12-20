@@ -5,6 +5,7 @@ Kullanıcı Talebi: İndirilen Excel raporunda yalnızca 9 standart sütun ve te
 Başka ek sayfa üretilmez.
 """
 import io
+import logging
 from typing import Any, Dict
 import numpy as np
 import pandas as pd
@@ -13,6 +14,8 @@ from openpyxl.styles import Alignment, Font, PatternFill
 from openpyxl.utils import get_column_letter
 
 from processing.downtime.base import CANONICAL_COLUMNS as CORE_COLUMNS
+
+logger = logging.getLogger(__name__)
 
 TARGET_EXCEL_COLUMNS = [
     "Turbine",
@@ -124,17 +127,23 @@ def export_to_excel_bytes(audit_bundle: Dict[str, Any]) -> bytes:
         else:
             c_dur = 0.0
 
-        # 8. Lost kWh (Öncelikle hava yoğunluğu düzeltmeli, yoksa düzeltmesiz)
+        # 8. Kayıp kWh — YALNIZCA hesaplanmış kolonlar (hava yoğunluğu düzeltmeli, yoksa düzeltmesiz).
+        # KIRMIZI ÇİZGİ: ham SCADA/OEM 'Lost kWh' sütununa fallback ASLA yapılmaz.
+        loss_note = ""
         if "Lost kWh (Hava Yoğunluğu Düzeltmeli)" in df_work.columns and df_work["Lost kWh (Hava Yoğunluğu Düzeltmeli)"].notna().any():
             c_loss = df_work["Lost kWh (Hava Yoğunluğu Düzeltmeli)"]
             if "Lost kWh (Düzeltmesiz)" in df_work.columns:
                 c_loss = c_loss.fillna(df_work["Lost kWh (Düzeltmesiz)"])
         elif "Lost kWh (Düzeltmesiz)" in df_work.columns:
             c_loss = df_work["Lost kWh (Düzeltmesiz)"]
-        elif "Lost kWh" in df_work.columns:
-            c_loss = df_work["Lost kWh"]
         else:
-            c_loss = None
+            # Hesaplanmış kayıp kolonu yok: 0 kWh yazılır ve satır notunda açıkça belirtilir.
+            c_loss = pd.Series(0.0, index=df_work.index)
+            loss_note = "⚠ Hesaplanmış kayıp kolonu yok; Lost kWh 0 yazıldı (ham OEM Lost kWh kullanılmaz)."
+            logger.warning(
+                "Excel dışa aktarımı: hesaplanmış kayıp kolonu (Düzeltmeli/Düzeltmesiz) bulunamadı; "
+                "ham 'Lost kWh' kullanılmadı, kayıp 0 kWh yazıldı."
+            )
 
         # 9. Açıklama
         if "Açıklama" in df_work.columns:
@@ -142,7 +151,9 @@ def export_to_excel_bytes(audit_bundle: Dict[str, Any]) -> bytes:
         elif "Comment" in df_work.columns:
             c_desc = df_work["Comment"].fillna("").astype(str)
         else:
-            c_desc = ""
+            c_desc = pd.Series("", index=df_work.index, dtype=object)
+        if loss_note:
+            c_desc = c_desc.map(lambda s: f"{s} | {loss_note}" if str(s).strip() else loss_note)
 
         df_out = pd.DataFrame({
             "Turbine": c_turb,

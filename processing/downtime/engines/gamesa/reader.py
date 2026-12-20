@@ -49,6 +49,7 @@ def consolidate_gamesa_raw_sheets(
     all_sheets: List[pd.DataFrame] = []
     sheet_stats: List[Dict[str, Any]] = []
     skipped_sheets: List[str] = []
+    unreadable_sheets: List[Tuple[str, str]] = []
 
     standard_columns: Optional[List[str]] = None
 
@@ -103,16 +104,20 @@ def consolidate_gamesa_raw_sheets(
                 skipped_sheets.append(f"{sheet} (Başlık bulunamadı)")
         except Exception as e:
             logger.warning(f"Sekme {sheet} okunamadı: {e}")
-            skipped_sheets.append(f"{sheet} (Hata: {e})")
+            # Okunamayan sekme başlık-yok sayfalarına değil kendi listesine yazılır;
+            # audit.py 'Okunamayan Sayfalar' uyarı dalı bu listeden beslenir.
+            unreadable_sheets.append((str(sheet), str(e)))
 
     quality_info: Dict[str, Any] = {
         "sheet_stats": sheet_stats,
         "skipped_sheets": skipped_sheets,
+        "unreadable_sheets": unreadable_sheets,
         "missing_required_columns": [],
         "unparsed_date_count": 0,
         "unparsed_date_samples": [],
         "filtered_out_devices": {},
         "inverted_time_count": 0,
+        "inverted_time_samples": [],
         "subev_col": None,
         "total_consolidated_rows": 0,
     }
@@ -138,6 +143,20 @@ def consolidate_gamesa_raw_sheets(
     df_all["Turbine"] = df_all[dev_col].apply(fix_dev) if dev_col in df_all.columns else ""
     df_all["Time from"] = pd.to_datetime(df_all[start_col], dayfirst=True, errors="coerce") if start_col in df_all.columns else pd.NaT
     df_all["Time to"] = pd.to_datetime(df_all[end_col], dayfirst=True, errors="coerce") if end_col in df_all.columns else pd.NaT
+
+    # Ters zaman kontrolü (End Date < Start Date): sessizce yutulmaz; audit.py
+    # 'Bitiş < Başlangıç Zamanlı Satırlar' uyarı dalı bu sayaç ve örneklerden beslenir.
+    inv_mask = (
+        df_all["Time from"].notna()
+        & df_all["Time to"].notna()
+        & (df_all["Time to"] < df_all["Time from"])
+    )
+    quality_info["inverted_time_count"] = int(inv_mask.sum())
+    if quality_info["inverted_time_count"] > 0:
+        quality_info["inverted_time_samples"] = [
+            f"{row['Turbine']}: {row['Time from']} -> {row['Time to']}"
+            for _, row in df_all.loc[inv_mask, ["Turbine", "Time from", "Time to"]].head(3).iterrows()
+        ]
 
     na_mask = df_all["Time from"].isna() | df_all["Time to"].isna()
     quality_info["unparsed_date_count"] = int(na_mask.sum())

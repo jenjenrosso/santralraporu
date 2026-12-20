@@ -23,7 +23,8 @@ import numpy as np
 
 from loaders.metadata_loader import load_turbine_metadata, resolve_turbine_meta
 
-LOGO_PATH = Path(__file__).resolve().parent.parent / "assets" / "borusan_enbw_logo.jpg"
+# Proje kökü: processing/reporting/pdf_report.py -> parents[2] = depo kökü
+LOGO_PATH = Path(__file__).resolve().parents[2] / "assets" / "borusan_enbw_logo.jpg"
 
 
 def _register_fonts():
