@@ -64,11 +64,38 @@ def _render_feedback_alerts():
 
 def _render_manual_action_form(active_plant, plants_in_acts: list):
     """Manuel yeni aksiyon / bildirim kaydı açma formunu render eder."""
+    from utils.role_manager import filter_authorized_plants as _fap_act, is_plant_authorized as _ipa_act
     with st.expander("➕ Manuel Yeni Aksiyon / Bildirim Kaydı Aç", expanded=False):
         with st.form("manual_new_action_form", clear_on_submit=True):
             col_m1, col_m2 = st.columns(2)
             with col_m1:
-                _site_opts = sorted(st.session_state.get('pc_mapping_all', {}).keys()) or plants_in_acts
+                try:
+                    _u_act = st.session_state.get('user') or {}
+                    _role_act = str(_u_act.get('role', '') or '')
+                    _uplant_act = str(_u_act.get('plant', '') or '')
+                    _raw_sites = sorted([
+                        str(k) for k in (st.session_state.get('pc_mapping_all', {}) or {}).keys() if k
+                    ])
+                    if not _raw_sites:
+                        _raw_sites = sorted([str(p) for p in (plants_in_acts or []) if p])
+                    if active_plant and str(active_plant) not in _raw_sites:
+                        _raw_sites.append(str(active_plant))
+                    if _role_act or _uplant_act:
+                        _site_opts = list(_fap_act(_raw_sites, role=_role_act, user_plant=_uplant_act) or [])
+                    else:
+                        _site_opts = []
+                except Exception as exc_act_sites:
+                    logger.warning(
+                        "Manuel aksiyon santral listesi yetkisizleştirilemedi (%s); fail-closed boş liste.",
+                        exc_act_sites,
+                    )
+                    _site_opts = []
+                if not _site_opts:
+                    try:
+                        st.warning("Bu modül için yetkili santral bulunamadı.")
+                    except Exception:
+                        pass
+                    return
                 m_plant = st.selectbox(
                     "Santral / Saha*",
                     _site_opts,
@@ -107,22 +134,35 @@ def _render_manual_action_form(active_plant, plants_in_acts: list):
                 if not m_emails or not m_subj:
                     st.error("Lütfen zorunlu alanları (Muhatap e-posta ve Konu) doldurunuz.")
                 else:
-                    r_list = _split_email_recipients(m_emails)
-                    t_list = [t.strip() for t in m_turbs.split(",") if t.strip()]
-                    new_act = create_action(
-                        plant=m_plant,
-                        turbines=t_list,
-                        anomaly_type=m_anom_type,
-                        subject=m_subj,
-                        recipients=r_list,
-                        created_by=st.session_state.get('user', {}).get('name') or st.session_state.get('username') or 'Sistem Kullanıcısı',
-                        impact_mwh=m_impact,
-                        analysis_period=m_period,
-                        notes=m_notes,
-                        initial_reminder_days=m_rem[1],
-                    )
-                    st.success(f"✅ [{new_act['id']}] numaralı açık aksiyon '{new_act['target_company']}' ({new_act['target_person']}) için başarıyla oluşturuldu!")
-                    st.rerun()
+                    _u_act_sub = st.session_state.get('user') or {}
+                    _role_act_sub = str(_u_act_sub.get('role', '') or '')
+                    _uplant_act_sub = str(_u_act_sub.get('plant', '') or '')
+                    try:
+                        _m_ok = bool(_role_act_sub or _uplant_act_sub) and bool(
+                            _ipa_act(str(m_plant), role=_role_act_sub, user_plant=_uplant_act_sub)
+                        )
+                    except Exception as exc_act_auth:
+                        logger.warning("Manuel aksiyon saha yetkisi denetlenemedi (%s); reddedildi.", exc_act_auth)
+                        _m_ok = False
+                    if not _m_ok:
+                        st.error("Bu santral için aksiyon oluşturma yetkiniz yok.")
+                    else:
+                        r_list = _split_email_recipients(m_emails)
+                        t_list = [t.strip() for t in m_turbs.split(",") if t.strip()]
+                        new_act = create_action(
+                            plant=m_plant,
+                            turbines=t_list,
+                            anomaly_type=m_anom_type,
+                            subject=m_subj,
+                            recipients=r_list,
+                            created_by=st.session_state.get('user', {}).get('name') or st.session_state.get('username') or 'Sistem Kullanıcısı',
+                            impact_mwh=m_impact,
+                            analysis_period=m_period,
+                            notes=m_notes,
+                            initial_reminder_days=m_rem[1],
+                        )
+                        st.success(f"✅ [{new_act['id']}] numaralı açık aksiyon '{new_act['target_company']}' ({new_act['target_person']}) için başarıyla oluşturuldu!")
+                        st.rerun()
 
 
 def _split_email_recipients(raw) -> list:

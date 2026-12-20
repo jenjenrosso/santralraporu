@@ -29,16 +29,15 @@ logger = logging.getLogger("Sidebar")
 
 
 def render_logout_button(key_suffix: str):
-    """Renders logout button and clears all session state properly."""
+    """Renders logout button and clears all user/session state properly."""
     if st.button("Çıkış Yap", key=f"side_logout_{key_suffix}"):
-        st.query_params.clear()
-        st.session_state.logged_in = False
-        if 'user' in st.session_state:
-            del st.session_state['user']
-        st.session_state.pop('_loaded_plant', None)
-        st.session_state.pop('df_scada', None)
-        st.session_state.pop('df_event', None)
-        st.session_state.pop('active_module', None)
+        from utils.state_manager import clear_user_session_state
+        try:
+            st.query_params.clear()
+        except Exception as exc_qp:
+            logger.debug("query_params temizleme uyarısı: %s", exc_qp)
+        clear_user_session_state(session_state=st.session_state)
+        st.session_state['logged_in'] = False
         st.rerun()
 
 

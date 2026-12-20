@@ -204,8 +204,32 @@ def process_uploaded_files(
     selected_scada_oem=None,
     expected_scada_turbines=None,
     status_box=None,
+    is_editor_authorized=True,
 ):
-    """Yuklenen dosyalari isleyip parquet'a yazar. Islem yapildiysa True doner."""
+    """Yuklenen dosyalari isleyip parquet'a yazar. Islem yapildiysa True doner.
+
+    Commit/yazma oncesi ikinci savunma hatti: saha yetkisi (`is_plant_authorized`)
+    yoksa hicbir dosya yazilmadan hata doner ve warning loglanir.
+    """
+    try:
+        from utils.role_manager import is_plant_authorized as _ipa_uw_proc
+        _plant_ok = bool(_ipa_uw_proc(active_plant))
+    except Exception as exc_uw_proc:
+        logger.warning("process_uploaded_files saha yetkisi denetlenemedi (%s): %s", active_plant, exc_uw_proc)
+        _plant_ok = False
+    if not (bool(is_editor_authorized) and _plant_ok):
+        logger.warning(
+            "Yetkisiz veri yükleme/yazma denemesi engellendi (plant=%s, editor=%s, plant_ok=%s).",
+            active_plant, is_editor_authorized, _plant_ok,
+        )
+        try:
+            _err_ui = status_box or ui
+            if _err_ui is not None:
+                _err_ui.error("Bu santral için veri yükleme/yazma yetkiniz yok.")
+        except Exception:
+            pass
+        return False
+
     from services.ingestion_service import (
         ingest_scada_dataframe,
         ingest_event_dataframe,
@@ -403,13 +427,20 @@ def render_hub_upload_expander():
         st.rerun()
 
 
-def render_upload_center(active_plant: str, safe_plant: str, is_editor_authorized: bool = True):
+def render_upload_center(active_plant: str, safe_plant: str, is_editor_authorized: bool = False):
     """
     Ana ekran içi birleşik Veri Yükleme Merkezi (sol sidebar yerine tek kaynak).
     - Sol sütun: Zorunlu 10 Dk SCADA Verisi (Tarih, Türbin, Aktif Güç, Rüzgâr Hızı, Dış Ortam Sıcaklığı)
                  ve Opsiyonel Artılar (Sayaçlar, Limit/Derate, Yön/StdDev/Sağlık tagleri)
     - Sağ sütun: Doğrudan gömülü OEM Duruş Elleçleme Motoru + Opsiyonel Hazır Event Excel yükleyici
     """
+    try:
+        from utils.role_manager import is_plant_authorized as _ipa_uw_center
+        can_commit = bool(is_editor_authorized) and bool(_ipa_uw_center(active_plant))
+    except Exception as exc_uw_center:
+        logger.warning("Yükleme merkezi saha yetkisi denetlenemedi (%s): %s", active_plant, exc_uw_center)
+        can_commit = False
+
     from views.components.upload_overlay import render_pending_upload_result_modal
     render_pending_upload_result_modal()
     v_up = st.session_state.get('upload_widget_version', 0)
@@ -462,9 +493,10 @@ def render_upload_center(active_plant: str, safe_plant: str, is_editor_authorize
             accept_multiple_files=True,
             key=f"center_scada_up_{safe_plant}_{selected_scada_oem or 'auto'}_{v_up}",
             help="Vestas (.xlsx / .xls), Gamesa, GE WindSCADA (.xlsx) ve Nordex (.csv) 10 dakikalık SCADA dosyalarını otomatik tanır. Birden fazla parça dosyayı aynı anda seçebilirsiniz.",
+            disabled=not can_commit,
         )
         trigger_scada = False
-        if scada_file:
+        if scada_file and can_commit:
             _n_f = len(scada_file) if isinstance(scada_file, list) else 1
             _btn_lbl = (
                 f"🚀 {_n_f} {selected_scada_oem + ' ' if selected_scada_oem else ''}SCADA Dosyasını Birleştir ve Sisteme Yükle"
@@ -476,6 +508,7 @@ def render_upload_center(active_plant: str, safe_plant: str, is_editor_authorize
                 type="primary",
                 width="stretch",
                 key=f"btn_commit_scada_{safe_plant}_{selected_scada_oem or 'auto'}_{v_up}",
+                disabled=not can_commit,
             )
         scada_status_box = st.container()
 
@@ -486,7 +519,7 @@ def render_upload_center(active_plant: str, safe_plant: str, is_editor_authorize
             active_plant=active_plant,
             clear_upload_caches_fn=clear_upload_caches,
             embedded=True,
-            can_commit=is_editor_authorized,
+            can_commit=can_commit,
         )
         trigger_event = False
         with st.expander("📁 Hazır (Önceden Elleçlenmiş) Event Log Yükle [Opsiyonel]", expanded=False):
@@ -495,20 +528,22 @@ def render_upload_center(active_plant: str, safe_plant: str, is_editor_authorize
                 "Hazır Event Log Excel Yükle (.xlsx)",
                 type=["xlsx"],
                 key=f"center_event_up_{safe_plant}_{v_up}",
+                disabled=not can_commit,
             )
-            if event_file is not None:
+            if event_file is not None and can_commit:
                 trigger_event = st.button(
                     "🚀 Hazır Event Logu Sisteme Yükle",
                     type="primary",
                     width="stretch",
                     key=f"btn_commit_event_{safe_plant}_{v_up}",
+                    disabled=not can_commit,
                 )
         st.caption(
             "💡 **YAT / TEİAŞ Talimat Dosyaları:** Sol menüdeki **⚡ YAT Talimat Kayıpları** "
             "sayfasından santral geneli veya dönemlik kısıntı aralıkları olarak yüklenir."
         )
 
-    if (scada_file and trigger_scada) or (event_file and trigger_event):
+    if can_commit and ((scada_file and trigger_scada) or (event_file and trigger_event)):
         process_uploaded_files(
             active_plant=active_plant,
             safe_plant=safe_plant,
@@ -519,4 +554,5 @@ def render_upload_center(active_plant: str, safe_plant: str, is_editor_authorize
             selected_scada_oem=selected_scada_oem,
             expected_scada_turbines=expected_scada_turbines,
             status_box=scada_status_box if trigger_scada else None,
+            is_editor_authorized=can_commit,
         )

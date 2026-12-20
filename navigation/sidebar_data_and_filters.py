@@ -75,16 +75,60 @@ def render_plant_selector_and_load_data(key_suffix: str, load_data: bool = True,
         if site_list:
             st.session_state['pc_site_list'] = site_list
 
-    from utils.role_manager import has_all_plants_access as _has_all_plants
-    user_plant = st.session_state.user.get('plant', 'Tümü')
-    user_role = st.session_state.user.get('role', '')
-    if _has_all_plants(user_role, user_plant) or user_plant not in site_list:
-        _dp = _default_plant_id()
-        active_plant = st.session_state.get('selected_plant') or _dp
-        if active_plant not in site_list:
-            active_plant = site_list[0] if site_list else _dp
+    from utils.role_manager import (
+        has_all_plants_access as _has_all_plants,
+        filter_authorized_plants as _filter_auth_plants,
+    )
+    _uobj = st.session_state.get('user') or {}
+    try:
+        user_plant = _uobj.get('plant', 'Tümü')
+        user_role = _uobj.get('role', '')
+    except Exception:
+        user_plant = ''
+        user_role = ''
+    try:
+        _has_all = bool(_has_all_plants(user_role, user_plant))
+    except Exception as exc_role:
+        logger.warning("Tüm-saha yetkisi denetlenemedi (%s); kısıtlı görünüm uygulanıyor.", exc_role)
+        _has_all = False
+    if _has_all:
+        allowed_plants = list(site_list or [])
     else:
-        active_plant = user_plant
+        try:
+            allowed_plants = list(
+                _filter_auth_plants(site_list or [], role=user_role, user_plant=user_plant) or []
+            )
+        except Exception as exc_flt:
+            logger.warning("Yetkili santral listesi çözülemedi (%s); fail-closed boş liste.", exc_flt)
+            allowed_plants = []
+    if not allowed_plants:
+        # Kısıtlı kullanıcının atanmış sahası rüzgâr listesinde yoksa (örn. HPP) veya
+        # yetki çözülemezse serbest seçiciye / site_list[0]'a ASLA düşme.
+        st.session_state['selected_plant'] = None
+        for _k in (
+            'df_scada', 'df_event', 'df_scada_recent', '_loaded_plant',
+            '_loaded_plant_yukleme', '_plant_desc', '_loaded_mode', 'pc_mapping',
+        ):
+            st.session_state.pop(_k, None)
+        try:
+            st.warning("Bu modül için yetkili rüzgâr santrali bulunamadı.")
+        except Exception:
+            pass
+        return None
+
+    if _has_all:
+        _dp = _default_plant_id()
+        _sel = st.session_state.get('selected_plant')
+        active_plant = (
+            _sel if _sel in allowed_plants
+            else (_dp if _dp in allowed_plants else allowed_plants[0])
+        )
+    else:
+        if user_plant in allowed_plants:
+            active_plant = user_plant
+        else:
+            _sel = st.session_state.get('selected_plant')
+            active_plant = _sel if _sel in allowed_plants else allowed_plants[0]
         st.markdown(f"📍 Sorumlu Saha: **{active_plant}**")
 
     st.session_state['selected_plant'] = active_plant
@@ -329,36 +373,64 @@ def render_header_plant_selector():
                 st.session_state['pc_site_list'] = site_list
     except Exception:
         site_list = []
-    if not site_list:
-        return st.session_state.get('selected_plant') or _dpid_h()
-    from utils.role_manager import has_all_plants_access as _has_all_plants_h
+    from utils.role_manager import (
+        has_all_plants_access as _has_all_plants_h,
+        filter_authorized_plants as _filter_auth_plants_h,
+    )
     try:
         _uobj = st.session_state.get('user') or {}
         _uplant = _uobj.get('plant', 'Tümü')
         _urole = _uobj.get('role', '')
     except Exception:
-        _uplant = 'Tümü'
+        _uplant = ''
         _urole = ''
-    if not _has_all_plants_h(_urole, _uplant) and _uplant in site_list:
-        return _uplant
+    try:
+        _has_all_h = bool(_has_all_plants_h(_urole, _uplant))
+    except Exception as exc_role_h:
+        logger.warning("Header tüm-saha yetkisi denetlenemedi (%s); kısıtlı görünüm uygulanıyor.", exc_role_h)
+        _has_all_h = False
+    if _has_all_h:
+        _options = list(site_list or [])
+    else:
+        try:
+            _options = list(
+                _filter_auth_plants_h(site_list or [], role=_urole, user_plant=_uplant) or []
+            )
+        except Exception as exc_flt_h:
+            logger.warning("Header yetkili santral listesi çözülemedi (%s); fail-closed boş liste.", exc_flt_h)
+            _options = []
+    if not _options:
+        if not _has_all_h:
+            st.session_state['selected_plant'] = None
+            try:
+                st.warning("Bu modül için yetkili rüzgâr santrali bulunamadı.")
+            except Exception:
+                pass
+            return None
+        return st.session_state.get('selected_plant') or _dpid_h()
+    if not _has_all_h and len(_options) == 1:
+        st.session_state['selected_plant'] = _options[0]
+        return _options[0]
     _dp = _dpid_h()
     cur = st.session_state.get('selected_plant') or _dp
-    if cur not in site_list:
-        cur = site_list[0]
+    if cur not in _options:
+        cur = _options[0]
     _bekleyen = st.session_state.pop(HEADER_PLANT_PENDING, None)
-    if _bekleyen in site_list:
+    if _bekleyen in _options:
         st.session_state[HEADER_PLANT_KEY] = _bekleyen
         st.session_state['selected_plant'] = _bekleyen
         cur = _bekleyen
+    if st.session_state.get(HEADER_PLANT_KEY) not in _options:
+        st.session_state[HEADER_PLANT_KEY] = cur
     c_prev, c_sel, c_next = st.columns([1, 6, 1], gap="small")
     with c_prev:
         st.markdown("<div style='margin-top: 29px;'></div>", unsafe_allow_html=True)
         if st.button("◀", key="hdr_prev_plant", help="Önceki Santral", width="stretch"):
             try:
-                _b = site_list.index(st.session_state.get(HEADER_PLANT_KEY, cur))
+                _b = _options.index(st.session_state.get(HEADER_PLANT_KEY, cur))
             except ValueError:
                 _b = 0
-            st.session_state['selected_plant'] = site_list[(_b - 1) % len(site_list)]
+            st.session_state['selected_plant'] = _options[(_b - 1) % len(_options)]
             st.session_state[HEADER_PLANT_PENDING] = st.session_state['selected_plant']
             st.rerun()
     with c_sel:
@@ -367,19 +439,19 @@ def render_header_plant_selector():
             if _sec and _sec != st.session_state.get('selected_plant'):
                 st.session_state['selected_plant'] = _sec
         try:
-            _idx = site_list.index(st.session_state.get(HEADER_PLANT_KEY, cur))
+            _idx = _options.index(st.session_state.get(HEADER_PLANT_KEY, cur))
         except ValueError:
             _idx = 0
-        st.selectbox("🏭 Aktif Santral", site_list, index=_idx,
+        st.selectbox("🏭 Aktif Santral", _options, index=_idx,
                      key=HEADER_PLANT_KEY, on_change=_on_hdr)
     with c_next:
         st.markdown("<div style='margin-top: 29px;'></div>", unsafe_allow_html=True)
         if st.button("▶", key="hdr_next_plant", help="Sonraki Santral", width="stretch"):
             try:
-                _b = site_list.index(st.session_state.get(HEADER_PLANT_KEY, cur))
+                _b = _options.index(st.session_state.get(HEADER_PLANT_KEY, cur))
             except ValueError:
                 _b = 0
-            st.session_state['selected_plant'] = site_list[(_b + 1) % len(site_list)]
+            st.session_state['selected_plant'] = _options[(_b + 1) % len(_options)]
             st.session_state[HEADER_PLANT_PENDING] = st.session_state['selected_plant']
             st.rerun()
     return st.session_state.get('selected_plant') or cur

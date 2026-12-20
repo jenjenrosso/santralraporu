@@ -335,6 +335,15 @@ def get_app_logo_base64():
 
 def render_login_overlay(users: dict):
     """Renders the logo-reveal splash overlay and pre-warms caches."""
+    # Yeni girişten önce önceki kullanıcıdan kalan rapor/Excel/veri/önbellek artıklarını temizle.
+    try:
+        from utils.state_manager import clear_user_session_state as _clear_user_session_state
+        _login_target_username = st.session_state.get('username')
+        _clear_user_session_state(session_state=st.session_state)
+        if _login_target_username is not None:
+            st.session_state['username'] = _login_target_username
+    except Exception as ex_clear_sess:
+        logger.warning("Oturum artıkları temizlenemedi: %s", ex_clear_sess)
     # GECICI: acilista sirket logosu (ventiq yerine). Kalici cozum faz 2'de:
     # company.yaml logo_path secimi.
     _sirket_logo = None

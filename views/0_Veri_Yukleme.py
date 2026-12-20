@@ -7,11 +7,47 @@ from data_processor import load_parquet_cached
 from theme import inject_corporate_css, render_section_header, render_metric_card, render_horizontal_tabs
 from services.plant_data_service import load_scada_for_plant, load_event_for_plant, apply_density_mode
 from services.ingestion_service import invalidate_plant_daily_caches
-from utils.recipient_helper import is_authorized_trial_email
 from config.plant_registry import get_default_plant_id
 from views.components import upload_widget as _upload_widget
 
 logger = logging.getLogger(__name__)
+
+_UPLOAD_COMMIT_ROLES = {
+    'Sistem Yöneticisi',
+    'Enerji Santralleri Genel Müdür Yardımcısı',
+    'Santraller İşletme Müdürü',
+    'Santraller İş Zekası ve Bölge Müdürü',
+    'Santraller Elektrik Altyapı ve Bölge Müdürü',
+    'Santral Yöneticisi',
+    'Mühendis',
+    'Şef Teknisyen',
+    'Saha Teknisyeni',
+    'Teknisyen',
+    'Operatör',
+}
+
+
+def _upload_commit_authorized(user_role, active_plant, user_data=None) -> bool:
+    """SCADA/Event yazma yetkisi SSOT'u: rol + saha yetkisi (trial alıcı filtresi DEĞİL).
+
+    `Sistem Yöneticisi` her saha için; diğer rollerde yalnızca rol `_UPLOAD_COMMIT_ROLES`
+    içindeyse ve `is_plant_authorized(active_plant)` True ise izin verir. Hata fail-closed.
+    """
+    role = str(user_role or '').strip()
+    if role == 'Sistem Yöneticisi':
+        return True
+    if role not in _UPLOAD_COMMIT_ROLES:
+        return False
+    plant = str(active_plant or '').strip()
+    if not plant:
+        return False
+    try:
+        from utils.role_manager import is_plant_authorized
+        _up = (user_data or {}).get('plant', '') if isinstance(user_data, dict) else ''
+        return bool(is_plant_authorized(plant, role=role, user_plant=_up))
+    except Exception as exc_up_auth:
+        logger.warning("Veri yükleme saha yetkisi denetlenemedi (%s); fail-closed.", exc_up_auth)
+        return False
 
 
 def _audit_expected_slots_and_mask(ts_series, start_date, end_date):
@@ -120,41 +156,17 @@ def _clear_upload_caches():
     _upload_widget.clear_upload_caches(active_plant)
 
 # ---------- KULLANICI YETKİLENDİRME ----------
-current_username = str(st.session_state.get('username', '')).strip().lower()
-user_data = st.session_state.get('user', {})
-user_email = str(user_data.get('email', '')).strip().lower()
+user_data = st.session_state.get('user', {}) or {}
+if not isinstance(user_data, dict):
+    user_data = {}
 user_role = str(user_data.get('role', '')).strip()
 
-is_editor_authorized = (
-    user_role == 'Sistem Yöneticisi' or 
-    is_authorized_trial_email(current_username) or 
-    is_authorized_trial_email(user_email)
-)
-
-from utils.role_manager import filter_authorized_plants as _flt_auth_plants
-_UPLOAD_COMMIT_ROLES = {
-    'Sistem Yöneticisi',
-    'Enerji Santralleri Genel Müdür Yardımcısı',
-    'Santraller İşletme Müdürü',
-    'Santraller İş Zekası ve Bölge Müdürü',
-    'Santraller Elektrik Altyapı ve Bölge Müdürü',
-    'Santral Yöneticisi',
-    'Mühendis',
-    'Şef Teknisyen',
-    'Saha Teknisyeni',
-    'Teknisyen',
-    'Operatör',
-}
-can_commit_active_plant = bool(
-    is_editor_authorized
-    or (
-        user_role in _UPLOAD_COMMIT_ROLES
-        and active_plant in _flt_auth_plants([active_plant], role=user_role, user_plant=user_data.get('plant', ''))
-    )
-)
+# Tek gerçek kaynak (SSOT): rol + saha yetkisi. Deneme alıcı listesi yetki kararına dahil edilmez.
+can_commit_active_plant = _upload_commit_authorized(user_role, active_plant, user_data)
+is_editor_authorized = can_commit_active_plant
 
 # ---------- SAYFA İÇİ SEKMELER (LAZY NAVİGASYON) ----------
-if is_editor_authorized:
+if can_commit_active_plant:
     yukleme_tab_options = [
         "📊 Tüm Santraller Veri Matrisi",
         "📥 Veri Yükleme & Saha Özeti",
@@ -358,37 +370,46 @@ elif active_yukleme_tab == "📥 Veri Yükleme & Saha Özeti":
     _gap_done_msg = st.session_state.pop('gap_filled_msg_last', None)
     if _gap_done_msg:
         st.success(_gap_done_msg)
-    if st.button("🧮 Kayıp Enerjileri Yeniden Hesapla (kısa-süre enterpolasyonu dahil)", key=f"recalc_loss_{safe_plant}"):
-        _df_ev_rc = st.session_state.get('df_event')
-        _df_sc_rc = st.session_state.get('df_scada')
-        _pc_m_rc = st.session_state.get('pc_mapping', {}) or {}
-        _pc_c_rc = st.session_state.get('pc_curves', {}) or {}
-        if _df_ev_rc is None or _df_ev_rc.empty:
-            st.warning("Event Log yok — önce olay verisi yükleyin.")
-        elif _df_sc_rc is None or _df_sc_rc.empty:
-            st.warning("SCADA yok — enterpolasyon komşu SCADA ister; önce SCADA yükleyin.")
-        elif not _pc_m_rc or not _pc_c_rc:
-            st.warning("Güç eğrisi eşleşmesi yok — önce Power Curve Master yükleyin/eşleştirin.")
+    if st.button(
+        "🧮 Kayıp Enerjileri Yeniden Hesapla (kısa-süre enterpolasyonu dahil)",
+        key=f"recalc_loss_{safe_plant}",
+        disabled=not can_commit_active_plant,
+    ):
+        if not can_commit_active_plant:
+            st.error("Bu işlem için yazma yetkiniz yok.")
         else:
-            with st.spinner("Kayıplar yeniden hesaplanıyor..."):
-                try:
-                    from calculators.losses import calculate_event_losses
-                    from services.ingestion_service import save_parquet_atomic
-                    _meta_all_rc = st.session_state.get('turbine_metadata', {}) or {}
-                    _pmeta_rc = _meta_all_rc.get(active_plant, {}) or {}
-                    _out = calculate_event_losses(
-                        _df_ev_rc, _df_sc_rc, _pc_m_rc, _pc_c_rc,
-                        use_density=st.session_state.get('use_air_density_correction', True),
-                        turbine_meta=_pmeta_rc,
-                    )
-                    save_parquet_atomic(_out, event_path)
-                    st.session_state['df_event'] = _out
-                    _clear_upload_caches()
-                    _n_int = int((_out['Veri Durumu'] == 'Kısa Süre (Enterpolasyon)').sum()) if 'Veri Durumu' in _out.columns else 0
-                    st.success(f"✅ {_n_int} kısa olaya enterpolasyon kaybı yazıldı; {len(_out):,} olay yeniden hesaplandı.")
-                    st.rerun()
-                except Exception as _ex_rc:
-                    st.error(f"Yeniden hesaplama başarısız: {_ex_rc}")
+            _df_ev_rc = st.session_state.get('df_event')
+            _df_sc_rc = st.session_state.get('df_scada')
+            _pc_m_rc = st.session_state.get('pc_mapping', {}) or {}
+            _pc_c_rc = st.session_state.get('pc_curves', {}) or {}
+            if _df_ev_rc is None or _df_ev_rc.empty:
+                st.warning("Event Log yok — önce olay verisi yükleyin.")
+            elif _df_sc_rc is None or _df_sc_rc.empty:
+                st.warning("SCADA yok — enterpolasyon komşu SCADA ister; önce SCADA yükleyin.")
+            elif not _pc_m_rc or not _pc_c_rc:
+                st.warning("Güç eğrisi eşleşmesi yok — önce Power Curve Master yükleyin/eşleştirin.")
+            else:
+                with st.spinner("Kayıplar yeniden hesaplanıyor..."):
+                    try:
+                        from calculators.losses import calculate_event_losses
+                        from services.ingestion_service import save_parquet_atomic
+                        _meta_all_rc = st.session_state.get('turbine_metadata', {}) or {}
+                        _pmeta_rc = _meta_all_rc.get(active_plant, {}) or {}
+                        _out = calculate_event_losses(
+                            _df_ev_rc, _df_sc_rc, _pc_m_rc, _pc_c_rc,
+                            use_density=st.session_state.get('use_air_density_correction', True),
+                            turbine_meta=_pmeta_rc,
+                        )
+                        if not can_commit_active_plant:
+                            raise PermissionError("Bu santral için yazma yetkiniz yok.")
+                        save_parquet_atomic(_out, event_path)
+                        st.session_state['df_event'] = _out
+                        _clear_upload_caches()
+                        _n_int = int((_out['Veri Durumu'] == 'Kısa Süre (Enterpolasyon)').sum()) if 'Veri Durumu' in _out.columns else 0
+                        st.success(f"✅ {_n_int} kısa olaya enterpolasyon kaybı yazıldı; {len(_out):,} olay yeniden hesaplandı.")
+                        st.rerun()
+                    except Exception as _ex_rc:
+                        st.error(f"Yeniden hesaplama başarısız: {_ex_rc}")
     if st.button("🔍 Eksik Satırları Tara", key=f"gap_scan_{safe_plant}"):
         with st.spinner("Zaman ızgarası taranıyor..."):
             from services.ingestion_service import find_missing_scada_slots, find_gap_intervals
@@ -461,7 +482,7 @@ elif active_yukleme_tab == "📥 Veri Yükleme & Saha Özeti":
                     _disp['gap_start'] = pd.to_datetime(_disp['gap_start']).dt.strftime('%d.%m.%Y %H:%M')
                     _disp['gap_end'] = pd.to_datetime(_disp['gap_end']).dt.strftime('%d.%m.%Y %H:%M')
                     st.dataframe(_disp, width="stretch", hide_index=True)
-            if is_editor_authorized:
+            if can_commit_active_plant:
                 if not st.session_state.get('gap_fill_armed'):
                     if st.button("⚠️ Eksik Satırları Arıza Olarak Doldur (Alarm=600)", key=f"gap_arm_{safe_plant}", type="primary"):
                         st.session_state['gap_fill_armed'] = True
@@ -471,45 +492,51 @@ elif active_yukleme_tab == "📥 Veri Yükleme & Saha Özeti":
                     cc1, cc2 = st.columns(2)
                     with cc1:
                         if st.button("✅ Onayla ve Doldur", key=f"gap_fill_go_{safe_plant}", type="primary"):
-                            with st.spinner("Satırlar dolduruluyor ve önbellekler tazeleniyor..."):
-                                import shutil
-                                import datetime as _dt
-                                from services.ingestion_service import (
-                                    fill_missing_scada_rows, find_missing_scada_slots,
-                                    save_parquet_atomic, invalidate_plant_daily_caches,
-                                )
-                                df_cur = st.session_state.get('df_scada')
-                                df_filled, n_added = fill_missing_scada_rows(df_cur)
-                                if n_added > 0:
-                                    from config.data_paths import backups_dir as _dp_yedek0
-                                    _dp_yedek0(active_plant, mkdir=True)
-                                    bak = str(_dp_yedek0(active_plant) / f"scada_backup_gapfill_{_dt.datetime.now().strftime('%Y%m%d_%H%M%S')}.parquet")
-                                    shutil.copyfile(scada_path, bak)
-                                    save_parquet_atomic(df_filled, scada_path)
-                                    st.session_state['df_scada'] = df_filled
-                                    st.session_state.pop('df_scada_recent', None)
-                                    st.session_state['gap_report'] = find_missing_scada_slots(df_filled)
-                                    st.session_state['gap_intervals'] = pd.DataFrame()
-                                    st.session_state['gap_confirmed'] = None
-                                    st.session_state['gap_conf_total'] = None
-                                    invalidate_plant_daily_caches(active_plant)
-                                    getattr(load_parquet_cached, 'clear', lambda: None)()
-                                    try:
-                                        st.cache_data.clear()
-                                    except Exception as e:
-                                        logger.debug("sessiz gecildi [Exception/gec] <modul>: %s", e)
-                                    try:
-                                        from data_processor import get_or_load_daily_summary
-                                        get_or_load_daily_summary.clear()
-                                    except Exception as e:
-                                        logger.debug("sessiz gecildi [Exception/gec] <modul>: %s", e)
-                                    st.session_state['gap_filled_msg_last'] = (
-                                        f"✅ {n_added:,} eksik satır arıza olarak dolduruldu (yedek: {bak}). Günlük özet yeniden üretilecek."
-                                    )
-                                else:
-                                    st.session_state['gap_filled_msg_last'] = "ℹ️ Doldurulacak satır bulunamadı."
+                            if not can_commit_active_plant:
+                                st.error("Bu işlem için yazma yetkiniz yok.")
                                 st.session_state['gap_fill_armed'] = False
-                                st.rerun()
+                            else:
+                                with st.spinner("Satırlar dolduruluyor ve önbellekler tazeleniyor..."):
+                                    import shutil
+                                    import datetime as _dt
+                                    from services.ingestion_service import (
+                                        fill_missing_scada_rows, find_missing_scada_slots,
+                                        save_parquet_atomic, invalidate_plant_daily_caches,
+                                    )
+                                    df_cur = st.session_state.get('df_scada')
+                                    df_filled, n_added = fill_missing_scada_rows(df_cur)
+                                    if n_added > 0:
+                                        from config.data_paths import backups_dir as _dp_yedek0
+                                        _dp_yedek0(active_plant, mkdir=True)
+                                        bak = str(_dp_yedek0(active_plant) / f"scada_backup_gapfill_{_dt.datetime.now().strftime('%Y%m%d_%H%M%S')}.parquet")
+                                        shutil.copyfile(scada_path, bak)
+                                        if not can_commit_active_plant:
+                                            raise PermissionError("Bu santral için yazma yetkiniz yok.")
+                                        save_parquet_atomic(df_filled, scada_path)
+                                        st.session_state['df_scada'] = df_filled
+                                        st.session_state.pop('df_scada_recent', None)
+                                        st.session_state['gap_report'] = find_missing_scada_slots(df_filled)
+                                        st.session_state['gap_intervals'] = pd.DataFrame()
+                                        st.session_state['gap_confirmed'] = None
+                                        st.session_state['gap_conf_total'] = None
+                                        invalidate_plant_daily_caches(active_plant)
+                                        getattr(load_parquet_cached, 'clear', lambda: None)()
+                                        try:
+                                            st.cache_data.clear()
+                                        except Exception as e:
+                                            logger.debug("sessiz gecildi [Exception/gec] <modul>: %s", e)
+                                        try:
+                                            from data_processor import get_or_load_daily_summary
+                                            get_or_load_daily_summary.clear()
+                                        except Exception as e:
+                                            logger.debug("sessiz gecildi [Exception/gec] <modul>: %s", e)
+                                        st.session_state['gap_filled_msg_last'] = (
+                                            f"✅ {n_added:,} eksik satır arıza olarak dolduruldu (yedek: {bak}). Günlük özet yeniden üretilecek."
+                                        )
+                                    else:
+                                        st.session_state['gap_filled_msg_last'] = "ℹ️ Doldurulacak satır bulunamadı."
+                                    st.session_state['gap_fill_armed'] = False
+                                    st.rerun()
                     with cc2:
                         if st.button("Vazgeç", key=f"gap_fill_cancel_{safe_plant}"):
                             st.session_state['gap_fill_armed'] = False

@@ -35,18 +35,53 @@ def _align_df_columns(cur: pd.DataFrame, cols: List[str]) -> pd.DataFrame:
     return df[cols]
 
 
-def build_excel_template(entity_type: str, include_existing: bool = True, db_path: Optional[str] = None) -> bytes:
-    """Seçili varlık türü için hazır Excel şablonu (isteğe bağlı mevcut kayıtlarla) üretir."""
+def _filter_df_allowed_plants(df: pd.DataFrame, allowed_plants: Optional[List[str]]) -> pd.DataFrame:
+    """`allowed_plants` verilmişse satırları yalnızca yetkili `plant_id`'lere indirger.
+
+    Boş liste (kısıtlı kullanıcının hiç yetkili sahası yok) → satırsız çerçeve döner;
+    mevcut veri doldurulmaz, yalnızca başlık şablonu üretilir.
+    """
+    if df is None or getattr(df, "empty", True):
+        return df
+    if allowed_plants is None:
+        return df
+    allowed = {str(p).strip() for p in allowed_plants if str(p).strip()}
+    if not allowed or "plant_id" not in df.columns:
+        return df.iloc[0:0].copy()
+    mask = df["plant_id"].astype(str).str.strip().isin(allowed)
+    return df[mask].copy()
+
+
+def _row_plant_allowed(rec: Dict[str, Any], allowed_set: set) -> bool:
+    """İçe aktarma satırının plant_id'si yetkili kümede mi (fail-closed)."""
+    pid = str(rec.get("plant_id") or "").strip()
+    return bool(pid and pid in allowed_set)
+
+
+def build_excel_template(
+    entity_type: str,
+    include_existing: bool = True,
+    db_path: Optional[str] = None,
+    allowed_plants: Optional[List[str]] = None,
+) -> bytes:
+    """Seçili varlık türü için hazır Excel şablonu (isteğe bağlı mevcut kayıtlarla) üretir.
+
+    `allowed_plants` verilmişse (kısıtlı kullanıcı) mevcut veri yalnızca bu santrallerle
+    süzülür; PII/varlık satırları başka sahaya sızmaz. `None` yalnızca tüm-saha yetkili
+    çağrılar içindir.
+    """
     cols = TEMPLATE_COLUMNS[entity_type]
     df = pd.DataFrame(columns=cols)
     if include_existing:
         if entity_type == "🌳 Hiyerarşik Varlık / Alt Ekipmanlar":
-            cur = repo.list_assets(db_path=db_path)
-            if not cur.empty:
-                id_to_code = dict(zip(cur["asset_id"], cur["asset_code"]))
-                cur = cur.copy()
+            cur_all = repo.list_assets(db_path=db_path)
+            if cur_all is not None and not cur_all.empty:
+                id_to_code = dict(zip(cur_all["asset_id"], cur_all["asset_code"]))
+                cur = cur_all.copy()
                 cur["parent_asset_code"] = cur["parent_asset_id"].map(lambda x: id_to_code.get(x, ""))
-                df = _align_df_columns(cur, cols)
+                cur = _filter_df_allowed_plants(cur, allowed_plants)
+                if not cur.empty:
+                    df = _align_df_columns(cur, cols)
         else:
             loaders = {
                 "Santraller": repo.list_plants,
@@ -56,7 +91,8 @@ def build_excel_template(entity_type: str, include_existing: bool = True, db_pat
                 "Personel": repo.list_personnel,
             }
             cur = loaders[entity_type](db_path=db_path)
-            if not cur.empty:
+            cur = _filter_df_allowed_plants(cur, allowed_plants)
+            if cur is not None and not cur.empty:
                 df = _align_df_columns(cur, cols)
     buf = io.BytesIO()
     with pd.ExcelWriter(buf, engine="openpyxl") as writer:
@@ -64,11 +100,24 @@ def build_excel_template(entity_type: str, include_existing: bool = True, db_pat
     return buf.getvalue()
 
 
-def import_excel_bulk(entity_type: str, file_bytes: bytes, username: str = "sistem", db_path: Optional[str] = None) -> Tuple[int, List[str]]:
+# Raporlarda kullanılan geriye dönük isim takma adı
+build_master_excel_template = build_excel_template
+
+
+def import_excel_bulk(
+    entity_type: str,
+    file_bytes: bytes,
+    username: str = "sistem",
+    db_path: Optional[str] = None,
+    allowed_plants: Optional[List[str]] = None,
+) -> Tuple[int, List[str]]:
     """Excel şablonundan toplu upsert yapar; (başarılı_sayı, hata_listesi) döner."""
     df = pd.read_excel(io.BytesIO(file_bytes))
     ok_count = 0
     errors: List[str] = []
+    allowed_set = None
+    if allowed_plants is not None:
+        allowed_set = {str(p).strip() for p in allowed_plants if str(p).strip()}
 
     if entity_type == "🌳 Hiyerarşik Varlık / Alt Ekipmanlar":
         rows_data = [
@@ -78,6 +127,8 @@ def import_excel_bulk(entity_type: str, file_bytes: bytes, username: str = "sist
         for idx, rec in rows_data:
             try:
                 pid = str(rec.get("plant_id") or "").strip()
+                if allowed_set is not None and not _row_plant_allowed(rec, allowed_set):
+                    raise PermissionError(f"'{pid or '(boş)'}' santrali için yetkiniz yok.")
                 pcode = str(rec.get("parent_asset_code") or "").strip()
                 parent_id = ""
                 if pcode:
@@ -103,6 +154,9 @@ def import_excel_bulk(entity_type: str, file_bytes: bytes, username: str = "sist
     for idx, row in df.iterrows():
         rec = {k: ("" if pd.isna(v) else v) for k, v in row.to_dict().items()}
         try:
+            if allowed_set is not None and not _row_plant_allowed(rec, allowed_set):
+                pid = str(rec.get("plant_id") or "").strip()
+                raise PermissionError(f"'{pid or '(boş)'}' santrali için yetkiniz yok.")
             fn(rec, username=username, db_path=db_path)
             ok_count += 1
         except Exception as exc:
