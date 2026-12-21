@@ -228,6 +228,28 @@ def test_perf_grid_content_signature_changes_when_content_changes():
     assert tpg._df_content_sig(df_nat, time_col="Date") == (1, None, None, 1, 1.0)
 
 
+def test_perf_grid_content_signature_accepts_list_columns():
+    # Regresyon (21.12.2026 Bandirma): ctx.power_col resolve_columns() nedeniyle
+    # liste[] gelir; "power_col in df.columns" hash hatasi vermemeli, liste
+    # sekli string haliyle ayni imzayi uretmeli.
+    df = pd.DataFrame(
+        {
+            "Turbine": ["WTG01", "WTG02"],
+            "PCTimeStamp": pd.to_datetime(["2026-11-01", "2026-11-02"]),
+            "ActivePower_kW": [100.0, 200.0],
+        }
+    )
+    s_str = tpg._df_content_sig(df, time_col="PCTimeStamp", power_col="ActivePower_kW")
+    s_list = tpg._df_content_sig(df, time_col=["PCTimeStamp"], power_col=["ActivePower_kW"])
+    assert s_str == s_list
+    assert s_str[4] == pytest.approx(300.0)
+    # Bos/uygunsiz liste ve None guvenli (p_col fallback'i bozulmaz)
+    assert tpg._df_content_sig(df, time_col=[], power_col=[]) == tpg._df_content_sig(df, time_col=None, power_col=None)
+    assert tpg._single_col_name(["", "ActivePower_kW"]) == "ActivePower_kW"
+    assert tpg._single_col_name(None) is None
+    assert tpg._single_col_name([]) is None
+
+
 def test_perf_grid_source_uses_content_signature_not_memory_id():
     src = (KOK / "views/components/tab_perf_grid.py").read_text(encoding="utf-8")
     assert "id(df_daily)" not in src

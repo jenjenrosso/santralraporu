@@ -41,15 +41,36 @@ def _get_turbine_rated_mw(t_code, pc_mapping, pc_curves, default_mw=3.45, plant_
 from domain.tab_context import PerformanceTabContext
 
 
+def _single_col_name(col):
+    """Kolon adayını tek kolon adına indirger (resolver liste[] döndürebilir).
+
+    `utils.column_resolver.resolve_columns()` `power` gibi alanlari liste döndürür
+    (örn. `['ActivePower_kW']`) ve `ctx.power_col` bu liste ile gelir. Imza
+    fonksiyonu `col in df.columns` kontrolu tek string bekler; liste dogrudan
+    kontrol edilirse pandas Index hash'i `TypeError: unhashable type: 'list'`
+    ile patlar (Bandirma WPP, 21.12.2026). Liste/tuple'dan ilk dolu stringi
+    secer; string'i aynen dondurur; bos/uygunsiz turde None doner.
+    """
+    if isinstance(col, (list, tuple)):
+        for c in col:
+            if isinstance(c, str) and c:
+                return c
+        return None
+    return col if isinstance(col, str) and col else None
+
+
 def _df_content_sig(df, time_col=None, power_col=None):
     """Önbellek imzası için bellek adresinden bağımsız içerik özeti.
 
     (satır sayısı, zaman min, zaman max, türbin sayısı, toplam güç) döndürür.
     `id(df)` yerine kullanılır: aynı içerikli yeni DataFrame aynı imzayı verir,
     içerik değiştiğinde (satır/zaman/türbin/güç) imza değişir.
+    `time_col`/`power_col` liste olarak gelirse ilk kolon adi kullanilir.
     """
     if df is None or getattr(df, "empty", True):
         return (0, None, None, 0, 0.0)
+    time_col = _single_col_name(time_col)
+    power_col = _single_col_name(power_col)
     try:
         n = int(len(df))
     except Exception:
