@@ -24,7 +24,10 @@ _METEO_HTTP_TIMEOUT = (3, 6)  # (connect_s, read_s)
 
 def _load_meteo_cache_df(cache_path: str) -> pd.DataFrame:
     """open_meteo_cache.parquet dosyasını mtime imzalı bellek önbelleğinden okur."""
-    empty_cols = ['Plant', 'PCTimeStamp', 'WindSpeed', 'Temperature', 'WindDirection']
+    empty_cols = [
+        'Plant', 'PCTimeStamp', 'WindSpeed', 'Temperature', 'WindDirection',
+        'ShortwaveRadiation', 'CloudCover', 'RelativeHumidity',
+    ]
     if not cache_path or not os.path.exists(cache_path):
         df_e = pd.DataFrame(columns=empty_cols)
         df_e['PCTimeStamp'] = pd.to_datetime(df_e['PCTimeStamp'])
@@ -42,8 +45,9 @@ def _load_meteo_cache_df(cache_path: str) -> pd.DataFrame:
         df_cache = pd.read_parquet(cache_path, use_threads=False)
         if not pd.api.types.is_datetime64_any_dtype(df_cache['PCTimeStamp']):
             df_cache['PCTimeStamp'] = pd.to_datetime(df_cache['PCTimeStamp'])
-        if 'WindDirection' not in df_cache.columns:
-            df_cache['WindDirection'] = np.nan
+        for opt_col in ('WindDirection', 'ShortwaveRadiation', 'CloudCover', 'RelativeHumidity'):
+            if opt_col not in df_cache.columns:
+                df_cache[opt_col] = np.nan
         if sig is not None:
             _METEO_PARQUET_CACHE[abs_p] = (sig, df_cache)
         return df_cache
@@ -69,8 +73,14 @@ def get_open_meteo_data(plant_name, lat, lon, start_time, end_time, allow_networ
     expected_hours = pd.date_range(start_hour, end_hour, freq='h')
 
     plant_cache = df_cache[df_cache['Plant'] == plant_name]
+    _extra_cols = ('ShortwaveRadiation', 'CloudCover', 'RelativeHumidity')
     if not plant_cache.empty:
-        cached_hours = set(plant_cache['PCTimeStamp'].dt.floor('h'))
+        _has_all_extra = all(c in plant_cache.columns for c in _extra_cols)
+        if _has_all_extra:
+            _valid_extra = plant_cache[list(_extra_cols)].notna().all(axis=1)
+            cached_hours = set(plant_cache.loc[_valid_extra, 'PCTimeStamp'].dt.floor('h'))
+        else:
+            cached_hours = set()
     else:
         cached_hours = set()
 
@@ -85,7 +95,13 @@ def get_open_meteo_data(plant_name, lat, lon, start_time, end_time, allow_networ
         last_try = _METEO_FETCH_COOLDOWN.get(cool_key, 0.0)
         if (now_mono - last_try) >= _METEO_COOLDOWN_SEC:
             _METEO_FETCH_COOLDOWN[cool_key] = now_mono
-            url = f"https://archive-api.open-meteo.com/v1/archive?latitude={lat}&longitude={lon}&start_date={min_date}&end_date={max_date}&hourly=wind_speed_100m,temperature_2m,wind_direction_100m&wind_speed_unit=ms&timezone=auto"
+            url = (
+                f"https://archive-api.open-meteo.com/v1/archive?latitude={lat}&longitude={lon}"
+                f"&start_date={min_date}&end_date={max_date}"
+                f"&hourly=wind_speed_100m,temperature_2m,wind_direction_100m,"
+                f"shortwave_radiation,cloud_cover,relative_humidity_2m"
+                f"&wind_speed_unit=ms&timezone=auto"
+            )
             try:
                 from config.settings import settings
                 ssl_verify = getattr(settings, "ssl_verify", True)
@@ -95,17 +111,22 @@ def get_open_meteo_data(plant_name, lat, lon, start_time, end_time, allow_networ
                 resp = requests.get(url, timeout=_METEO_HTTP_TIMEOUT, verify=ssl_verify)
                 if resp.status_code == 200:
                     data = resp.json()
-                    times = pd.to_datetime(data['hourly']['time'])
-                    ws = data['hourly'].get('wind_speed_100m', [])
-                    temp = data['hourly'].get('temperature_2m', [])
-                    wdir = data['hourly'].get('wind_direction_100m', [])
+                    hourly = data.get('hourly') or {}
+                    times = pd.to_datetime(hourly.get('time', []))
+                    n_t = len(times)
+                    def _hcol(key):
+                        vals = hourly.get(key)
+                        return vals if vals is not None and len(vals) == n_t else [np.nan] * n_t
 
                     new_df = pd.DataFrame({
                         'Plant': plant_name,
                         'PCTimeStamp': times,
-                        'WindSpeed': ws,
-                        'Temperature': temp,
-                        'WindDirection': wdir
+                        'WindSpeed': _hcol('wind_speed_100m'),
+                        'Temperature': _hcol('temperature_2m'),
+                        'WindDirection': _hcol('wind_direction_100m'),
+                        'ShortwaveRadiation': _hcol('shortwave_radiation'),
+                        'CloudCover': _hcol('cloud_cover'),
+                        'RelativeHumidity': _hcol('relative_humidity_2m'),
                     })
                     df_cache = pd.concat([df_cache, new_df]).drop_duplicates(subset=['Plant', 'PCTimeStamp'], keep='last').reset_index(drop=True)
                     os.makedirs(os.path.dirname(cache_path), exist_ok=True)
@@ -131,6 +152,9 @@ def get_open_meteo_data(plant_name, lat, lon, start_time, end_time, allow_networ
     res = res.reindex(combined_idx)
     res['WindSpeed'] = pd.to_numeric(res['WindSpeed'], errors='coerce').interpolate(method='linear')
     res['Temperature'] = pd.to_numeric(res['Temperature'], errors='coerce').interpolate(method='linear')
+    for _ext_col in ('ShortwaveRadiation', 'CloudCover', 'RelativeHumidity'):
+        if _ext_col in res.columns:
+            res[_ext_col] = pd.to_numeric(res[_ext_col], errors='coerce').interpolate(method='linear')
     if 'WindDirection' in res.columns:
         w_dir_series = pd.to_numeric(res['WindDirection'], errors='coerce')
         rad = np.radians(w_dir_series)
