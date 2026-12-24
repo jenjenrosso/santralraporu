@@ -508,3 +508,102 @@ def test_manual_refresh_button_uses_days_7_and_clears_cache_before_fetch():
     assert block.index("fetch_advanced_weather_forecast.clear()") < block.index("force_refresh=True"), (
         "Önbellek temizliği çekimden önce yapılmalı"
     )
+
+
+def test_daemon_singleton_lock_blocks_duplicate_and_reclaims_dead_pid(tmp_path, monkeypatch):
+    import json
+    import os
+    from services import forecast_snapshot_service as fss
+
+    pid_file = tmp_path / "forecast_snapshot_daemon.pid"
+
+    # 1) Ölü PID varsa otomatik devralmalı
+    pid_file.write_text(json.dumps({"pid": 999999, "started_at": "2026-12-24T09:00:00"}), encoding="utf-8")
+    monkeypatch.setattr(fss, "_is_pid_running", lambda p: False)
+    acquired, active = fss._acquire_daemon_singleton_lock(pid_file)
+    assert acquired is True
+    assert active is None
+    assert fss._read_daemon_pid(pid_file) == os.getpid()
+
+    # 2) Başka bir canlı PID sahibi varsa ikinci örnek reddedilmeli
+    pid_file.write_text(json.dumps({"pid": 424242, "started_at": "2026-12-24T09:00:00"}), encoding="utf-8")
+    monkeypatch.setattr(fss, "_is_pid_running", lambda p: int(p) == 424242)
+    acquired2, active2 = fss._acquire_daemon_singleton_lock(pid_file)
+    assert acquired2 is False
+    assert active2 == 424242
+
+    # 3) Kendi PID'imiz temizlenebilmeli (başkasınınkini silmemeli)
+    fss._release_daemon_singleton_lock(pid_file)
+    assert pid_file.exists()  # 424242'ye ait olduğu için silinmemeli
+    pid_file.write_text(json.dumps({"pid": os.getpid()}), encoding="utf-8")
+    fss._release_daemon_singleton_lock(pid_file)
+    assert not pid_file.exists()
+
+
+def test_forecast_service_429_blocks_stale_fallback_for_snapshot(tmp_path, monkeypatch):
+    import os
+    import time as _time
+    import pandas as pd
+    from services import forecast_service as fs
+
+    cache_path = tmp_path / "advanced_forecast_cache_40.06_26.77.parquet"
+    df_stale = pd.DataFrame({
+        "time": pd.date_range("2026-12-20 00:00", periods=168, freq="h"),
+        "wind_speed_100m": [7.5] * 168,
+        "wind_direction_100m": [180.0] * 168,
+        "temperature_2m": [10.0] * 168,
+        "surface_pressure": [1013.0] * 168,
+        "air_density": [1.225] * 168,
+    })
+    df_stale.to_parquet(cache_path, index=False)
+    old_ts = _time.time() - (4 * 86400)  # 4 gün önce (bayat)
+    os.utime(cache_path, (old_ts, old_ts))
+
+    monkeypatch.setattr(fs, "get_forecast_cache_path", lambda lat, lon: str(cache_path))
+
+    class _Resp429:
+        status_code = 429
+
+    monkeypatch.setattr(fs.requests.Session, "get", lambda self, *a, **kw: _Resp429())
+
+    # Snapshot yolu (allow_stale_fallback=False): 429 sonrası bayat diski OK gibi döndürmemeli!
+    df_snap = fs.fetch_advanced_weather_forecast(40.06, 26.77, days=7, force_refresh=True, allow_stale_fallback=False)
+    assert df_snap.empty
+
+    # UI yolu (varsayılan allow_stale_fallback=True): kullanıcıya bayat diski uyarı ile gösterebilmeli
+    df_ui = fs.fetch_advanced_weather_forecast(40.06, 26.77, days=7, force_refresh=True, allow_stale_fallback=True)
+    assert not df_ui.empty
+
+
+def test_solar_forecast_429_blocks_stale_fallback_for_snapshot(tmp_path, monkeypatch):
+    import os
+    import time as _time
+    import pandas as pd
+    from services import solar_forecast_service as sfs
+
+    cache_path = tmp_path / "saros_ges_forecast_cache_d7_t30_mos1.parquet"
+    df_stale = pd.DataFrame({
+        "Timestamp": pd.date_range("2026-12-20 00:00", periods=168, freq="h"),
+        "gti_wm2": [300.0] * 168,
+        "ghi_wm2": [250.0] * 168,
+        "cloud_pct": [10.0] * 168,
+        "temp_c": [12.0] * 168,
+        "ges_pot_mw": [40.0] * 168,
+    })
+    df_stale.to_parquet(cache_path, index=False)
+    old_ts = _time.time() - (4 * 86400)
+    os.utime(cache_path, (old_ts, old_ts))
+
+    monkeypatch.setattr(sfs, "_saros_ges_cache_path", lambda days, tilt, mos: str(cache_path))
+    monkeypatch.setattr(sfs, "calibrate_saros_ges_pr_cached", lambda **kw: {"pr": 0.84, "calibrated": False, "sample_hours": 0, "mae_mw": None, "note": "test"})
+    monkeypatch.setattr(sfs, "_fetch_open_meteo_gti_single", lambda *a, **kw: (_ for _ in ()).throw(RuntimeError("HTTP 429")))
+
+    # Snapshot yolu (allow_stale_fallback=False): 429'da bayat GES önbelleğini döndürmemeli
+    df_snap, cal_snap = sfs.fetch_saros_ges_forecast(days=7, tilt_deg=30.0, apply_snapshot_mos=True, force_refresh=True, allow_stale_fallback=False)
+    assert df_snap.empty
+    assert cal_snap.get("error_reason")
+
+    # UI yolu (allow_stale_fallback=True): bayat diski fallback olarak döndürebilmeli
+    df_ui, cal_ui = sfs.fetch_saros_ges_forecast(days=7, tilt_deg=30.0, apply_snapshot_mos=True, force_refresh=True, allow_stale_fallback=True)
+    assert not df_ui.empty
+    assert cal_ui.get("cache_fallback") is True

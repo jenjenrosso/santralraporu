@@ -972,6 +972,7 @@ def fetch_saros_ges_forecast(
     tilt_deg: float = DEFAULT_TILT_DEG,
     apply_snapshot_mos: bool = True,
     force_refresh: bool = False,
+    allow_stale_fallback: bool = True,
 ) -> Tuple[pd.DataFrame, Dict[str, object]]:
     """DM-1 (Tali TM) + DM-2..5 (Ana Trafo) için 1–7 günlük saatlik GES potansiyel tahminini döner.
 
@@ -1033,7 +1034,7 @@ def fetch_saros_ges_forecast(
                 age_sec = max(0.0, _time.time() - os.path.getmtime(_cp))
                 fresh = age_sec < _SAROS_GES_DISK_CACHE_TTL_SEC
                 before_slot = _is_before_ges_slot()
-                if (not fresh) and (not before_slot):
+                if (not fresh) and (not (allow_stale_fallback and before_slot)):
                     continue
                 df_fresh = pd.read_parquet(_cp)
                 if df_fresh is None or df_fresh.empty or "Timestamp" not in df_fresh.columns:
@@ -1099,9 +1100,12 @@ def fetch_saros_ges_forecast(
         err_reason = str(exc)
         logger.warning("Saros GES Open-Meteo tahmini çekilemedi, disk önbelleği deneniyor: %s", exc)
 
-    # 4) Canlı çekim başarısızsa kalıcı disk önbelleğinden kurtar
-    df_fb, ts_str, age_min = _read_ges_disk_cache(req_days, tilt_val, apply_snapshot_mos)
+    # 4) Canlı çekim başarısızsa kalıcı disk önbelleğinden kurtar (yalnızca izinliyse)
     cal["error_reason"] = err_reason
+    if not allow_stale_fallback:
+        logger.warning("Saros GES bayat disk önbelleği yedeği devre dışı (allow_stale_fallback=False); boş dönülüyor: %s", err_reason)
+        return pd.DataFrame(), cal
+    df_fb, ts_str, age_min = _read_ges_disk_cache(req_days, tilt_val, apply_snapshot_mos)
     if not df_fb.empty:
         cal["from_cache"] = True
         cal["cache_fallback"] = True

@@ -102,6 +102,7 @@ def fetch_advanced_weather_forecast(
     lon: float,
     days: int = 7,
     force_refresh: bool = False,
+    allow_stale_fallback: bool = True,
 ) -> pd.DataFrame:
     """
     Fetches comprehensive multi-height hourly meteorological forecast from Open-Meteo API:
@@ -152,7 +153,7 @@ def fetch_advanced_weather_forecast(
         return pd.DataFrame()
 
     # 1) Kota kilidi: force_refresh=False iken disk önbelleği 24 saatten tazeyse
-    #    ya da henüz 09:30 olmadıysa Open-Meteo'ya hiç çıkma.
+    #    ya da henüz 09:30 olmadıysa (UI koruma modunda) Open-Meteo'ya hiç çıkma.
     if (not force_refresh) and os.path.exists(cache_file):
         try:
             _age_sec = _time.time() - os.path.getmtime(cache_file)
@@ -160,7 +161,7 @@ def fetch_advanced_weather_forecast(
             _before_slot = _now_dt < _now_dt.replace(
                 hour=_FORECAST_SLOT_HOUR, minute=_FORECAST_SLOT_MINUTE, second=0, microsecond=0
             )
-            if (_age_sec < _FORECAST_DISK_CACHE_TTL_SEC) or _before_slot:
+            if (_age_sec < _FORECAST_DISK_CACHE_TTL_SEC) or (allow_stale_fallback and _before_slot):
                 _fresh = _read_disk_cache()
                 if not _fresh.empty:
                     return _slice_forecast_days(_fresh, req_days)
@@ -234,12 +235,18 @@ def fetch_advanced_weather_forecast(
         else:
             logger.warning("Open-Meteo HTTP %s yanıtı döndürdü", resp.status_code)
             _reason = "Open-Meteo günlük API istek limiti doldu" if resp.status_code == 429 else f"Open-Meteo HTTP {resp.status_code} yanıtı verdi"
+            if not allow_stale_fallback:
+                logger.warning("Bayat disk önbelleği yedeği devre dışı (allow_stale_fallback=False); boş dönülüyor: %s", _reason)
+                return pd.DataFrame()
             _cached_df = _read_disk_cache(f"⚠️ {_reason}; veriler son kayıtlı disk önbelleğinden gösterilmektedir.")
             if not _cached_df.empty:
                 return _slice_forecast_days(_cached_df, req_days)
             _emit_ui_notice("error", f"{_reason} ve diskte kayıtlı önbellek bulunamadı.")
     except Exception as e:
         logger.warning("Open-Meteo API çağrısı başarısız, önbellek deneniyor: %s", e)
+        if not allow_stale_fallback:
+            logger.warning("Bayat disk önbelleği yedeği devre dışı (allow_stale_fallback=False); boş dönülüyor.")
+            return pd.DataFrame()
         _cached_df = _read_disk_cache("⚠️ Canlı meteoroloji servisi geçici olarak yanıt vermedi; veriler son başarılı önbellekten gösterilmektedir.")
         if not _cached_df.empty:
             return _slice_forecast_days(_cached_df, req_days)

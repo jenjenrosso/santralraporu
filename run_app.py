@@ -161,29 +161,36 @@ def main() -> None:
         while True:
             if snap_proc is not None and snap_proc.poll() is not None:
                 snap_rc = snap_proc.returncode
-                now_snap = time.monotonic()
-                should_restart, snap_delay, snap_recent = _plan_snapshot_restart(
-                    snap_restart_times, now_snap
-                )
-                if not should_restart or snap_restart_disabled:
-                    snap_restart_disabled = True
+                if snap_rc == 0:
                     print(
-                        f"[run_app] Snapshot daemon sonlandı (rc={snap_rc}); 5 dk içinde "
-                        f"{snap_recent} hızlı çökme — otomatik yeniden başlatma durduruldu! "
-                        f"Lütfen services/forecast_snapshot_service.log dosyasını kontrol edin.",
+                        "[run_app] Snapshot daemon temiz çıkış yaptı (rc=0; tek-örnek kilidi aktif olabilir) — yeniden başlatılmayacak.",
                         flush=True,
                     )
                     snap_proc = None
                 else:
-                    snap_restart_times.append(now_snap)
-                    print(
-                        f"[run_app] Snapshot daemon sonlandı (rc={snap_rc}); "
-                        f"{snap_delay:.0f} sn sonra yeniden başlatılıyor...",
-                        flush=True,
+                    now_snap = time.monotonic()
+                    should_restart, snap_delay, snap_recent = _plan_snapshot_restart(
+                        snap_restart_times, now_snap
                     )
-                    time.sleep(snap_delay)
-                    snap_proc = subprocess.Popen(snapshot_cmd, **kwargs)
-                    print(f"[run_app] Snapshot daemon yeniden başlatıldı PID={snap_proc.pid}", flush=True)
+                    if not should_restart or snap_restart_disabled:
+                        snap_restart_disabled = True
+                        print(
+                            f"[run_app] Snapshot daemon sonlandı (rc={snap_rc}); 5 dk içinde "
+                            f"{snap_recent} hızlı çökme — otomatik yeniden başlatma durduruldu! "
+                            f"Lütfen services/forecast_snapshot_service.log dosyasını kontrol edin.",
+                            flush=True,
+                        )
+                        snap_proc = None
+                    else:
+                        snap_restart_times.append(now_snap)
+                        print(
+                            f"[run_app] Snapshot daemon sonlandı (rc={snap_rc}); "
+                            f"{snap_delay:.0f} sn sonra yeniden başlatılıyor...",
+                            flush=True,
+                        )
+                        time.sleep(snap_delay)
+                        snap_proc = subprocess.Popen(snapshot_cmd, **kwargs)
+                        print(f"[run_app] Snapshot daemon yeniden başlatıldı PID={snap_proc.pid}", flush=True)
 
             now = time.monotonic()
             if st_proc.poll() is not None:

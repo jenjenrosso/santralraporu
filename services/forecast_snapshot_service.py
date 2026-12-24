@@ -333,14 +333,24 @@ def compute_plant_24h_snapshot(
         return []
 
     # Tek çağrı: 7 günlük önbellek D+1 GÖP tahminini de 7 günlük UI disk önbelleğini de tazeler.
-    # PARTIAL/ERROR telafilerinde force_refresh=False ile taze disk önbelleğinden beslenir (kota kilidi).
+    # PARTIAL/ERROR telafilerinde force_refresh=False ile yalnızca TAZE disk önbelleğinden beslenir;
+    # bayat disk önbelleği (ör. 429 sonrası günlerce eski dosya) asla yeni günün OK tahmini olarak kaydedilmez.
     try:
         df_raw = fetch_advanced_weather_forecast(
-            float(lat), float(lon), days=7, force_refresh=bool(force_refresh)
+            float(lat),
+            float(lon),
+            days=7,
+            force_refresh=bool(force_refresh),
+            allow_stale_fallback=False,
         )
     except TypeError:
-        # Geriye dönük uyumluluk (force_refresh parametresi olmayan test/çağrı sarmalayıcıları)
-        df_raw = fetch_advanced_weather_forecast(float(lat), float(lon), days=7)
+        try:
+            df_raw = fetch_advanced_weather_forecast(
+                float(lat), float(lon), days=7, force_refresh=bool(force_refresh)
+            )
+        except TypeError:
+            # Geriye dönük uyumluluk (force_refresh parametresi olmayan test/çağrı sarmalayıcıları)
+            df_raw = fetch_advanced_weather_forecast(float(lat), float(lon), days=7)
     if df_raw is None or df_raw.empty:
         return []
 
@@ -432,10 +442,19 @@ def compute_plant_24h_snapshot(
         if is_saros_plant(plant_id):
             try:
                 df_ges, cal_ges = fetch_saros_ges_forecast(
-                    days=7, tilt_deg=DEFAULT_TILT_DEG, apply_snapshot_mos=True, force_refresh=bool(force_refresh)
+                    days=7,
+                    tilt_deg=DEFAULT_TILT_DEG,
+                    apply_snapshot_mos=True,
+                    force_refresh=bool(force_refresh),
+                    allow_stale_fallback=False,
                 )
             except TypeError:
-                df_ges, cal_ges = fetch_saros_ges_forecast(days=7, tilt_deg=DEFAULT_TILT_DEG, apply_snapshot_mos=True)
+                try:
+                    df_ges, cal_ges = fetch_saros_ges_forecast(
+                        days=7, tilt_deg=DEFAULT_TILT_DEG, apply_snapshot_mos=True, force_refresh=bool(force_refresh)
+                    )
+                except TypeError:
+                    df_ges, cal_ges = fetch_saros_ges_forecast(days=7, tilt_deg=DEFAULT_TILT_DEG, apply_snapshot_mos=True)
             ges_pr_used = float(cal_ges.get("pr")) if isinstance(cal_ges, dict) and cal_ges.get("pr") is not None else None
             if df_ges is not None and not df_ges.empty:
                 dg = df_ges.copy()
@@ -1179,12 +1198,105 @@ def evaluate_6slot_snapshots(
     }
 
 
+DAEMON_PID_FILE = HEARTBEAT_FILE.parent / "forecast_snapshot_daemon.pid"
+
+
+def _is_pid_running(pid: int) -> bool:
+    """Verilen PID'in işletim sisteminde hâlâ aktif olup olmadığını kontrol eder."""
+    try:
+        pid_int = int(pid)
+    except (TypeError, ValueError):
+        return False
+    if pid_int <= 0:
+        return False
+    if os.name == "nt":
+        try:
+            import ctypes
+            PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
+            STILL_ACTIVE = 259
+            kernel32 = ctypes.windll.kernel32
+            handle = kernel32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, False, pid_int)
+            if not handle:
+                return False
+            try:
+                exit_code = ctypes.c_ulong(0)
+                if kernel32.GetExitCodeProcess(handle, ctypes.byref(exit_code)):
+                    return int(exit_code.value) == STILL_ACTIVE
+                return True
+            finally:
+                kernel32.CloseHandle(handle)
+        except Exception:
+            return False
+    try:
+        os.kill(pid_int, 0)
+        return True
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    except OSError:
+        return False
+
+
+def _read_daemon_pid(pid_file: Path) -> Optional[int]:
+    if not pid_file.exists():
+        return None
+    try:
+        raw = pid_file.read_text(encoding="utf-8").strip()
+        if not raw:
+            return None
+        if raw.startswith("{"):
+            data = json.loads(raw)
+            return int(data.get("pid")) if data.get("pid") is not None else None
+        return int(raw)
+    except Exception:
+        return None
+
+
+def _acquire_daemon_singleton_lock(pid_file: Optional[Path] = None) -> Tuple[bool, Optional[int]]:
+    """Tek-örnek (singleton) daemon kilidi alır.
+
+    Dönüş: (alindi_mi, mevcut_canli_pid)
+    Başka bir canlı daemon zaten çalışıyorsa (False, mevcut_pid) döner;
+    kilit dosyası ölü bir PID içeriyorsa otomatik devralır ve (True, None) döner.
+    """
+    lock_path = Path(pid_file) if pid_file is not None else DAEMON_PID_FILE
+    existing_pid = _read_daemon_pid(lock_path)
+    cur_pid = os.getpid()
+    if existing_pid is not None and existing_pid != cur_pid and _is_pid_running(existing_pid):
+        return False, existing_pid
+    try:
+        lock_path.parent.mkdir(parents=True, exist_ok=True)
+        payload = {
+            "pid": cur_pid,
+            "started_at": datetime.datetime.now().isoformat(timespec="seconds"),
+        }
+        tmp_path = lock_path.with_name(f"{lock_path.name}.{cur_pid}.tmp")
+        tmp_path.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
+        os.replace(tmp_path, lock_path)
+    except Exception as exc:
+        logger.warning("Snapshot daemon PID kilidi yazılamadı (%s): %s", lock_path, exc)
+    return True, None
+
+
+def _release_daemon_singleton_lock(pid_file: Optional[Path] = None) -> None:
+    """Yalnızca kendi PID'imize aitse daemon kilit dosyasını temizler."""
+    lock_path = Path(pid_file) if pid_file is not None else DAEMON_PID_FILE
+    try:
+        owner = _read_daemon_pid(lock_path)
+        if owner == os.getpid() and lock_path.exists():
+            lock_path.unlink()
+    except Exception:
+        pass
+
+
 def run_snapshot_daemon() -> None:
     """
     Günde 1 kez 09:30 (bugün) slotuna kilitli arka plan döngüsü.
     Yalnızca now >= bugün 09:30 olduğunda ve bugünün 09:30 kaydı OK değilse çeker;
     09:30 öncesi geçmiş güne sahte çekim yapmaz. Auto-restart sonrası bugünün slotu
     kaydedilmemişse tamamlar ve sonraki 09:30 slotuna uyur.
+    Tek-örnek PID kilidi ile birden fazla daemon'ın aynı anda çalışmasını engeller.
     """
     log_dir = PROJECT_ROOT / "logs"
     log_dir.mkdir(parents=True, exist_ok=True)
@@ -1198,56 +1310,71 @@ def run_snapshot_daemon() -> None:
             ],
         )
 
-    logger.info("Forecast Snapshot Daemon başlatıldı (Günlük slot: 09:30 — D+1 GÖP 00:00..23:00).")
+    acquired, active_pid = _acquire_daemon_singleton_lock()
+    if not acquired:
+        logger.warning(
+            "Forecast Snapshot Daemon zaten çalışıyor (PID=%s); ikinci örnek (PID=%s) başlatılmadan kapatıldı.",
+            active_pid,
+            os.getpid(),
+        )
+        return
+
+    import atexit
+    atexit.register(_release_daemon_singleton_lock)
+
+    logger.info("Forecast Snapshot Daemon başlatıldı (PID=%s · Günlük slot: 09:30 — D+1 GÖP 00:00..23:00).", os.getpid())
     last_attempt_slot: Optional[str] = None
     last_attempt_mono: float = 0.0
 
-    while True:
-        try:
-            now_dt = datetime.datetime.now()
-            today_slot_dt = _today_snapshot_slot_dt(now_dt)
-            today_date = now_dt.strftime("%Y-%m-%d")
-            next_slot_dt = get_next_snapshot_slot(now_dt)[2]
-            last_slot_label = f"{today_date} {SNAPSHOT_SLOT_LABEL}"
+    try:
+        while True:
+            try:
+                now_dt = datetime.datetime.now()
+                today_slot_dt = _today_snapshot_slot_dt(now_dt)
+                today_date = now_dt.strftime("%Y-%m-%d")
+                next_slot_dt = get_next_snapshot_slot(now_dt)[2]
+                last_slot_label = f"{today_date} {SNAPSHOT_SLOT_LABEL}"
 
-            # 09:30 öncesi: bugünün slotu henüz gelmedi → dünün slotunu sahte çekme
-            if now_dt >= today_slot_dt:
-                slot_key = f"{today_date}_{SNAPSHOT_SLOT_LABEL}"
-                already_ok = has_snapshot_run(today_date, SNAPSHOT_SLOT_LABEL)
-                gate = get_snapshot_capture_gate(today_date, SNAPSHOT_SLOT_LABEL)
-                cooldown_ok = (last_attempt_slot != slot_key) or ((time.monotonic() - last_attempt_mono) >= 600.0)
+                # 09:30 öncesi: bugünün slotu henüz gelmedi → dünün slotunu sahte çekme
+                if now_dt >= today_slot_dt:
+                    slot_key = f"{today_date}_{SNAPSHOT_SLOT_LABEL}"
+                    already_ok = has_snapshot_run(today_date, SNAPSHOT_SLOT_LABEL)
+                    gate = get_snapshot_capture_gate(today_date, SNAPSHOT_SLOT_LABEL)
+                    cooldown_ok = (last_attempt_slot != slot_key) or ((time.monotonic() - last_attempt_mono) >= 600.0)
 
-                if not already_ok and gate.get("allowed") and cooldown_ok:
-                    logger.info("Günlük 09:30 slotu yakalandı/telafi ediliyor: %s %s", today_date, SNAPSHOT_SLOT_LABEL)
-                    last_attempt_slot = slot_key
-                    last_attempt_mono = time.monotonic()
-                    res = capture_all_plants_snapshot(
-                        slot_date=today_date,
-                        slot_label=SNAPSHOT_SLOT_LABEL,
-                        slot_dt=today_slot_dt,
-                        force=False,
-                    )
-                    logger.info("Slot sonucu: %s", res)
-                elif not already_ok and not gate.get("allowed"):
-                    logger.debug(
-                        "Snapshot slotu ertelendi (%s %s): reason=%s attempts=%s retry_after=%.0fs",
-                        today_date,
-                        SNAPSHOT_SLOT_LABEL,
-                        gate.get("reason"),
-                        gate.get("attempts"),
-                        float(gate.get("retry_after_sec") or 0.0),
-                    )
+                    if not already_ok and gate.get("allowed") and cooldown_ok:
+                        logger.info("Günlük 09:30 slotu yakalandı/telafi ediliyor: %s %s", today_date, SNAPSHOT_SLOT_LABEL)
+                        last_attempt_slot = slot_key
+                        last_attempt_mono = time.monotonic()
+                        res = capture_all_plants_snapshot(
+                            slot_date=today_date,
+                            slot_label=SNAPSHOT_SLOT_LABEL,
+                            slot_dt=today_slot_dt,
+                            force=False,
+                        )
+                        logger.info("Slot sonucu: %s", res)
+                    elif not already_ok and not gate.get("allowed"):
+                        logger.debug(
+                            "Snapshot slotu ertelendi (%s %s): reason=%s attempts=%s retry_after=%.0fs",
+                            today_date,
+                            SNAPSHOT_SLOT_LABEL,
+                            gate.get("reason"),
+                            gate.get("attempts"),
+                            float(gate.get("retry_after_sec") or 0.0),
+                        )
 
-            _write_heartbeat(next_slot_dt, {"last_slot": last_slot_label})
-            rem_sec = max(1.0, (next_slot_dt - datetime.datetime.now()).total_seconds())
-            # En fazla 60 sn uyuyarak saat kaymasını (sleep drift) sıfırlar
-            time.sleep(min(rem_sec, 60.0))
-        except KeyboardInterrupt:
-            logger.info("Forecast Snapshot Daemon kapatıldı.")
-            break
-        except Exception as exc:
-            logger.exception("Snapshot daemon döngü hatası: %s", exc)
-            time.sleep(60.0)
+                _write_heartbeat(next_slot_dt, {"last_slot": last_slot_label})
+                rem_sec = max(1.0, (next_slot_dt - datetime.datetime.now()).total_seconds())
+                # En fazla 60 sn uyuyarak saat kaymasını (sleep drift) sıfırlar
+                time.sleep(min(rem_sec, 60.0))
+            except KeyboardInterrupt:
+                logger.info("Forecast Snapshot Daemon kapatıldı.")
+                break
+            except Exception as exc:
+                logger.exception("Snapshot daemon döngü hatası: %s", exc)
+                time.sleep(60.0)
+    finally:
+        _release_daemon_singleton_lock()
 
 
 def main() -> None:
